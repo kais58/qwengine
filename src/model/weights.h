@@ -122,6 +122,8 @@ struct WeightsOptions {
     bool dense_bf16       = false;
     bool load_mtp_experts = true;
     int read_threads      = 8;
+    int tp_size           = 1;
+    int tp_rank           = 0;
 };
 
 struct WeightsLoadStats {
@@ -150,8 +152,13 @@ public:
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_bf16() const noexcept { return bf16_.bytes != 0; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
+    [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
+    [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 
-    void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
+    // Builds the short draft head for `vocab`. In TP=2 mode (where lm_head_ is sharded across
+    // ranks), pass `sf` so both ranks build the exact same replicated draft_head_ from safetensors.
+    void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
+                          const SafetensorsModel* sf = nullptr);
     void update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     void update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
@@ -182,6 +189,8 @@ private:
     DeviceBuffer draft_;
     Fp8Weight draft_head_;
     const std::int32_t* draft_vocab_ = nullptr;
+    int tp_size_                     = 1;
+    int tp_rank_                     = 0;
     WeightsLoadStats stats_;
 };
 

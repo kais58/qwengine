@@ -1,0 +1,122 @@
+#pragma once
+
+// Continuous-batching multi-sequence decode/verify runner with CUDA-graph bucket caching
+// (B in {1, 2, 4, 8, 12, 16, 24, 32} x T_per_seq in {1, 4, 8}), TP=2 col-parallel Top-K exchange,
+// per-slot penalty counts, and batched DFlash2 block-diffusion speculative decoding.
+#include "core/arena.h"
+#include "core/decode_graph.h"
+#include "core/host_memory.h"
+#include "io/ple_store.h"
+#include "kernels/dflash/dflash.h"
+#include "kernels/head/head.h"
+#include "model/runtime.h"
+#include "model/step_kernels.h"
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <span>
+#include <tuple>
+#include <vector>
+
+namespace qwengine::model {
+
+struct BatchDecodeEntry {
+    int32_t active_slot = -1;       // [0, state.max_running())
+    int32_t position    = 0;        // current token position (anchor's pos)
+    int32_t anchor      = 0;        // last committed token (fed at col 0)
+    int32_t spec_width  = 1;        // requested verify width (1, 4, or 8)
+    bool enable_dflash  = false;    // draft next 7-token block with DFlash2
+    kernels::SamplingConfig sampling{};  // per-seq sampling params (token_counts managed per-slot)
+    uint32_t seq_step   = 0;        // optional monotonic RNG counter (0 => runtime.next_seq())
+    int32_t rope_delta  = 0;        // vision 3D mRoPE delta (0 for text)
+};
+
+struct BatchDecodeOutput {
+    int32_t active_slot                           = -1;
+    int32_t accepted_tokens[kStepMaxTokens]       = {};
+    int32_t accepted_count                        = 0;  // 1..spec_width (drafts + 1 bonus/corr)
+    int32_t drafts_accepted                       = 0;  // accepted_count - 1
+    int32_t next_drafts[kStepMaxTokens]           = {};
+    int32_t next_draft_count                      = 0;  // 0 or 7
+    double seconds                                = 0.0;
+
+    [[nodiscard]] std::span<const int32_t> tokens() const noexcept {
+        return {accepted_tokens, static_cast<std::size_t>(accepted_count)};
+    }
+};
+
+class BatchStepRunner {
+public:
+    explicit BatchStepRunner(ModelRuntime& rt, bool use_graphs = true);
+    ~BatchStepRunner()                                   = default;
+    BatchStepRunner(const BatchStepRunner&)              = delete;
+    BatchStepRunner& operator=(const BatchStepRunner&)   = delete;
+
+    // Resets per-slot penalty counts, cached DFlash2 drafts/distributions, and device PLE history
+    // when a slot is assigned to a new or restored request.
+    void reset_slot(int32_t active_slot, const io::NgramHistory& history,
+                    cudaStream_t s = nullptr);
+
+    // Notes `first_token` in the slot's penalty table and (when DFlash2 is loaded) immediately
+    // drafts the initial 7-token DFlash2 block so the very first decode step verifies at full width.
+    void draft_after_prefill(int32_t active_slot, int32_t first_token, int32_t prompt_len,
+                             const kernels::SamplingConfig& sampling, cudaStream_t s = nullptr);
+
+    // Runs one continuous-batching decode/verify step for `entries` (1 <= B <= max_running).
+    // Automatically pads B up to the next captured CUDA-graph bucket in {1,2,4,8,12,16,24,32}
+    // (with active_slot = -1 for padded entries), handles mixed spec_widths safely, runs TP=2
+    // col-parallel Top-K exchange + exact verification + batched GDN/PLE fold + batched DFlash2,
+    // and returns one BatchDecodeOutput per entry in matching order.
+    std::vector<BatchDecodeOutput> step(std::span<const BatchDecodeEntry> entries);
+
+    // Pre-captures CUDA graphs for the specified (or default) batch x width buckets.
+    void warmup_graphs(std::span<const int32_t> batch_buckets = {},
+                       std::span<const int32_t> width_buckets = {});
+
+    void reset_graphs();
+
+    [[nodiscard]] int32_t max_running() const noexcept { return max_running_; }
+    [[nodiscard]] bool use_graphs() const noexcept { return use_graphs_; }
+
+private:
+    using GraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (B_bucket, T_bucket, dflash_en)
+
+    int32_t select_batch_bucket(int32_t actual_b) const;
+    void enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, bool dflash_en, cudaStream_t s);
+    void execute_bucket(const std::vector<const BatchDecodeEntry*>& group, int32_t T_bucket,
+                        const std::vector<std::size_t>& orig_indices,
+                        std::vector<BatchDecodeOutput>& outputs);
+
+    ModelRuntime& rt_;
+    bool use_graphs_      = true;
+    int32_t max_running_  = 1;
+    int32_t bg_fold_ctas_ = 24;
+    int32_t eos_token_    = dims::kEosToken;
+
+    DeviceBuffer dev_;
+    MappedHostBuffer host_;
+    BatchStepInDev* in_dev_                           = nullptr;
+    BatchStepOutDev* out_dev_                         = nullptr;
+    kernels::SamplingConfig* seq_cfgs_dev_            = nullptr;  // [kMaxBatchSeqs]
+    kernels::SamplingConfig* row_cfgs_dev_            = nullptr;  // [kMaxBatchTokens]
+    int32_t* batch_block_tables_dev_                  = nullptr;  // [kMaxBatchSeqs][max_pages_per_seq]
+    kernels::DraftDistribution* batch_draft_dists_dev_ = nullptr; // [kMaxBatchSeqs][7]
+    kernels::DraftDistribution* slot_draft_dists_dev_  = nullptr; // [max_running][8]
+    int32_t* slot_token_counts_dev_                   = nullptr;  // [max_running][kVocab]
+    void* draft_init_dev_                             = nullptr;  // scratch for draft_after_prefill
+
+    BatchStepInDev* in_host_         = nullptr;
+    BatchStepOutDev* out_host_       = nullptr;
+    const BatchStepInDev* in_mapped_ = nullptr;
+    BatchStepOutDev* out_mapped_     = nullptr;
+
+    std::vector<std::array<int32_t, kernels::kDflashDraftSlots>> slot_drafts_;
+    std::vector<int32_t> slot_draft_count_;
+    std::vector<io::NgramHistory> slot_ple_history_;
+
+    std::map<GraphKey, std::unique_ptr<DecodeGraphExecutable>> graphs_;
+};
+
+}  // namespace qwengine::model

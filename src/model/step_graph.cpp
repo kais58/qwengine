@@ -1,5 +1,6 @@
 #include "model/step_graph.h"
 
+#include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/gdn/gdn.h"
@@ -62,8 +63,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         int dev = 0, sms = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-            sms > 42) {
-            bg_fold_ctas_ = std::max(128, sms - 42);
+            sms > 0) {
+            bg_fold_ctas_ = std::max(16, sms / 2);
         }
     }
     const DevLayout l = dev_layout();
@@ -229,13 +230,26 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
+    io.rope_delta_dev  = &in_dev_->rope_delta;
     fwd.embed(io, s);
     fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
     fwd.lm_head(ws.mix, T, ws.logits, s);
-    if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
+    const bool tp2 = rt_.tp_size() > 1;
+    if (logit_diagnostics_ && !tp2) step_logit_gaps(ws.logits, T, out_dev_, s);
     bool transition_done = false;
-    if (T == 1) {
+    if (tp2) {
+        const int32_t v_local = dims::kVocab / rt_.tp_size();
+        const int32_t v_off   = rt_.tp_rank() * v_local;
+        constexpr int32_t kK  = 20;
+        k::head_local_topk(ws.logits, T, v_local, v_off, kK, config_dev_, nullptr, ws.local_topk, s);
+        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
+                                       reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                                       reinterpret_cast<comm::TopKPair*>(ws.peer_topk), T, kK);
+        step_tp2_verify_accept(ws.local_topk, ws.peer_topk, T, kK, in_dev_, out_dev_,
+                               T > 1 ? st.gdn_control() : nullptr, config_dev_, dists_->next,
+                               k::kSamplePurposeDecode, s);
+    } else if (T == 1) {
         if (raw_greedy_) {
             step_greedy_decode_1(ws.logits, dims::kVocab, in_dev_, out_dev_, scratch_, config_dev_,
                                  draft && mtp_, s);
@@ -261,14 +275,15 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
                                   dists_->next, &in_dev_->draft_kind);
             step_set_gdn_commit(out_dev_, st.gdn_control(), s);
         }
-        // Leave ~42 SMs immediately available for the overlapped draft pass while scaling with GPU SM count.
+    }
+    if (T > 1) {
         const bool overlap_fold = draft || dflash_;
         const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
         int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
         if (rt_.has_loop()) {
             const auto& lw = rt_.loop_weights();
-            core_gdn_lo = dims::gdn_index(lw.core_start());
-            core_gdn_hi = dims::gdn_index(lw.core_end());
+            core_gdn_lo    = dims::gdn_index(lw.core_start());
+            core_gdn_hi    = dims::gdn_index(lw.core_end());
         }
         for (int32_t p = 0; p < st.num_loop_passes(); ++p) {
             const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
@@ -337,10 +352,23 @@ StepResult StepRunner::first_token(int32_t length) {
     const float* x_last = ws.X + std::size_t(rows - 1) * dims::kStreamHidden;
     fwd.final_mixer(rt_.weights().mixer(), x_last, 1, ws.mix, s);
     fwd.lm_head(ws.mix, 1, ws.logits, s);
-    if (logit_diagnostics_) step_logit_gaps(ws.logits, 1, out_dev_, s);
-    k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions, k::kSamplePurposePrefill,
-              out_dev_->licensed, ws.sample_ws, ws.sample_ws_bytes, s);
-    step_finish_single(in_dev_, out_dev_, s);
+    const bool tp2 = rt_.tp_size() > 1;
+    if (logit_diagnostics_ && !tp2) step_logit_gaps(ws.logits, 1, out_dev_, s);
+    if (tp2) {
+        const int32_t v_local = dims::kVocab / rt_.tp_size();
+        const int32_t v_off   = rt_.tp_rank() * v_local;
+        constexpr int32_t kK  = 20;
+        k::head_local_topk(ws.logits, 1, v_local, v_off, kK, config_dev_, nullptr, ws.local_topk, s);
+        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
+                                       reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                                       reinterpret_cast<comm::TopKPair*>(ws.peer_topk), 1, kK);
+        step_tp2_verify_accept(ws.local_topk, ws.peer_topk, 1, kK, in_dev_, out_dev_, nullptr,
+                               config_dev_, nullptr, k::kSamplePurposePrefill, s);
+    } else {
+        k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions,
+                  k::kSamplePurposePrefill, out_dev_->licensed, ws.sample_ws, ws.sample_ws_bytes, s);
+        step_finish_single(in_dev_, out_dev_, s);
+    }
     const bool draft_mtp    = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
     const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
@@ -390,6 +418,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                                std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
+    in_host_->rope_delta     = rt_.rope_delta();
 
     auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {

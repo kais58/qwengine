@@ -215,7 +215,8 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ block_tables, std::int32_t max_pages_per_seq,
-    std::int32_t tokens_per_seq, __nv_bfloat162* __restrict__ q_out,
+    std::int32_t tokens_per_seq, const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
+    const std::int32_t* __restrict__ rope_delta_dev, __nv_bfloat162* __restrict__ q_out,
     std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
     __half* __restrict__ scale_k, __half* __restrict__ scale_v) {
     using Geometry                    = qsa::TpGeometry<KvHeads>;
@@ -253,8 +254,16 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     if (position < 0) return;
     const int frequency = 2 * (lane & (kFusedRotaryPairs - 1));
     float s0, c0, s1, c1;
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    std::int32_t rope_delta = 0;
+    if (rope_delta_dev != nullptr) {
+        rope_delta = tokens_per_seq > 0 ? pdl_load_settled(&rope_delta_dev[token / tokens_per_seq])
+                                        : pdl_load_settled(rope_delta_dev);
+    }
+    qsa_rope_sincos(qsa_rope_position(position, token, frequency, mrope_pos, mrope_ld, rope_delta),
+                    frequency, &s0, &c0);
+    qsa_rope_sincos(
+        qsa_rope_position(position, token, frequency + 1, mrope_pos, mrope_ld, rope_delta),
+        frequency + 1, &s1, &c1);
     pdl_wait();
     const std::int64_t in_offset =
         static_cast<std::int64_t>(token) * Geometry::kQkvLd +
@@ -350,14 +359,16 @@ template <int KvHeads>
 void launch_fused_append_k8v8(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                               const float* q_norm, const float* k_norm, const int32_t* positions,
                               const int32_t* block_tables, int32_t max_pages_per_seq,
-                              int32_t tokens_per_seq, int32_t tokens, __nv_bfloat16* q_out,
-                              cudaStream_t stream) {
+                              int32_t tokens_per_seq, int32_t tokens, const int32_t* mrope_pos,
+                              int32_t mrope_ld, const int32_t* rope_delta_dev,
+                              __nv_bfloat16* q_out, cudaStream_t stream) {
     using Geometry                    = qsa::TpGeometry<KvHeads>;
     constexpr int kFusedUnitsPerToken = Geometry::kHeads + 2 * Geometry::kKvHeads;
     CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel<KvHeads>,
                           dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32), 0,
                           stream, qkv, q_norm, k_norm, positions, block_tables, max_pages_per_seq,
-                          tokens_per_seq, reinterpret_cast<__nv_bfloat162*>(q_out),
+                          tokens_per_seq, mrope_pos, mrope_ld, rope_delta_dev,
+                          reinterpret_cast<__nv_bfloat162*>(q_out),
                           static_cast<std::uint8_t*>(cache.k),
                           static_cast<std::uint8_t*>(cache.v),
                           static_cast<__half*>(cache.k_scale),
@@ -460,16 +471,18 @@ void qsa_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* k, cons
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream, const int32_t* block_table) {
+                                cudaStream_t stream, const int32_t* block_table,
+                                const int32_t* mrope_pos, int32_t mrope_ld,
+                                const int32_t* rope_delta_dev) {
     if (tokens <= 0) return;
     require_kv_heads(cache.kv_heads, "qsa_qk_norm_rope_kv_append");
     if (cache.format == QsaKvFormat::K8V8) {
         if (cache.kv_heads == 2) {
             launch_fused_append_k8v8<2>(cache, qkv, q_norm, k_norm, positions, block_table, 0, 0,
-                                        tokens, q_out, stream);
+                                        tokens, mrope_pos, mrope_ld, rope_delta_dev, q_out, stream);
         } else {
             launch_fused_append_k8v8<1>(cache, qkv, q_norm, k_norm, positions, block_table, 0, 0,
-                                        tokens, q_out, stream);
+                                        tokens, mrope_pos, mrope_ld, rope_delta_dev, q_out, stream);
         }
         return;
     }
@@ -478,7 +491,7 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
     const int64_t qkv_ld    = cache.kv_heads == 2 ? qsa::TpGeometry<2>::kQkvLd
                                                   : qsa::TpGeometry<1>::kQkvLd;
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream,
-                     cache.kv_heads);
+                     cache.kv_heads, mrope_pos, mrope_ld, rope_delta_dev);
     qsa_kv_append(cache, k_scratch, qkv + value_col, qkv_ld, positions, tokens, stream,
                   block_table);
 }
@@ -488,17 +501,19 @@ void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bflo
                                         const int32_t* positions, const int32_t* block_tables,
                                         int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
                                         __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                        cudaStream_t stream) {
+                                        cudaStream_t stream, const int32_t* rope_deltas) {
     if (B <= 0 || T_per_seq <= 0) return;
     require_kv_heads(cache.kv_heads, "qsa_qk_norm_rope_kv_append_batched");
     const int32_t total_tokens = B * T_per_seq;
     if (cache.format == QsaKvFormat::K8V8) {
         if (cache.kv_heads == 2) {
             launch_fused_append_k8v8<2>(cache, qkv, q_norm, k_norm, positions, block_tables,
-                                        max_pages_per_seq, T_per_seq, total_tokens, q_out, stream);
+                                        max_pages_per_seq, T_per_seq, total_tokens, nullptr, 0,
+                                        rope_deltas, q_out, stream);
         } else {
             launch_fused_append_k8v8<1>(cache, qkv, q_norm, k_norm, positions, block_tables,
-                                        max_pages_per_seq, T_per_seq, total_tokens, q_out, stream);
+                                        max_pages_per_seq, T_per_seq, total_tokens, nullptr, 0,
+                                        rope_deltas, q_out, stream);
         }
         return;
     }
@@ -506,8 +521,20 @@ void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bflo
                                                   : qsa::TpGeometry<1>::kValueCol;
     const int64_t qkv_ld    = cache.kv_heads == 2 ? qsa::TpGeometry<2>::kQkvLd
                                                   : qsa::TpGeometry<1>::kQkvLd;
-    qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, total_tokens, q_out, k_scratch, stream,
-                     cache.kv_heads);
+    if (rope_deltas == nullptr) {
+        qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, total_tokens, q_out, k_scratch, stream,
+                         cache.kv_heads);
+    } else {
+        for (int32_t b = 0; b < B; ++b) {
+            const int32_t off = b * T_per_seq;
+            const int64_t q_off =
+                static_cast<int64_t>(off) * (cache.kv_heads * qsa::kGroup) * qsa::kHeadDim;
+            const int64_t k_off = static_cast<int64_t>(off) * cache.kv_heads * qsa::kHeadDim;
+            qsa_qk_norm_rope(qkv + static_cast<int64_t>(off) * qkv_ld, q_norm, k_norm,
+                             positions + off, T_per_seq, q_out + q_off, k_scratch + k_off, stream,
+                             cache.kv_heads, nullptr, 0, rope_deltas + b);
+        }
+    }
     qsa_kv_append_batched(cache, k_scratch, qkv + value_col, qkv_ld, positions, block_tables,
                           max_pages_per_seq, B, T_per_seq, stream);
 }

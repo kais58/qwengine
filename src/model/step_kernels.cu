@@ -4,7 +4,11 @@
 #include "core/model_dims.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
+#include "kernels/head/sampling_device.cuh"
 
+#include <climits>
+#include <cmath>
+#include <math_constants.h>
 #include <stdexcept>
 
 namespace qwengine::model {
@@ -478,11 +482,472 @@ __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int3
   for (int k = tid; k < K; k += 256) dst[k] = x[ids[k]] - lse;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Shared warp-level Top-K merge + exact greedy / Leviathan speculative sampling helpers.
+
+__device__ __forceinline__ unsigned long long topk_entry_key(kernels::LocalTopKEntry e) {
+  if (e.token_id < 0 || e.token_id == INT_MAX || ::isnan(e.logit)) return 0ull;
+  return kernels::sampling_sort_key(e.logit, e.token_id);
+}
+
+// Merges row `row` of local_topk (K entries) and optional peer_topk (K entries) into sorted
+// cand_val[0..n_out), cand_idx[0..n_out) using all 32 warp lanes. Applies round-local draft
+// penalty overlay on top-K candidates when penalties are active and overlay_len > 0.
+__device__ __forceinline__ int warp_merge_topk_row(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, std::int64_t row, int K,
+    const kernels::SamplingConfig& cfg, const int32_t* overlay, int overlay_len, int lane,
+    float* cand_val, int* cand_idx) {
+  const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(K);
+  unsigned long long kl = (lane < K) ? topk_entry_key(local_topk[base + lane]) : 0ull;
+  unsigned long long merged = kernels::sampling_warp_sort32_desc(kl, lane);
+  if (peer_topk != nullptr) {
+    const unsigned long long kp = (lane < K) ? topk_entry_key(peer_topk[base + lane]) : 0ull;
+    const unsigned long long kp_sorted = kernels::sampling_warp_sort32_desc(kp, lane);
+    merged = kernels::sampling_warp_merge_top20(merged, kp_sorted, lane);
+  }
+  if (overlay_len > 0 && (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f)) {
+    if (lane < K && merged != 0ull) {
+      float v = kernels::sampling_key_float(merged);
+      const int id = kernels::sampling_key_index(merged);
+      int add_cnt = 0;
+      for (int j = 0; j < overlay_len; ++j) {
+        if (overlay[j] == id) ++add_cnt;
+      }
+      if (add_cnt > 0) {
+        const int base_cnt = cfg.token_counts != nullptr ? cfg.token_counts[id] : 0;
+        if (base_cnt == 0 && cfg.presence_penalty != 0.0f) v -= cfg.presence_penalty;
+        if (cfg.frequency_penalty != 0.0f) v -= cfg.frequency_penalty * static_cast<float>(add_cnt);
+        merged = kernels::sampling_sort_key(v, id);
+      }
+    }
+    merged = kernels::sampling_warp_sort32_desc(merged, lane);
+  }
+  if (lane < K) {
+    if (merged != 0ull) {
+      cand_val[lane] = kernels::sampling_key_float(merged);
+      cand_idx[lane] = kernels::sampling_key_index(merged);
+    } else {
+      cand_val[lane] = -CUDART_INF_F;
+      cand_idx[lane] = -1;
+    }
+  }
+  __syncwarp();
+  int n = K;
+  if (cfg.top_k > 0 && cfg.top_k < n) n = cfg.top_k;
+  while (n > 1 && cand_idx[n - 1] < 0) --n;
+  return n;
+}
+
+// Thread-0 helper: computes normalized truncated support prob[0..support) from sorted cand_val[0..n).
+__device__ __forceinline__ int build_truncated_support(const kernels::SamplingConfig& cfg,
+                                                       const float* cand_val, int n, float* prob) {
+  const float inv_temp = 1.0f / cfg.temperature;
+  const float m = cand_val[0] * inv_temp;
+  float sum = 0.0f;
+  for (int j = 0; j < n; ++j) {
+    const float e = __expf(cand_val[j] * inv_temp - m);
+    prob[j] = e;
+    sum += e;
+  }
+  const float e0 = prob[0];
+  const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
+  const bool top_p_active = (cfg.top_p < 1.0f);
+  const float top_p_target = cfg.top_p * sum;
+  float cum = 0.0f;
+  int support = 0;
+  for (int j = 0; j < n; ++j) {
+    if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) break;
+    cum += prob[j];
+    support = j + 1;
+    if (top_p_active && cum >= top_p_target) break;
+  }
+  if (support < 1) support = 1;
+  float ssum = 0.0f;
+  for (int j = 0; j < support; ++j) ssum += prob[j];
+  const float inv = 1.0f / ssum;
+  for (int j = 0; j < support; ++j) prob[j] *= inv;
+  return support;
+}
+
+// Single-warp kernel for TP=2 StepRunner decode/verify.
+__launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t T, int32_t K,
+    const StepInDev* __restrict__ in, StepOutDev* __restrict__ out,
+    kernels::GdnStepControl* __restrict__ gdn_control,
+    const kernels::SamplingConfig* __restrict__ config,
+    const kernels::DraftDistribution* __restrict__ draft_dists, int32_t purpose_single) {
+  const int lane = static_cast<int>(threadIdx.x);
+  __shared__ float cand_val[kernels::kSamplerCandidateCap];
+  __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+  __shared__ float prob[kernels::kSamplerCandidateCap];
+  __shared__ int s_stop;
+
+  const kernels::SamplingConfig cfg = config != nullptr ? *config : kernels::SamplingConfig{};
+  const bool greedy = !(cfg.temperature > 0.0f);
+  const int32_t k = T - 1;
+  int32_t extent = in->k;
+  if (extent < 0) extent = 0;
+  if (extent > k) extent = k;
+
+  if (lane == 0) {
+    s_stop = 0;
+    for (int32_t i = 0; i < T; ++i) out->licensed[i] = 0;
+  }
+  __syncwarp();
+
+  if (T == 1) {
+    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, nullptr, 0, lane, cand_val,
+                                      cand_idx);
+    if (lane == 0) {
+      int32_t picked = cand_idx[0];
+      if (!greedy && n > 1 && ::isfinite(cand_val[0])) {
+        const int support = build_truncated_support(cfg, cand_val, n, prob);
+        const float u = kernels::sampling_uniform(cfg.seed, in->positions[0], purpose_single, 0u);
+        picked = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u);
+      }
+      out->target[0] = cand_idx[0];
+      out->licensed[0] = picked;
+      out->licensed_count = 1;
+      out->accepted = 0;
+      out->anchor = picked;
+      out->length = in->length + 1;
+      if (cfg.token_counts != nullptr && picked >= 0 && picked < dims::kVocab) {
+        atomicAdd(&cfg.token_counts[picked], 1);
+      }
+    }
+    return;
+  }
+
+  int32_t accepted = 0;
+  int32_t terminal = 0;
+  const int32_t L = in->length;
+  const bool use_dists = (draft_dists != nullptr && in->draft_kind != 0);
+
+  for (int32_t col = 0; col < T; ++col) {
+    const int n = warp_merge_topk_row(local_topk, peer_topk, col, K, cfg, in->drafts, col, lane,
+                                      cand_val, cand_idx);
+    if (lane == 0) {
+      out->target[col] = cand_idx[0];
+      if (!s_stop) {
+        if (col < extent) {
+          const int32_t d = in->drafts[col];
+          if (greedy) {
+            if (d == cand_idx[0]) {
+              out->licensed[col] = d;
+              ++accepted;
+            } else {
+              terminal = cand_idx[0];
+              s_stop = 1;
+            }
+          } else {
+            const int support =
+                (n > 1 && ::isfinite(cand_val[0])) ? build_truncated_support(cfg, cand_val, n, prob) : 1;
+            if (support == 1) prob[0] = 1.0f;
+            float p_d = 0.0f;
+            for (int j = 0; j < support; ++j) {
+              if (cand_idx[j] == d) {
+                p_d = prob[j];
+                break;
+              }
+            }
+            float q_d = 1.0f;
+            bool has_q = false;
+            const kernels::DraftDistribution* dd = use_dists ? &draft_dists[col] : nullptr;
+            if (dd != nullptr && dd->n > 0) {
+              for (int j = 0; j < dd->n && j < kernels::kDraftSupport; ++j) {
+                if (dd->ids[j] == d) {
+                  q_d = dd->probs[j];
+                  has_q = true;
+                  break;
+                }
+              }
+            }
+            const float u =
+                kernels::sampling_uniform(cfg.seed, L + col + 1, kernels::kSamplePurposeSpeculativeAccept, 0u);
+            if (u * q_d < p_d) {
+              out->licensed[col] = d;
+              ++accepted;
+            } else {
+              const float u_corr = kernels::sampling_uniform(
+                  cfg.seed, L + col + 1, kernels::kSamplePurposeSpeculativeCorrection, 0u);
+              if (has_q) {
+                terminal = kernels::sampling_pick_residual(cand_idx, prob, support, dd->ids,
+                                                           dd->probs, dd->n, u_corr);
+              } else {
+                terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, d, u_corr);
+              }
+              s_stop = 1;
+            }
+          }
+        } else {
+          // All `extent` drafts accepted: emit bonus token from column `extent`.
+          if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
+            terminal = cand_idx[0];
+          } else {
+            const int support = build_truncated_support(cfg, cand_val, n, prob);
+            const float u_bonus = kernels::sampling_uniform(
+                cfg.seed, L + extent + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
+            terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u_bonus);
+          }
+          s_stop = 1;
+        }
+      }
+    }
+    __syncwarp();
+    if (s_stop) break;
+  }
+
+  if (lane == 0) {
+    out->licensed[accepted] = terminal;
+    const int32_t produced = accepted + 1;
+    out->licensed_count = produced;
+    out->accepted = accepted;
+    out->anchor = terminal;
+    out->length = L + produced;
+    if (gdn_control != nullptr) gdn_control->commit = produced;
+    if (cfg.token_counts != nullptr) {
+      for (int32_t i = 0; i < produced; ++i) {
+        const int32_t tok = out->licensed[i];
+        if (tok >= 0 && tok < dims::kVocab) atomicAdd(&cfg.token_counts[tok], 1);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batched multi-sequence step glue kernels.
+
+__global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t B,
+                                  int32_t T_per_seq, int32_t* __restrict__ slot_token_counts,
+                                  const int32_t* __restrict__ state_block_tables,
+                                  int32_t max_pages_per_seq,
+                                  kernels::SamplingConfig* __restrict__ seq_cfgs_out,
+                                  kernels::SamplingConfig* __restrict__ row_cfgs_out,
+                                  int32_t* __restrict__ batch_block_tables_out) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= B) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t slot = in->active_slots[b];
+
+  if (tid == 0) {
+    kernels::SamplingConfig cfg = in->cfgs[b];
+    cfg.token_counts =
+        (slot >= 0 && slot_token_counts != nullptr)
+            ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
+            : nullptr;
+    seq_cfgs_out[b] = cfg;
+    for (int32_t j = 0; j < T_per_seq; ++j) {
+      row_cfgs_out[static_cast<std::size_t>(b) * T_per_seq + j] = cfg;
+    }
+  }
+
+  if (slot < 0 || state_block_tables == nullptr || batch_block_tables_out == nullptr) return;
+  const int32_t p0 = in->pos0[b];
+  if (p0 < 0) return;
+  int32_t pages = (p0 + T_per_seq + 63) / 64;
+  if (pages > max_pages_per_seq) pages = max_pages_per_seq;
+  const int32_t* src =
+      state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+  int32_t* dst =
+      batch_block_tables_out + static_cast<std::size_t>(b) * static_cast<std::size_t>(max_pages_per_seq);
+  for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
+__launch_bounds__(32) __global__ void batched_verify_accept_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t B, int32_t T_per_seq, int32_t K,
+    const BatchStepInDev* __restrict__ in, const kernels::SamplingConfig* __restrict__ seq_cfgs,
+    BatchStepOutDev* __restrict__ out,
+    const kernels::DraftDistribution* __restrict__ slot_draft_dists,
+    int32_t* __restrict__ ple_history_dev, int32_t eos_token) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= B) return;
+  const int lane = static_cast<int>(threadIdx.x);
+
+  const int32_t slot = in->active_slots[b];
+  if (slot < 0) {
+    if (lane == 0) {
+      out->licensed_count[b] = 0;
+      out->accepted[b] = 0;
+      out->anchor[b] = -1;
+      for (int32_t i = 0; i < T_per_seq; ++i) {
+        out->licensed[static_cast<std::size_t>(b) * T_per_seq + i] = 0;
+      }
+    }
+    return;
+  }
+
+  __shared__ float cand_val[kernels::kSamplerCandidateCap];
+  __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+  __shared__ float prob[kernels::kSamplerCandidateCap];
+  __shared__ int s_stop;
+
+  const kernels::SamplingConfig cfg = seq_cfgs[b];
+  const bool greedy = !(cfg.temperature > 0.0f);
+  const int32_t p0 = in->pos0[b];
+  const int32_t row_base = b * T_per_seq;
+  const int32_t* seq_drafts = in->drafts + row_base;
+  int32_t* seq_licensed = out->licensed + row_base;
+  const int32_t k = T_per_seq - 1;
+  int32_t extent = in->draft_counts[b];
+  if (extent < 0) extent = 0;
+  if (extent > k) extent = k;
+
+  if (lane == 0) {
+    s_stop = 0;
+    for (int32_t i = 0; i < T_per_seq; ++i) seq_licensed[i] = 0;
+  }
+  __syncwarp();
+
+  int32_t accepted = 0;
+  int32_t terminal = 0;
+
+  if (T_per_seq == 1 || extent == 0) {
+    const int n = warp_merge_topk_row(local_topk, peer_topk, row_base, K, cfg, nullptr, 0, lane,
+                                      cand_val, cand_idx);
+    if (lane == 0) {
+      if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
+        terminal = cand_idx[0];
+      } else {
+        const int support = build_truncated_support(cfg, cand_val, n, prob);
+        const float u =
+            kernels::sampling_uniform(cfg.seed, p0, kernels::kSamplePurposeDecode, 0u);
+        terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u);
+      }
+    }
+  } else {
+    const bool use_dists = (slot_draft_dists != nullptr && in->draft_kind[b] != 0);
+    const kernels::DraftDistribution* dd_base =
+        use_dists ? (slot_draft_dists + static_cast<std::size_t>(slot) * kStepMaxTokens) : nullptr;
+    for (int32_t col = 0; col <= extent; ++col) {
+      const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg, seq_drafts,
+                                        col, lane, cand_val, cand_idx);
+      if (lane == 0 && !s_stop) {
+        if (col < extent) {
+          const int32_t d = seq_drafts[col];
+          if (greedy) {
+            if (d == cand_idx[0]) {
+              seq_licensed[col] = d;
+              ++accepted;
+            } else {
+              terminal = cand_idx[0];
+              s_stop = 1;
+            }
+          } else {
+            const int support =
+                (n > 1 && ::isfinite(cand_val[0])) ? build_truncated_support(cfg, cand_val, n, prob) : 1;
+            if (support == 1) prob[0] = 1.0f;
+            float p_d = 0.0f;
+            for (int j = 0; j < support; ++j) {
+              if (cand_idx[j] == d) {
+                p_d = prob[j];
+                break;
+              }
+            }
+            float q_d = 1.0f;
+            bool has_q = false;
+            const kernels::DraftDistribution* dd = dd_base ? &dd_base[col] : nullptr;
+            if (dd != nullptr && dd->n > 0) {
+              for (int j = 0; j < dd->n && j < kernels::kDraftSupport; ++j) {
+                if (dd->ids[j] == d) {
+                  q_d = dd->probs[j];
+                  has_q = true;
+                  break;
+                }
+              }
+            }
+            const float u = kernels::sampling_uniform(
+                cfg.seed, p0 + col + 1, kernels::kSamplePurposeSpeculativeAccept, 0u);
+            if (u * q_d < p_d) {
+              seq_licensed[col] = d;
+              ++accepted;
+            } else {
+              const float u_corr = kernels::sampling_uniform(
+                  cfg.seed, p0 + col + 1, kernels::kSamplePurposeSpeculativeCorrection, 0u);
+              if (has_q) {
+                terminal = kernels::sampling_pick_residual(cand_idx, prob, support, dd->ids,
+                                                           dd->probs, dd->n, u_corr);
+              } else {
+                terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, d, u_corr);
+              }
+              s_stop = 1;
+            }
+          }
+        } else {
+          if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
+            terminal = cand_idx[0];
+          } else {
+            const int support = build_truncated_support(cfg, cand_val, n, prob);
+            const float u_bonus = kernels::sampling_uniform(
+                cfg.seed, p0 + extent + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
+            terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u_bonus);
+          }
+          s_stop = 1;
+        }
+      }
+      __syncwarp();
+      if (s_stop) break;
+    }
+  }
+
+  if (lane == 0) {
+    seq_licensed[accepted] = terminal;
+    const int32_t produced = accepted + 1;
+    out->licensed_count[b] = produced;
+    out->accepted[b] = accepted;
+    out->anchor[b] = terminal;
+    if (cfg.token_counts != nullptr) {
+      for (int32_t i = 0; i < produced; ++i) {
+        const int32_t tok = seq_licensed[i];
+        if (tok >= 0 && tok < dims::kVocab) atomicAdd(&cfg.token_counts[tok], 1);
+      }
+    }
+    // Advance device PLE n-gram history by the `produced` committed input tokens:
+    // tokens[row_base + 0] (anchor) and tokens[row_base + 1..accepted] (accepted drafts).
+    if (ple_history_dev != nullptr) {
+      int32_t prev1 = ple_history_dev[slot * 2 + 0];
+      int32_t prev2 = ple_history_dev[slot * 2 + 1];
+      for (int32_t i = 0; i < produced; ++i) {
+        const int32_t tok = in->tokens[row_base + i];
+        prev2 = prev1;
+        prev1 = (tok == eos_token) ? eos_token : tok;
+      }
+      ple_history_dev[slot * 2 + 0] = prev1;
+      ple_history_dev[slot * 2 + 1] = prev2;
+    }
+  }
+}
+
+__global__ void scatter_slot_drafts_kernel(int32_t B, const int32_t* __restrict__ active_slots,
+                                           const int32_t* __restrict__ enable_dflash,
+                                           const kernels::DraftDistribution* __restrict__ batch_dists,
+                                           kernels::DraftDistribution* __restrict__ slot_dists) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t slot = active_slots[b];
+  if (slot < 0) return;
+  const int s = static_cast<int>(threadIdx.x);
+  if (s >= kernels::kDflashDraftSlots) return;
+  kernels::DraftDistribution* dst =
+      slot_dists + static_cast<std::size_t>(slot) * kStepMaxTokens + s;
+  if (enable_dflash != nullptr && enable_dflash[b] == 0) {
+    dst->n = 0;
+  } else {
+    *dst = batch_dists[static_cast<std::size_t>(b) * kernels::kDflashDraftSlots + s];
+  }
+}
+
 }  // namespace
 
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
   if (bytes % 16 != 0) throw std::invalid_argument("step_copy: size must be a multiple of 16");
-  copy16_kernel<<<1, 32, 0, s>>>(static_cast<int4*>(dst), static_cast<const int4*>(src), int(bytes / 16));
+  const int threads = bytes >= 4096 ? 256 : 32;
+  copy16_kernel<<<1, threads, 0, s>>>(static_cast<int4*>(dst), static_cast<const int4*>(src),
+                                      int(bytes / 16));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -605,6 +1070,53 @@ void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              int32_t* out_argmax, cudaStream_t s) {
   log_softmax_gather_kernel<<<rows, 256, 0, s>>>(logits, vocab, ref_ids, K, out_logprobs,
                                                  out_argmax);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_tp2_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                            const kernels::LocalTopKEntry* peer_topk, int32_t T, int32_t K,
+                            const StepInDev* in, StepOutDev* out,
+                            kernels::GdnStepControl* gdn_control,
+                            const kernels::SamplingConfig* config,
+                            const kernels::DraftDistribution* draft_dists, int32_t purpose_single,
+                            cudaStream_t s) {
+  if (T <= 0) return;
+  tp2_verify_accept_kernel<<<1, 32, 0, s>>>(local_topk, peer_topk, T, K, in, out, gdn_control,
+                                            config, draft_dists, purpose_single);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_prep(const BatchStepInDev* in, int32_t B, int32_t T_per_seq,
+                     int32_t* slot_token_counts, const int32_t* state_block_tables,
+                     int32_t max_pages_per_seq, kernels::SamplingConfig* seq_cfgs_out,
+                     kernels::SamplingConfig* row_cfgs_out, int32_t* batch_block_tables_out,
+                     cudaStream_t s) {
+  if (B <= 0) return;
+  batch_prep_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
+      in, B, T_per_seq, slot_token_counts, state_block_tables, max_pages_per_seq, seq_cfgs_out,
+      row_cfgs_out, batch_block_tables_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                                const kernels::LocalTopKEntry* peer_topk, int32_t B,
+                                int32_t T_per_seq, int32_t K, const BatchStepInDev* in,
+                                const kernels::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
+                                const kernels::DraftDistribution* slot_draft_dists,
+                                int32_t* ple_history_dev, int32_t eos_token, cudaStream_t s) {
+  if (B <= 0) return;
+  batched_verify_accept_kernel<<<static_cast<unsigned>(B), 32, 0, s>>>(
+      local_topk, peer_topk, B, T_per_seq, K, in, seq_cfgs, out, slot_draft_dists, ple_history_dev,
+      eos_token);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int32_t* enable_dflash,
+                              const kernels::DraftDistribution* batch_dists,
+                              kernels::DraftDistribution* slot_dists, cudaStream_t s) {
+  if (B <= 0) return;
+  scatter_slot_drafts_kernel<<<static_cast<unsigned>(B), 32, 0, s>>>(
+      B, active_slots, enable_dflash, batch_dists, slot_dists);
   CUDA_CHECK(cudaGetLastError());
 }
 

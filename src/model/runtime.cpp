@@ -1,5 +1,6 @@
 #include "model/runtime.h"
 
+#include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
@@ -21,6 +22,13 @@ namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
 
+struct alignas(16) PrefillSampleScratch {
+    kernels::SamplingConfig cfg;
+    uint64_t step_counter;
+    int32_t token_out;
+    int32_t pad[3];
+};
+
 }  // namespace
 
 ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
@@ -29,7 +37,18 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
                                     std::to_string(dims::kMaxStepTokens));
     }
-    if (options_.logit_rows < dims::kMaxStepTokens) options_.logit_rows = dims::kMaxStepTokens;
+    if (options_.tp_size != 1 && options_.tp_size != 2) {
+        throw std::invalid_argument("tp_size must be 1 or 2");
+    }
+    if (options_.tp_rank < 0 || options_.tp_rank >= options_.tp_size) {
+        throw std::invalid_argument("tp_rank out of range for tp_size");
+    }
+    if (options_.max_running < 1 || options_.max_running > 64) {
+        throw std::invalid_argument("max_running must be in [1, 64]");
+    }
+    const int32_t min_decode_rows =
+        options_.max_running > 1 ? options_.max_running * dims::kMaxStepTokens : 16;
+    if (options_.logit_rows < min_decode_rows) options_.logit_rows = min_decode_rows;
 
     const auto t0 = std::chrono::steady_clock::now();
     config_       = ModelConfig::from_model_dir(options_.model_dir);
@@ -47,15 +66,34 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_prio));
 
     const bool has_dflash = !options_.dflash_dir.empty();
-    if (has_dflash) options_.mtp = false;
+    if (has_dflash || options_.tp_size > 1) options_.mtp = false;
+    if (options_.tp_size > 1 && has_dflash) options_.dflash_use_draft_head = true;
 
     try {
+        if (options_.tp_size > 1) {
+            comm::TpConfig tpc;
+            tpc.rank        = options_.tp_rank;
+            tpc.world_size  = options_.tp_size;
+            tpc.master_addr = options_.tp_master_addr;
+            tpc.master_port = options_.tp_master_port;
+            tpc.rail_a_dev  = options_.tp_rail_a;
+            tpc.rail_b_dev  = options_.tp_rail_b;
+            tpc.gid_index   = options_.tp_gid_index;
+            comm_           = std::make_unique<comm::RdmaTransport>(tpc);
+        }
+
         SafetensorsModel sf(options_.model_dir);
         WeightsOptions wopt;
         wopt.dense_bf16       = options_.dense_bf16;
         wopt.load_mtp_experts = options_.mtp;
         wopt.read_threads     = options_.read_threads;
+        wopt.tp_size          = options_.tp_size;
+        wopt.tp_rank          = options_.tp_rank;
         weights_              = ModelWeights::load(sf, stream_, wopt);
+
+        if (options_.enable_vision) {
+            vision_encoder_ = VisionEncoder::try_load(sf, stream_);
+        }
 
         if (has_dflash) {
             dflash_weights_ =
@@ -83,11 +121,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
             } else {
-                // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
-                // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). Target verification always uses the full 248,320-row lm_head.
                 int32_t draft_vocab_size = kDefaultDraftVocab;
-                const char* env = std::getenv("QWENGINE_DRAFT_VOCAB");
+                const char* env          = std::getenv("QWENGINE_DRAFT_VOCAB");
                 if (!env && has_dflash) env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB");
                 if (env) {
                     const int v = std::atoi(env);
@@ -102,8 +137,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
-            weights_.build_draft_head(vocab, stream_);
-            if (has_dflash) {
+            weights_.build_draft_head(vocab, stream_, &sf);
+            if (has_dflash && options_.tp_size == 1) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
                     if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
@@ -115,7 +150,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             }
             spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
                          double(vocab.size()) * dims::kHidden / double(1 << 20),
-                         has_dflash ? " + 512-token per-sequence supplement" : "");
+                         (has_dflash && options_.tp_size == 1)
+                             ? " + 512-token per-sequence supplement"
+                             : "");
         }
 
         const int32_t eos =
@@ -123,31 +160,36 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
         StateOptions sopt;
-        sopt.max_context     = options_.max_context;
-        sopt.kv_format       = options_.kv;
-        sopt.has_mtp         = options_.mtp;
-        sopt.has_dflash      = has_dflash;
-        sopt.loop_passes     = loop_weights_.num_passes();
-        sopt.loop_core_start = loop_weights_.core_start();
-        sopt.loop_core_end   = loop_weights_.core_end();
-        state_               = std::make_unique<ModelState>(sopt);
+        sopt.max_context      = options_.max_context;
+        sopt.kv_format        = options_.kv;
+        sopt.has_mtp          = options_.mtp;
+        sopt.has_dflash       = has_dflash;
+        sopt.loop_passes      = loop_weights_.num_passes();
+        sopt.loop_core_start  = loop_weights_.core_start();
+        sopt.loop_core_end    = loop_weights_.core_end();
+        sopt.tp_size          = options_.tp_size;
+        sopt.max_running      = options_.max_running;
+        sopt.kv_pages         = options_.kv_pages;
+        sopt.gdn_ckpt_slots   = options_.gdn_ckpt_slots;
+        sopt.dflash_tip_slots = options_.dflash_tip_slots;
+        state_                = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
-        wsopt.max_tokens = options_.prefill_chunk;
-        wsopt.logit_rows = options_.logit_rows;
-        wsopt.max_blocks = (state_->capacity() + 3) / 4;
-        wsopt.dense_bf16 = options_.dense_bf16;
-        wsopt.has_dflash = has_dflash;
-        wsopt.has_loop   = loop_weights_.loaded();
-        wsopt.loop_rank  = std::max(loop_weights_.config().entry_rank,
-                                    loop_weights_.config().mixer_rank);
-        workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
+        wsopt.max_tokens        = options_.prefill_chunk;
+        wsopt.logit_rows        = options_.logit_rows;
+        wsopt.max_blocks        = (state_->capacity() + 3) / 4;
+        wsopt.dense_bf16        = options_.dense_bf16;
+        wsopt.has_dflash        = has_dflash;
+        wsopt.has_loop          = loop_weights_.loaded();
+        wsopt.loop_rank         = std::max(loop_weights_.config().entry_rank,
+                                           loop_weights_.config().mixer_rank);
+        wsopt.tp_size           = options_.tp_size;
+        wsopt.max_running       = options_.max_running;
+        wsopt.max_decode_tokens = min_decode_rows;
+        workspace_              = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
 
-        // Keep the 19.07 GiB PLE table directly in VRAM on 48-96+ GB GPUs (zero page faults,
-        // zero host gather, zero PCIe traffic). On 32 GB GPUs, stay on mmap + parallel gather +
-        // background sequential page-cache pre-warming.
         int force_ple_vram = -1;
         if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
             if (std::strcmp(env, "0") == 0) force_ple_vram = 0;
@@ -161,8 +203,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             (force_ple_vram != 0 && free_vram >= ple_total_bytes + (2ULL << 30));
 
         if (load_ple_vram) {
-            const auto t_ple = std::chrono::steady_clock::now();
-            ple_vram_        = DeviceBuffer(static_cast<std::size_t>(ple_total_bytes));
+            const auto t_ple         = std::chrono::steady_clock::now();
+            ple_vram_                = DeviceBuffer(static_cast<std::size_t>(ple_total_bytes));
             const std::size_t sbytes = static_cast<std::size_t>(ple_store_->shard_bytes());
             PinnedHostBuffer stage[2] = {PinnedHostBuffer(sbytes), PinnedHostBuffer(sbytes)};
             cudaEvent_t copy_done[2]  = {nullptr, nullptr};
@@ -188,9 +230,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             cudaEventDestroy(copy_done[0]);
             cudaEventDestroy(copy_done[1]);
 
-            const io::PleParams& pp    = ple_store_->params();
-            ple_device_table_.data     = static_cast<const std::uint8_t*>(ple_vram_.p);
-            ple_device_table_.eos      = pp.eos;
+            const io::PleParams& pp        = ple_store_->params();
+            ple_device_table_.data         = static_cast<const std::uint8_t*>(ple_vram_.p);
+            ple_device_table_.eos          = pp.eos;
             ple_device_table_.weight_scale = pp.weight_scale;
             std::copy_n(pp.multipliers, 3, ple_device_table_.multipliers);
             std::copy_n(pp.head_sizes, io::kNgramHeads, ple_device_table_.head_sizes);
@@ -208,12 +250,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
         }
+        // Room for tokens[T+1] + positions[T] + mrope_pos[3*(T+1)] + vision_chunk_pos[T].
         const std::size_t in_bytes =
-            sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64);
+            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 64);
         for (int i = 0; i < 2; ++i) {
             input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
             CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
         }
+        prefill_sample_dev_ = DeviceBuffer(sizeof(PrefillSampleScratch));
+        prefill_sample_dev_.fill(0);
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -238,9 +283,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.aux_stream       = aux_stream_;
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
     ctx.loop             = loop_weights_.loaded() ? &loop_weights_ : nullptr;
+    ctx.comm             = comm_.get();
+    ctx.tp_size          = options_.tp_size;
+    ctx.tp_rank          = options_.tp_rank;
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
+    if (comm_ && comm_->is_distributed()) {
+        comm_->barrier();
+    }
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     spdlog::info("runtime ready in {:.1f} s: {}", secs, summary());
@@ -266,6 +317,7 @@ ModelRuntime::~ModelRuntime() {
         }
         cudaStreamDestroy(stream_);
     }
+    comm_.reset();
 }
 
 void ModelRuntime::reset_sequence() {
@@ -273,10 +325,47 @@ void ModelRuntime::reset_sequence() {
     state_->reset(stream_);
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = io::NgramHistory::start(eos);
-    position_  = 0;
-    last_rows_ = 0;
+    history_    = io::NgramHistory::start(eos);
+    position_   = 0;
+    rope_delta_ = 0;
+    last_rows_  = 0;
     reset_dflash_supplement();
+}
+
+EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput> images,
+                                               int32_t min_token_pos) {
+    EncodedVisionBatch batch;
+    if (images.empty()) return batch;
+    if (!vision_encoder_) {
+        throw std::runtime_error("encode_vision: vision encoder is not loaded");
+    }
+    int64_t total_tokens = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        total_tokens += img.token_count;
+    }
+    if (total_tokens <= 0) return batch;
+
+    const std::size_t need_bytes =
+        static_cast<std::size_t>(total_tokens) * dims::kHidden * sizeof(__nv_bfloat16);
+    if (vision_embed_buf_.bytes < need_bytes) {
+        vision_embed_buf_ = DeviceBuffer(need_bytes);
+    }
+    auto* dst = static_cast<__nv_bfloat16*>(vision_embed_buf_.p);
+    batch.token_positions.reserve(static_cast<std::size_t>(total_tokens));
+    int64_t cursor = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
+                                      dst + cursor * dims::kHidden, stream_);
+        for (int32_t i = 0; i < img.token_count; ++i) {
+            batch.token_positions.push_back(img.token_offset + i);
+        }
+        cursor += img.token_count;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    batch.embeds = dst;
+    return batch;
 }
 
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
@@ -302,8 +391,8 @@ void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens) {
             dflash_supp_ids_[std::size_t(dflash_supp_count_++)] = tok;
         } else {
             const int32_t old_tok = dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)];
-            dflash_supp_stamp_[std::size_t(old_tok)]               = 0u;
-            dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)]  = tok;
+            dflash_supp_stamp_[std::size_t(old_tok)]              = 0u;
+            dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)] = tok;
             dflash_supp_write_pos_ = (dflash_supp_write_pos_ + 1) % kernels::kDflashMaxSupplement;
         }
         dflash_supp_stamp_[std::size_t(tok)] = ep;
@@ -342,7 +431,7 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token) {
+                           std::optional<int32_t> next_token, const VisionPrefillInput* vision) {
     if (tokens.empty()) return;
     if (position_ + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
@@ -356,23 +445,25 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
-        // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
         if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision);
         done += std::size_t(T);
+    }
+    if (vision != nullptr) {
+        rope_delta_ = vision->rope_delta;
     }
     if (!hooks) CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, const VisionPrefillInput* vision) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
-    const bool async_pipe = (hooks == nullptr);
+    const bool async_pipe = (hooks == nullptr && vision == nullptr);
     const int32_t slot    = async_pipe ? stage_slot_ : 0;
     if (async_pipe) {
         stage_slot_ ^= 1;
@@ -381,8 +472,6 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
-    // Gather FP8 PLE rows from host RAM/mmap into this slot while the GPU runs the previous chunk
-    // (skipped completely when the PLE table is VRAM-resident).
     if (ple_in_vram()) {
         ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
     } else {
@@ -413,6 +502,47 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
         if (async_pipe) io.ple_done = stage_done_[slot];
+    }
+
+    if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
+        vision->mrope_w != nullptr) {
+        const int32_t ld     = T + 1;
+        int32_t* mrope_stage = pos + T;
+        int32_t* dst_t       = mrope_stage;
+        int32_t* dst_h       = mrope_stage + ld;
+        int32_t* dst_w       = mrope_stage + 2 * ld;
+        std::memcpy(dst_t, vision->mrope_t + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_h, vision->mrope_h + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_w, vision->mrope_w + p0, sizeof(int32_t) * std::size_t(T));
+        const int32_t blk_start = (p0 / 4) * 4;
+        dst_t[T]                = vision->mrope_t[blk_start];
+        dst_h[T]                = vision->mrope_h[blk_start];
+        dst_w[T]                = vision->mrope_w[blk_start];
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, mrope_stage, sizeof(int32_t) * std::size_t(3 * ld),
+                                   cudaMemcpyHostToDevice, stream_));
+        io.mrope_pos = w.mrope_pos;
+        io.mrope_ld  = ld;
+
+        if (vision->total_vision_tokens > 0 && vision->vision_embeds != nullptr &&
+            vision->vision_token_pos != nullptr) {
+            const int32_t* vpos = vision->vision_token_pos;
+            const int32_t vn    = vision->total_vision_tokens;
+            const int32_t* lo   = std::lower_bound(vpos, vpos + vn, p0);
+            const int32_t* hi   = std::lower_bound(lo, vpos + vn, p0 + T);
+            const int32_t cnt   = static_cast<int32_t>(hi - lo);
+            if (cnt > 0) {
+                const int32_t first_idx = static_cast<int32_t>(lo - vpos);
+                int32_t* vchunk_stage   = mrope_stage + 3 * ld;
+                for (int32_t i = 0; i < cnt; ++i) vchunk_stage[i] = lo[i] - p0;
+                CUDA_CHECK(cudaMemcpyAsync(w.vision_chunk_pos, vchunk_stage,
+                                           sizeof(int32_t) * std::size_t(cnt),
+                                           cudaMemcpyHostToDevice, stream_));
+                io.vision_embeds =
+                    vision->vision_embeds + std::size_t(first_idx) * dims::kHidden;
+                io.vision_chunk_pos = w.vision_chunk_pos;
+                io.vision_count     = cnt;
+            }
+        }
     }
 
     forward_->embed(io, stream_);
@@ -469,6 +599,154 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
 }
 
+void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int32_t> tokens,
+                                       int32_t start_pos, std::span<const int32_t> block_table,
+                                       const io::NgramHistory& history,
+                                       io::NgramHistory* history_out, bool compute_last_logits,
+                                       const kernels::SamplingConfig* sample_cfg, uint64_t seed,
+                                       int32_t* first_token_out, const VisionChunkInput* vision) {
+    if (tokens.empty()) return;
+    const int32_t T = static_cast<int32_t>(tokens.size());
+    if (T > options_.prefill_chunk) {
+        throw std::invalid_argument("prefill_paged_chunk: chunk exceeds prefill_chunk");
+    }
+    if (start_pos < 0 || start_pos + T > options_.max_context) {
+        throw std::length_error("prefill_paged_chunk: chunk exceeds max_context");
+    }
+
+    Workspace& w = ws();
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (!block_table.empty()) {
+        state_->upload_block_table(active_slot, block_table, 0, stream_);
+    }
+
+    if (ple_in_vram()) {
+        ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else {
+        ple_store_->gather_tokens(tokens.data(), T, history,
+                                  static_cast<uint8_t*>(ple_buf_[0].data()));
+    }
+
+    auto* stage = static_cast<int32_t*>(input_staging_[0]->data());
+    std::memcpy(stage, tokens.data(), sizeof(int32_t) * std::size_t(T));
+    stage[T]     = 0;
+    int32_t* pos = stage + T + 1;
+    for (int32_t t = 0; t < T; ++t) pos[t] = start_pos + t;
+    CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t) * std::size_t(T + 1),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
+                               cudaMemcpyHostToDevice, stream_));
+
+    StepIo io;
+    io.T             = T;
+    io.tokens        = w.tokens;
+    io.positions     = w.positions;
+    io.pass          = Pass::Prefill;
+    io.last_position = start_pos + T - 1;
+    io.ple_prev1     = history.prev1;
+    io.ple_prev2     = history.prev2;
+    io.active_slot   = active_slot;
+    io.block_table   = state_->block_table_slot(active_slot);
+    if (!ple_in_vram()) {
+        io.ple_rows = static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
+    }
+
+    if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
+        vision->mrope_w != nullptr) {
+        const int32_t ld     = T + 1;
+        int32_t* mrope_stage = pos + T;
+        int32_t* dst_t       = mrope_stage;
+        int32_t* dst_h       = mrope_stage + ld;
+        int32_t* dst_w       = mrope_stage + 2 * ld;
+        if (vision->full_prompt_mrope) {
+            std::memcpy(dst_t, vision->mrope_t + start_pos, sizeof(int32_t) * std::size_t(T));
+            std::memcpy(dst_h, vision->mrope_h + start_pos, sizeof(int32_t) * std::size_t(T));
+            std::memcpy(dst_w, vision->mrope_w + start_pos, sizeof(int32_t) * std::size_t(T));
+            const int32_t blk_start = (start_pos / 4) * 4;
+            dst_t[T]                = vision->mrope_t[blk_start];
+            dst_h[T]                = vision->mrope_h[blk_start];
+            dst_w[T]                = vision->mrope_w[blk_start];
+        } else {
+            std::memcpy(dst_t, vision->mrope_t, sizeof(int32_t) * std::size_t(T));
+            std::memcpy(dst_h, vision->mrope_h, sizeof(int32_t) * std::size_t(T));
+            std::memcpy(dst_w, vision->mrope_w, sizeof(int32_t) * std::size_t(T));
+            const int32_t blk_idx = (vision->mrope_len > T) ? T : 0;
+            dst_t[T]              = vision->mrope_t[blk_idx];
+            dst_h[T]              = vision->mrope_h[blk_idx];
+            dst_w[T]              = vision->mrope_w[blk_idx];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, mrope_stage, sizeof(int32_t) * std::size_t(3 * ld),
+                                   cudaMemcpyHostToDevice, stream_));
+        io.mrope_pos = w.mrope_pos;
+        io.mrope_ld  = ld;
+
+        if (vision->vision_count > 0 && vision->vision_embeds != nullptr &&
+            vision->vision_chunk_pos != nullptr) {
+            int32_t* vchunk_stage = mrope_stage + 3 * ld;
+            std::memcpy(vchunk_stage, vision->vision_chunk_pos,
+                        sizeof(int32_t) * std::size_t(vision->vision_count));
+            CUDA_CHECK(cudaMemcpyAsync(w.vision_chunk_pos, vchunk_stage,
+                                       sizeof(int32_t) * std::size_t(vision->vision_count),
+                                       cudaMemcpyHostToDevice, stream_));
+            io.vision_embeds    = vision->vision_embeds;
+            io.vision_chunk_pos = w.vision_chunk_pos;
+            io.vision_count     = vision->vision_count;
+        }
+    }
+
+    forward_->embed(io, stream_);
+    forward_->all_layers(io, stream_);
+    if (dflash_weights_.loaded()) {
+        forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_, active_slot);
+    }
+
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    const io::NgramHistory next_hist = history.advanced(tokens.data(), T, eos);
+    if (history_out != nullptr) *history_out = next_hist;
+    const int32_t hpair[2] = {next_hist.prev1, next_hist.prev2};
+    CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(active_slot), hpair, sizeof(hpair),
+                               cudaMemcpyHostToDevice, stream_));
+
+    if (compute_last_logits && first_token_out != nullptr) {
+        const float* x_last = w.X + std::size_t(T - 1) * dims::kStreamHidden;
+        forward_->final_mixer(weights_.mixer(), x_last, 1, w.mix, stream_);
+        forward_->lm_head(w.mix, 1, w.logits, stream_);
+
+        PrefillSampleScratch h_sc{};
+        if (sample_cfg != nullptr) h_sc.cfg = *sample_cfg;
+        h_sc.cfg.token_counts = nullptr;
+        if (seed != 0) h_sc.cfg.seed = seed;
+        h_sc.step_counter = static_cast<uint64_t>(start_pos + T - 1);
+        h_sc.token_out    = 0;
+
+        auto* d_sc = static_cast<PrefillSampleScratch*>(prefill_sample_dev_.p);
+        CUDA_CHECK(cudaMemcpyAsync(d_sc, &h_sc, sizeof(h_sc), cudaMemcpyHostToDevice, stream_));
+        if (options_.tp_size > 1) {
+            const int32_t v_local = dims::kVocab / options_.tp_size;
+            const int32_t v_off   = options_.tp_rank * v_local;
+            constexpr int32_t kK  = 20;
+            kernels::head_local_topk(w.logits, 1, v_local, v_off, kK, &d_sc->cfg, nullptr,
+                                     w.local_topk, stream_);
+            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
+                                           reinterpret_cast<const comm::TopKPair*>(w.local_topk),
+                                           reinterpret_cast<comm::TopKPair*>(w.peer_topk), 1, kK);
+            kernels::head_sample_from_merged_topk(w.local_topk, w.peer_topk, 1, kK, &d_sc->cfg,
+                                                  h_sc.cfg.seed, &d_sc->step_counter,
+                                                  &d_sc->token_out, nullptr, stream_);
+        } else {
+            kernels::sample(w.logits, 1, dims::kVocab, &d_sc->cfg, w.positions + (T - 1),
+                            kernels::kSamplePurposePrefill, &d_sc->token_out, w.sample_ws,
+                            w.sample_ws_bytes, stream_);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream_));
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 std::size_t ModelRuntime::snapshot_bytes() const {
     std::size_t total = 0;
     for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
@@ -509,13 +787,15 @@ std::string ModelRuntime::summary() const {
     constexpr double kGiB = double(1ull << 30);
     std::ostringstream o;
     o << std::fixed << std::setprecision(2)
+      << "tp=" << options_.tp_size << " rank=" << options_.tp_rank << ", "
       << "dense " << double(weights_.dense_vram_bytes()) / kGiB << " GiB, "
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
       << double(ple_store_->table_bytes()) / kGiB << " GiB, "
-      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
+      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk
+      << ", slots " << options_.max_running << ", kv_pages " << state_->kv_pages() << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
                                                       : "bf16")
@@ -523,6 +803,9 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (vision_encoder_) {
+        o << ", vision " << double(vision_encoder_->vram_bytes()) / double(1 << 20) << " MiB";
     }
     if (loop_weights_.loaded()) {
         o << ", loop T=" << loop_weights_.num_passes() << " ("

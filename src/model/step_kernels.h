@@ -3,6 +3,7 @@
 // Small device-side glue for decode/verify steps: round transition after acceptance, selection of
 // the accepted column's MTP state, and single-token step bookkeeping.
 #include "core/model_dims.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 
@@ -13,8 +14,10 @@
 
 namespace qwengine::model {
 
-inline constexpr int32_t kStepMaxTokens = dims::kMaxStepTokens;
-inline constexpr int32_t kMtpDrafts = 3;
+inline constexpr int32_t kStepMaxTokens  = dims::kMaxStepTokens;
+inline constexpr int32_t kMtpDrafts      = 3;
+inline constexpr int32_t kMaxBatchSeqs   = 32;
+inline constexpr int32_t kMaxBatchTokens = kMaxBatchSeqs * kStepMaxTokens;  // 256
 
 // Device-resident step inputs, refreshed from device-mapped host memory at the start of every graph.
 struct alignas(16) StepInDev {
@@ -24,9 +27,10 @@ struct alignas(16) StepInDev {
   int32_t k;                          // drafts in this step (T = k + 1)
   int32_t length;                     // committed length (RNG position base)
   uint32_t seq;                       // exchange sequence number
-  int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
+  int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash drafts d1..dk
   int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
-  int32_t pad[2];                     // keep sizeof(StepInDev) a multiple of 16 bytes
+  int32_t rope_delta;                 // vision 3D mRoPE delta for post-vision decode (0 for text)
+  int32_t pad;                        // keep sizeof(StepInDev) a multiple of 16 bytes
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
@@ -142,5 +146,69 @@ void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int
 void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              const int32_t* ref_ids, int32_t K, float* out_logprobs,
                              int32_t* out_argmax, cudaStream_t s);
+
+// TP=2 single-sequence sampling / speculative verify-accept from exchanged Top-K candidates.
+// Handles both T == 1 (decode / first_token) and T > 1 (speculative verify), updating out_dev,
+// gdn_control (when non-null and T > 1), and config->token_counts (when non-null).
+void step_tp2_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                            const kernels::LocalTopKEntry* peer_topk, int32_t T, int32_t K,
+                            const StepInDev* in, StepOutDev* out,
+                            kernels::GdnStepControl* gdn_control,
+                            const kernels::SamplingConfig* config,
+                            const kernels::DraftDistribution* draft_dists, int32_t purpose_single,
+                            cudaStream_t s);
+
+// ---------------------------------------------------------------------------------------------
+// Continuous-batching multi-sequence decode/verify device I/O & glue kernels.
+
+struct alignas(16) BatchStepInDev {
+  int32_t tokens[kMaxBatchTokens];                // [B * T], 0 for padded seqs
+  int32_t positions[kMaxBatchTokens];             // [B * T], -1 for padded seqs
+  int32_t drafts[kMaxBatchTokens];                // [B * T], drafts[b*T + 0..draft_counts[b]-1]
+  int32_t active_slots[kMaxBatchSeqs];            // [B], -1 for padded seqs
+  int32_t pos0[kMaxBatchSeqs];                    // [B], -1 for padded seqs
+  int32_t draft_counts[kMaxBatchSeqs];            // [B], 0..T-1
+  int32_t draft_kind[kMaxBatchSeqs];              // [B], 1 if drafts carry DFlash2 dists
+  int32_t enable_dflash[kMaxBatchSeqs];           // [B], 1 if seq drafts next block
+  uint32_t seq_steps[kMaxBatchSeqs];              // [B], RNG counter for DFlash2
+  int32_t rope_deltas[kMaxBatchSeqs];             // [B], mRoPE delta (0 for text)
+  kernels::SamplingConfig cfgs[kMaxBatchSeqs];    // [B]
+};
+
+struct alignas(16) BatchStepOutDev {
+  int32_t licensed[kMaxBatchTokens];              // [B * T]
+  int32_t licensed_count[kMaxBatchSeqs];          // [B], 0 for padded seqs, 1..T for active
+  int32_t accepted[kMaxBatchSeqs];                // [B], 0..T-1
+  int32_t anchor[kMaxBatchSeqs];                  // [B], -1 for padded seqs
+  int32_t next_drafts[kMaxBatchSeqs * kernels::kDflashDraftSlots];  // [B][7]
+  int32_t pad[kMaxBatchSeqs];                     // keep 16B alignment
+};
+
+static_assert(sizeof(BatchStepInDev) % 16 == 0, "BatchStepInDev must be 16B-aligned");
+static_assert(sizeof(BatchStepOutDev) % 16 == 0, "BatchStepOutDev must be 16B-aligned");
+
+// Expands per-sequence SamplingConfigs into per-row configs (binding per-slot token_counts) and
+// gathers each active sequence's physical KV block table from state_block_tables[slot] into
+// batch_block_tables[b].
+void step_batch_prep(const BatchStepInDev* in, int32_t B, int32_t T_per_seq,
+                     int32_t* slot_token_counts, const int32_t* state_block_tables,
+                     int32_t max_pages_per_seq, kernels::SamplingConfig* seq_cfgs_out,
+                     kernels::SamplingConfig* row_cfgs_out, int32_t* batch_block_tables_out,
+                     cudaStream_t s);
+
+// Batched exact Top-K merge + greedy / Leviathan speculative verify-accept across B sequences.
+// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr). Updates per-slot
+// token_counts and device PLE history [max_running][2].
+void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                                const kernels::LocalTopKEntry* peer_topk, int32_t B,
+                                int32_t T_per_seq, int32_t K, const BatchStepInDev* in,
+                                const kernels::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
+                                const kernels::DraftDistribution* slot_draft_dists,
+                                int32_t* ple_history_dev, int32_t eos_token, cudaStream_t s);
+
+// Scatters per-batch DFlash2 draft distributions [B][7] into per-slot storage [max_running][8].
+void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int32_t* enable_dflash,
+                              const kernels::DraftDistribution* batch_dists,
+                              kernels::DraftDistribution* slot_dists, cudaStream_t s);
 
 }  // namespace qwengine::model

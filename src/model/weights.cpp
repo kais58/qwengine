@@ -32,38 +32,55 @@ float bf16_to_f32(std::uint16_t bits) {
     return f;
 }
 
-// Per-layer NVFP4 expert byte sizes (256 experts, H=2048, I=512).
-struct ExpertLayerBytes {
-    static constexpr std::uint64_t kW13Codes =
-        std::uint64_t(kExperts) * (2 * kExpertInter) * (kHidden / 2);     // 256*1024*1024 = 256 MiB
-    static constexpr std::uint64_t kW13Scales =
-        std::uint64_t(kExperts) * (2 * kExpertInter) * (kHidden / 16);    // 256*1024*128  = 32 MiB
-    static constexpr std::uint64_t kW2Codes =
-        std::uint64_t(kExperts) * kHidden * (kExpertInter / 2);           // 256*2048*256  = 128 MiB
-    static constexpr std::uint64_t kW2Scales =
-        std::uint64_t(kExperts) * kHidden * (kExpertInter / 16);          // 256*2048*32   = 16 MiB
-    static constexpr std::uint64_t kFactors =
-        align_up_u64(std::uint64_t(kExperts) * sizeof(float));            // 1024 B
+// Per-layer NVFP4 expert byte sizes (256 experts, H=2048, I = 512/tp_size).
+struct ExpertLayerLayout {
+    std::int32_t inter_dim = kExpertInter;
+    std::uint64_t w13_codes  = 0;
+    std::uint64_t w13_scales = 0;
+    std::uint64_t w2_codes   = 0;
+    std::uint64_t w2_scales  = 0;
+    std::uint64_t factors    = 0;
 
-    static constexpr std::uint64_t kOffW13Codes  = 0;
-    static constexpr std::uint64_t kOffW13Scales = align_up_u64(kOffW13Codes + kW13Codes);
-    static constexpr std::uint64_t kOffW13GateF  = align_up_u64(kOffW13Scales + kW13Scales);
-    static constexpr std::uint64_t kOffW13UpF    = align_up_u64(kOffW13GateF + kFactors);
-    static constexpr std::uint64_t kOffW2Codes   = align_up_u64(kOffW13UpF + kFactors);
-    static constexpr std::uint64_t kOffW2Scales  = align_up_u64(kOffW2Codes + kW2Codes);
-    static constexpr std::uint64_t kOffW2F       = align_up_u64(kOffW2Scales + kW2Scales);
-    static constexpr std::uint64_t kTotal        = align_up_u64(kOffW2F + kFactors);
+    std::uint64_t off_w13_codes  = 0;
+    std::uint64_t off_w13_scales = 0;
+    std::uint64_t off_w13_gate_f = 0;
+    std::uint64_t off_w13_up_f   = 0;
+    std::uint64_t off_w2_codes   = 0;
+    std::uint64_t off_w2_scales  = 0;
+    std::uint64_t off_w2_f       = 0;
+    std::uint64_t total          = 0;
+
+    static ExpertLayerLayout for_tp(int tp_size) {
+        ExpertLayerLayout L;
+        L.inter_dim  = kExpertInter / tp_size;
+        L.w13_codes  = std::uint64_t(kExperts) * (2 * L.inter_dim) * (kHidden / 2);
+        L.w13_scales = std::uint64_t(kExperts) * (2 * L.inter_dim) * (kHidden / 16);
+        L.w2_codes   = std::uint64_t(kExperts) * kHidden * (L.inter_dim / 2);
+        L.w2_scales  = std::uint64_t(kExperts) * kHidden * (L.inter_dim / 16);
+        L.factors    = align_up_u64(std::uint64_t(kExperts) * sizeof(float));
+
+        L.off_w13_codes  = 0;
+        L.off_w13_scales = align_up_u64(L.off_w13_codes + L.w13_codes);
+        L.off_w13_gate_f = align_up_u64(L.off_w13_scales + L.w13_scales);
+        L.off_w13_up_f   = align_up_u64(L.off_w13_gate_f + L.factors);
+        L.off_w2_codes   = align_up_u64(L.off_w13_up_f + L.factors);
+        L.off_w2_scales  = align_up_u64(L.off_w2_codes + L.w2_codes);
+        L.off_w2_f       = align_up_u64(L.off_w2_scales + L.w2_scales);
+        L.total          = align_up_u64(L.off_w2_f + L.factors);
+        return L;
+    }
 };
 
-kernels::Nvfp4Experts bind_experts(std::uint8_t* base) {
+kernels::Nvfp4Experts bind_experts(std::uint8_t* base, const ExpertLayerLayout& L) {
     kernels::Nvfp4Experts e{};
-    e.w13             = base + ExpertLayerBytes::kOffW13Codes;
-    e.w13_scale       = base + ExpertLayerBytes::kOffW13Scales;
-    e.w13_gate_factor = reinterpret_cast<const float*>(base + ExpertLayerBytes::kOffW13GateF);
-    e.w13_up_factor   = reinterpret_cast<const float*>(base + ExpertLayerBytes::kOffW13UpF);
-    e.w2              = base + ExpertLayerBytes::kOffW2Codes;
-    e.w2_scale        = base + ExpertLayerBytes::kOffW2Scales;
-    e.w2_factor       = reinterpret_cast<const float*>(base + ExpertLayerBytes::kOffW2F);
+    e.w13             = base + L.off_w13_codes;
+    e.w13_scale       = base + L.off_w13_scales;
+    e.w13_gate_factor = reinterpret_cast<const float*>(base + L.off_w13_gate_f);
+    e.w13_up_factor   = reinterpret_cast<const float*>(base + L.off_w13_up_f);
+    e.w2              = base + L.off_w2_codes;
+    e.w2_scale        = base + L.off_w2_scales;
+    e.w2_factor       = reinterpret_cast<const float*>(base + L.off_w2_f);
+    e.inter_dim       = L.inter_dim;
     return e;
 }
 
@@ -87,12 +104,25 @@ struct DenseBuilder {
 
 enum class DenseKind { Fp8Row, Bf16, F32, F32OnePlus };
 
+struct TensorSlice {
+    std::string name;
+    // Row/flat slice (when col_stride == 0): reads [elem_offset .. elem_offset + elem_count).
+    // elem_count < 0 means read the entire tensor.
+    std::int64_t elem_offset = 0;
+    std::int64_t elem_count  = -1;
+    // Column slice (when col_stride > 0): source is [rows, col_stride]; copies cols
+    // [col_offset .. col_offset + take_cols) for each row.
+    std::int32_t col_stride  = 0;
+    std::int32_t col_offset  = 0;
+    std::int32_t take_cols   = 0;
+};
+
 struct DensePlanItem {
     DenseKind kind;
     std::int32_t n     = 0;
     std::int32_t src_n = 0;
     std::int32_t k     = 0;  // 1 for 1D F32
-    std::vector<std::string> srcs;
+    std::vector<TensorSlice> srcs;
     bool grup_permute = false;
     std::uint64_t data_off   = 0;
     std::uint64_t scale_off  = 0;
@@ -100,24 +130,79 @@ struct DensePlanItem {
     void* target_ptr         = nullptr;  // Fp8Weight*, Bf16Weight*, or F32Weight*
 };
 
-void read_bf16_concat(const SafetensorsModel& model, const std::vector<std::string>& srcs,
+TensorSlice full_slice(std::string name) { return TensorSlice{std::move(name)}; }
+
+TensorSlice row_slice(std::string name, std::int64_t elem_offset, std::int64_t elem_count) {
+    TensorSlice s;
+    s.name        = std::move(name);
+    s.elem_offset = elem_offset;
+    s.elem_count  = elem_count;
+    return s;
+}
+
+TensorSlice col_slice(std::string name, std::int32_t col_stride, std::int32_t col_offset,
+                      std::int32_t take_cols) {
+    TensorSlice s;
+    s.name       = std::move(name);
+    s.col_stride = col_stride;
+    s.col_offset = col_offset;
+    s.take_cols  = take_cols;
+    return s;
+}
+
+void read_bf16_slices(const SafetensorsModel& model, const std::vector<TensorSlice>& srcs,
                       std::int64_t expect_elems, std::uint16_t* dst, std::uint64_t& bytes_read) {
     std::int64_t done = 0;
-    for (const auto& name : srcs) {
-        const auto ref = model.at(name);
+    std::vector<std::uint16_t> full_buf;
+    for (const auto& sl : srcs) {
+        const auto ref = model.at(sl.name);
         if (ref->dtype != "BF16") {
-            throw std::runtime_error("weights: expected BF16 for " + name + ", got " + ref->dtype);
+            throw std::runtime_error("weights: expected BF16 for " + sl.name + ", got " +
+                                     ref->dtype);
         }
-        const std::int64_t elems = ref->numel();
-        if (done + elems > expect_elems) {
-            throw std::runtime_error("weights: size overflow reading " + name);
+        const std::int64_t total_elems = ref->numel();
+        if (sl.col_stride > 0) {
+            if (total_elems % sl.col_stride != 0 ||
+                sl.col_offset + sl.take_cols > sl.col_stride) {
+                throw std::runtime_error("weights: invalid col_slice for " + sl.name);
+            }
+            const std::int64_t rows  = total_elems / sl.col_stride;
+            const std::int64_t elems = rows * sl.take_cols;
+            if (done + elems > expect_elems) {
+                throw std::runtime_error("weights: size overflow reading col_slice " + sl.name);
+            }
+            full_buf.resize(std::size_t(total_elems));
+            ref.file->read(*ref.tensor, full_buf.data());
+            bytes_read += ref->bytes;
+            for (std::int64_t r = 0; r < rows; ++r) {
+                std::memcpy(dst + done + r * sl.take_cols,
+                            full_buf.data() + r * sl.col_stride + sl.col_offset,
+                            std::size_t(sl.take_cols) * sizeof(std::uint16_t));
+            }
+            done += elems;
+        } else if (sl.elem_count < 0) {
+            if (done + total_elems > expect_elems) {
+                throw std::runtime_error("weights: size overflow reading " + sl.name);
+            }
+            ref.file->read(*ref.tensor, dst + done);
+            bytes_read += ref->bytes;
+            done += total_elems;
+        } else {
+            if (sl.elem_offset < 0 || sl.elem_offset + sl.elem_count > total_elems) {
+                throw std::runtime_error("weights: invalid row_slice for " + sl.name);
+            }
+            if (done + sl.elem_count > expect_elems) {
+                throw std::runtime_error("weights: size overflow reading row_slice " + sl.name);
+            }
+            const std::size_t byte_off = std::size_t(sl.elem_offset) * sizeof(std::uint16_t);
+            const std::size_t nb       = std::size_t(sl.elem_count) * sizeof(std::uint16_t);
+            ref.file->read_range(ref->offset + byte_off, nb, dst + done);
+            bytes_read += nb;
+            done += sl.elem_count;
         }
-        ref.file->read(*ref.tensor, dst + done);
-        bytes_read += ref->bytes;
-        done += elems;
     }
     if (done != expect_elems) {
-        throw std::runtime_error("weights: element count mismatch for " + srcs.front() +
+        throw std::runtime_error("weights: element count mismatch for " + srcs.front().name +
                                  " (got " + std::to_string(done) + ", expected " +
                                  std::to_string(expect_elems) + ")");
     }
@@ -132,6 +217,17 @@ void read_single_u8(const SafetensorsModel& model, const std::string& name,
     }
     ref.file->read(*ref.tensor, dst);
     bytes_read += ref->bytes;
+}
+
+void read_range_u8(const SafetensorsModel& model, const std::string& name,
+                   std::uint64_t expect_total_bytes, std::uint64_t byte_off,
+                   std::uint64_t read_bytes, std::uint8_t* dst, std::uint64_t& bytes_read) {
+    const auto ref = model.at(name);
+    if (ref->bytes != expect_total_bytes || byte_off + read_bytes > expect_total_bytes) {
+        throw std::runtime_error("weights: " + name + " range mismatch");
+    }
+    ref.file->read_range(ref->offset + byte_off, read_bytes, dst);
+    bytes_read += read_bytes;
 }
 
 float read_scalar_f32(const SafetensorsModel& model, const std::string& name,
@@ -150,14 +246,26 @@ float read_scalar_f32(const SafetensorsModel& model, const std::string& name,
 
 ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stream,
                                 const WeightsOptions& options) {
+    if (options.tp_size != 1 && options.tp_size != 2) {
+        throw std::invalid_argument("weights: tp_size must be 1 or 2");
+    }
+    if (options.tp_rank < 0 || options.tp_rank >= options.tp_size) {
+        throw std::invalid_argument("weights: tp_rank out of range");
+    }
+    const int tp     = options.tp_size;
+    const int r      = options.tp_rank;
+    const auto exp_L = ExpertLayerLayout::for_tp(tp);
+
     const auto t0 = std::chrono::steady_clock::now();
     ModelWeights w;
+    w.tp_size_ = tp;
+    w.tp_rank_ = r;
     std::vector<DensePlanItem> plan;
     DenseBuilder b;
     b.dense_bf16 = options.dense_bf16;
 
     auto add_fp8 = [&](Fp8Weight* dst, std::int32_t n, std::int32_t k,
-                       std::vector<std::string> srcs, bool grup = false) {
+                       std::vector<TensorSlice> srcs, bool grup = false) {
         DensePlanItem it;
         it.kind         = DenseKind::Fp8Row;
         it.n            = n;
@@ -173,7 +281,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         plan.push_back(std::move(it));
     };
     auto add_bf16 = [&](Bf16Weight* dst, std::int32_t n, std::int32_t k,
-                        std::vector<std::string> srcs, std::int32_t padded_n = 0) {
+                        std::vector<TensorSlice> srcs, std::int32_t padded_n = 0) {
         const std::int32_t out_n = padded_n > 0 ? padded_n : n;
         DensePlanItem it;
         it.kind       = DenseKind::Bf16;
@@ -185,49 +293,92 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         it.target_ptr = dst;
         plan.push_back(std::move(it));
     };
-    auto add_f32 = [&](F32Weight* dst, std::int32_t count, std::string src, bool onepw) {
+    auto add_f32_slices = [&](F32Weight* dst, std::int32_t count, std::vector<TensorSlice> srcs,
+                              bool onepw) {
         DensePlanItem it;
         it.kind       = onepw ? DenseKind::F32OnePlus : DenseKind::F32;
         it.n          = count;
         it.k          = 1;
-        it.srcs       = {std::move(src)};
+        it.srcs       = std::move(srcs);
         it.data_off   = b.alloc_dense(std::uint64_t(count) * sizeof(float));
         it.target_ptr = dst;
         plan.push_back(std::move(it));
+    };
+    auto add_f32 = [&](F32Weight* dst, std::int32_t count, std::string src, bool onepw) {
+        add_f32_slices(dst, count, {full_slice(std::move(src))}, onepw);
     };
 
     const std::string hfp = "model.language_model.";
     auto add_gr = [&](GrWeights& g, const std::string& pfx) {
         add_f32(&g.hc_norm, kStreamHidden, pfx + ".hc_norm.weight", true);
-        add_fp8(&g.down, kGrLowRank, kStreamHidden, {pfx + ".input_mix_weight_down.weight"});
-        add_fp8(&g.up, kStreamHidden, kGrLowRankPadded, {pfx + ".input_mix_weight_up.weight"}, true);
-        add_bf16(&g.inject, kStreams, kStreamHidden, {pfx + ".block_inject_weight.weight"});
+        add_fp8(&g.down, kGrLowRank, kStreamHidden, {full_slice(pfx + ".input_mix_weight_down.weight")});
+        add_fp8(&g.up, kStreamHidden, kGrLowRankPadded,
+                {full_slice(pfx + ".input_mix_weight_up.weight")}, true);
+        add_bf16(&g.inject, kStreams, kStreamHidden, {full_slice(pfx + ".block_inject_weight.weight")});
     };
     auto add_mixer = [&](MixerWeights& m, const std::string& pfx) {
         add_f32(&m.hc_norm, kStreamHidden, pfx + ".hc_norm.weight", true);
-        add_fp8(&m.down, kGrLowRank, kStreamHidden, {pfx + ".input_mix_weight_down.weight"});
-        add_fp8(&m.up, kStreamHidden, kGrLowRankPadded, {pfx + ".input_mix_weight_up.weight"}, true);
+        add_fp8(&m.down, kGrLowRank, kStreamHidden, {full_slice(pfx + ".input_mix_weight_down.weight")});
+        add_fp8(&m.up, kStreamHidden, kGrLowRankPadded,
+                {full_slice(pfx + ".input_mix_weight_up.weight")}, true);
     };
     auto add_qsa = [&](QsaWeights& q, const std::string& pfx) {
-        add_fp8(&q.qkv, kQsaQkvRows, kHidden,
-                {pfx + ".q_proj.weight", pfx + ".k_proj.weight", pfx + ".v_proj.weight"});
+        if (tp == 1) {
+            add_fp8(&q.qkv, kQsaQkvRows, kHidden,
+                    {full_slice(pfx + ".q_proj.weight"), full_slice(pfx + ".k_proj.weight"),
+                     full_slice(pfx + ".v_proj.weight")});
+            add_fp8(&q.o, kHidden, kQsaAttnOut, {full_slice(pfx + ".o_proj.weight")});
+        } else {
+            const std::int32_t q_rows  = kQsaQProjRows / tp;                // 4096
+            const std::int32_t kv_rows = (kQsaKvHeads / tp) * kQsaHeadDim;  // 256
+            add_fp8(&q.qkv, q_rows + 2 * kv_rows, kHidden,
+                    {row_slice(pfx + ".q_proj.weight", std::int64_t(r) * q_rows * kHidden,
+                               std::int64_t(q_rows) * kHidden),
+                     row_slice(pfx + ".k_proj.weight", std::int64_t(r) * kv_rows * kHidden,
+                               std::int64_t(kv_rows) * kHidden),
+                     row_slice(pfx + ".v_proj.weight", std::int64_t(r) * kv_rows * kHidden,
+                               std::int64_t(kv_rows) * kHidden)});
+            const std::int32_t o_k = kQsaAttnOut / tp;  // 2048
+            add_fp8(&q.o, kHidden, o_k,
+                    {col_slice(pfx + ".o_proj.weight", kQsaAttnOut, r * o_k, o_k)});
+        }
         add_f32(&q.q_norm, kQsaHeadDim, pfx + ".q_norm.weight", true);
         add_f32(&q.k_norm, kQsaHeadDim, pfx + ".k_norm.weight", true);
-        add_fp8(&q.o, kHidden, kQsaAttnOut, {pfx + ".o_proj.weight"});
-        add_bf16(&q.idx_qk, kIndexerRows, kHidden, {pfx + ".indexer.index_qk_proj.weight"});
+        add_bf16(&q.idx_qk, kIndexerRows, kHidden, {full_slice(pfx + ".indexer.index_qk_proj.weight")});
         add_f32(&q.idx_q_norm, kIndexerHeadDim, pfx + ".indexer.q_layernorm.weight", true);
         add_f32(&q.idx_k_norm, kIndexerHeadDim, pfx + ".indexer.k_layernorm.weight", true);
     };
     auto add_moe = [&](MoeWeights& m, const std::string& pfx) {
         add_bf16(&m.router, kRouterRows, kHidden,
-                 {pfx + ".gate.weight", pfx + ".shared_expert_gate.weight"}, kRouterStride);
-        add_fp8(&m.shared_gate_up, 2 * kSharedInter, kHidden,
-                {pfx + ".shared_expert.gate_proj.weight", pfx + ".shared_expert.up_proj.weight"});
-        add_fp8(&m.shared_down, kHidden, kSharedInter, {pfx + ".shared_expert.down_proj.weight"});
+                 {full_slice(pfx + ".gate.weight"), full_slice(pfx + ".shared_expert_gate.weight")},
+                 kRouterStride);
+        if (tp == 1) {
+            add_fp8(&m.shared_gate_up, 2 * kSharedInter, kHidden,
+                    {full_slice(pfx + ".shared_expert.gate_proj.weight"),
+                     full_slice(pfx + ".shared_expert.up_proj.weight")});
+            add_fp8(&m.shared_down, kHidden, kSharedInter,
+                    {full_slice(pfx + ".shared_expert.down_proj.weight")});
+        } else {
+            const std::int32_t sh = kSharedInter / tp;  // 256
+            add_fp8(&m.shared_gate_up, 2 * sh, kHidden,
+                    {row_slice(pfx + ".shared_expert.gate_proj.weight",
+                               std::int64_t(r) * sh * kHidden, std::int64_t(sh) * kHidden),
+                     row_slice(pfx + ".shared_expert.up_proj.weight",
+                               std::int64_t(r) * sh * kHidden, std::int64_t(sh) * kHidden)});
+            add_fp8(&m.shared_down, kHidden, sh,
+                    {col_slice(pfx + ".shared_expert.down_proj.weight", kSharedInter, r * sh, sh)});
+        }
     };
 
     // Main model dense weights.
-    add_fp8(&w.lm_head_, kVocab, kHidden, {"lm_head.weight"});
+    if (tp == 1) {
+        add_fp8(&w.lm_head_, kVocab, kHidden, {full_slice("lm_head.weight")});
+    } else {
+        const std::int32_t v_local = kVocab / tp;  // 124160
+        add_fp8(&w.lm_head_, v_local, kHidden,
+                {row_slice("lm_head.weight", std::int64_t(r) * v_local * kHidden,
+                           std::int64_t(v_local) * kHidden)});
+    }
     add_mixer(w.mixer_, hfp + "hyper_connection_mixer");
     for (int i = 0; i < kLayers; ++i) {
         LayerWeights& L       = w.layers_[std::size_t(i)];
@@ -239,21 +390,60 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             add_qsa(L.attn, pfx + ".self_attn");
         } else {
             const std::string a = pfx + ".linear_attn";
-            add_fp8(&L.gdn.qkvz, kGdnQkvzRows, kHidden,
-                    {a + ".in_proj_qkv.weight", a + ".in_proj_z.weight"});
-            add_bf16(&L.gdn.ab, 2 * kGdnValueHeads, kHidden,
-                     {a + ".in_proj_a.weight", a + ".in_proj_b.weight"});
-            add_f32(&L.gdn.conv, kGdnConvChannels * kGdnConvWidth, a + ".conv1d.weight", false);
-            add_f32(&L.gdn.A_log, kGdnValueHeads, a + ".A_log", false);
-            add_f32(&L.gdn.dt_bias, kGdnValueHeads, a + ".dt_bias", false);
+            if (tp == 1) {
+                add_fp8(&L.gdn.qkvz, kGdnQkvzRows, kHidden,
+                        {full_slice(a + ".in_proj_qkv.weight"),
+                         full_slice(a + ".in_proj_z.weight")});
+                add_bf16(&L.gdn.ab, 2 * kGdnValueHeads, kHidden,
+                         {full_slice(a + ".in_proj_a.weight"),
+                          full_slice(a + ".in_proj_b.weight")});
+                add_f32(&L.gdn.conv, kGdnConvChannels * kGdnConvWidth, a + ".conv1d.weight", false);
+                add_f32(&L.gdn.A_log, kGdnValueHeads, a + ".A_log", false);
+                add_f32(&L.gdn.dt_bias, kGdnValueHeads, a + ".dt_bias", false);
+                add_fp8(&L.gdn.out, kHidden, kGdnValueDim, {full_slice(a + ".out_proj.weight")});
+            } else {
+                const std::int32_t k_dim = kGdnKeyDim / tp;     // 1024
+                const std::int32_t v_dim = kGdnValueDim / tp;   // 2048
+                const std::int32_t vh    = kGdnValueHeads / tp; // 16
+                add_fp8(&L.gdn.qkvz, 2 * k_dim + 2 * v_dim, kHidden,
+                        {row_slice(a + ".in_proj_qkv.weight", std::int64_t(r) * k_dim * kHidden,
+                                   std::int64_t(k_dim) * kHidden),
+                         row_slice(a + ".in_proj_qkv.weight",
+                                   std::int64_t(kGdnKeyDim + r * k_dim) * kHidden,
+                                   std::int64_t(k_dim) * kHidden),
+                         row_slice(a + ".in_proj_qkv.weight",
+                                   std::int64_t(2 * kGdnKeyDim + r * v_dim) * kHidden,
+                                   std::int64_t(v_dim) * kHidden),
+                         row_slice(a + ".in_proj_z.weight", std::int64_t(r) * v_dim * kHidden,
+                                   std::int64_t(v_dim) * kHidden)});
+                add_bf16(&L.gdn.ab, 2 * vh, kHidden,
+                         {row_slice(a + ".in_proj_a.weight", std::int64_t(r) * vh * kHidden,
+                                    std::int64_t(vh) * kHidden),
+                          row_slice(a + ".in_proj_b.weight", std::int64_t(r) * vh * kHidden,
+                                    std::int64_t(vh) * kHidden)});
+                add_f32_slices(
+                    &L.gdn.conv, (2 * k_dim + v_dim) * kGdnConvWidth,
+                    {row_slice(a + ".conv1d.weight", std::int64_t(r) * k_dim * kGdnConvWidth,
+                               std::int64_t(k_dim) * kGdnConvWidth),
+                     row_slice(a + ".conv1d.weight",
+                               std::int64_t(kGdnKeyDim + r * k_dim) * kGdnConvWidth,
+                               std::int64_t(k_dim) * kGdnConvWidth),
+                     row_slice(a + ".conv1d.weight",
+                               std::int64_t(2 * kGdnKeyDim + r * v_dim) * kGdnConvWidth,
+                               std::int64_t(v_dim) * kGdnConvWidth)},
+                    false);
+                add_f32_slices(&L.gdn.A_log, vh, {row_slice(a + ".A_log", r * vh, vh)}, false);
+                add_f32_slices(&L.gdn.dt_bias, vh, {row_slice(a + ".dt_bias", r * vh, vh)}, false);
+                add_fp8(&L.gdn.out, kHidden, v_dim,
+                        {col_slice(a + ".out_proj.weight", kGdnValueDim, r * v_dim, v_dim)});
+            }
             add_f32(&L.gdn.norm, kGdnHeadDim, a + ".norm.weight", false);
-            add_fp8(&L.gdn.out, kHidden, kGdnValueDim, {a + ".out_proj.weight"});
         }
         add_moe(L.moe, pfx + ".mlp");
         if (i == kPleLayer) {
             const std::string p = pfx + ".ple";
-            add_fp8(&w.ple_.key, kStreamHidden, kHidden, {p + ".key_proj.weight"});
-            add_fp8(&w.ple_.value, kHidden, kHidden, {p + ".value_proj.weight"});
+            add_fp8(&w.ple_.key, kStreamHidden, kHidden, {full_slice(p + ".key_proj.weight")});
+            add_fp8(&w.ple_.value, kHidden, kHidden, {full_slice(p + ".value_proj.weight")});
             add_f32(&w.ple_.norm_key, kStreamHidden, p + ".norm_key.weight", true);
             add_f32(&w.ple_.norm_query, kStreamHidden, p + ".norm_query.weight", true);
             add_f32(&w.ple_.norm_conv, kStreamHidden, p + ".norm_conv.weight", true);
@@ -261,11 +451,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
     }
 
-    // MTP dense weights.
-    const bool has_mtp = options.load_mtp_experts && model.contains("mtp.fc_embedding.weight");
+    // MTP dense weights (TP=1 only; TP=2 uses DFlash2 speculative decoding).
+    const bool has_mtp =
+        (tp == 1) && options.load_mtp_experts && model.contains("mtp.fc_embedding.weight");
     if (has_mtp) {
-        add_fp8(&w.mtp_.fc_embedding, kHidden, kHidden, {"mtp.fc_embedding.weight"});
-        add_fp8(&w.mtp_.fc_hidden, kHidden, kHidden, {"mtp.fc_hidden.weight"});
+        add_fp8(&w.mtp_.fc_embedding, kHidden, kHidden, {full_slice("mtp.fc_embedding.weight")});
+        add_fp8(&w.mtp_.fc_hidden, kHidden, kHidden, {full_slice("mtp.fc_hidden.weight")});
         add_f32(&w.mtp_.pre_fc_norm_embedding, kHidden, "mtp.pre_fc_norm_embedding.weight", true);
         add_f32(&w.mtp_.pre_fc_norm_hidden, kStreamHidden, "mtp.pre_fc_norm_hidden.weight", true);
         add_gr(w.mtp_.attn_gr, "mtp.layers.0.attn_hyper_connection");
@@ -281,7 +472,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         w.bf16_ = DeviceBuffer(align_up_u64(b.bf16_cur));
     }
     const std::uint64_t total_expert_layers = std::uint64_t(kLayers) + (has_mtp ? 1u : 0u);
-    w.experts_ = DeviceBuffer(total_expert_layers * ExpertLayerBytes::kTotal);
+    w.experts_ = DeviceBuffer(total_expert_layers * exp_L.total);
 
     auto* d_base   = static_cast<std::uint8_t*>(w.dense_.p);
     auto* d16_base = static_cast<std::uint8_t*>(w.bf16_.p);
@@ -310,7 +501,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
             const std::int64_t total_elems = std::int64_t(it.n) * it.k;
             tmp_host.resize(std::size_t(total_elems));
-            read_bf16_concat(model, it.srcs, total_elems, tmp_host.data(), bytes_read);
+            read_bf16_slices(model, it.srcs, total_elems, tmp_host.data(), bytes_read);
 
             if (it.grup_permute) {
                 // [4, H, 256] -> permute(1, 0, 2) -> [H, 4, 256] = [8192, 256]
@@ -355,7 +546,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             const std::int64_t elems     = std::int64_t(it.n) * it.k;
             const std::size_t nb         = std::size_t(elems) * sizeof(std::uint16_t);
             tmp_host.resize(std::size_t(elems));
-            read_bf16_concat(model, it.srcs, src_elems, tmp_host.data(), bytes_read);
+            read_bf16_slices(model, it.srcs, src_elems, tmp_host.data(), bytes_read);
             if (elems > src_elems) {
                 std::fill(tmp_host.begin() + src_elems, tmp_host.end(), std::uint16_t{0});
             }
@@ -368,7 +559,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             dst->data  = reinterpret_cast<const float*>(d_base + it.data_off);
             dst->count = it.n;
             tmp_host.resize(std::size_t(it.n));
-            read_bf16_concat(model, it.srcs, it.n, tmp_host.data(), bytes_read);
+            read_bf16_slices(model, it.srcs, it.n, tmp_host.data(), bytes_read);
             tmp_f32.resize(std::size_t(it.n));
             const float bias = (it.kind == DenseKind::F32OnePlus) ? 1.0f : 0.0f;
             for (std::int32_t i = 0; i < it.n; ++i) {
@@ -428,19 +619,29 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
     // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13).
     {
-        PinnedHostBuffer layer_host(ExpertLayerBytes::kTotal);
-        auto* h_layer = static_cast<std::uint8_t*>(layer_host.data());
-        auto* d_exps  = static_cast<std::uint8_t*>(w.experts_.p);
+        PinnedHostBuffer layer_host(exp_L.total);
+        auto* h_layer      = static_cast<std::uint8_t*>(layer_host.data());
+        auto* d_exps       = static_cast<std::uint8_t*>(w.experts_.p);
         const int nthreads = std::clamp(options.read_threads, 1, 16);
 
-        constexpr std::uint64_t kGateCodeRow  = kHidden / 2;   // 1024 B
-        constexpr std::uint64_t kGateScaleRow = kHidden / 16;  // 128 B
-        constexpr std::uint64_t kGateCodeExp  = std::uint64_t(kExpertInter) * kGateCodeRow;
-        constexpr std::uint64_t kGateScaleExp = std::uint64_t(kExpertInter) * kGateScaleRow;
-        constexpr std::uint64_t kW13CodeExp   = 2 * kGateCodeExp;
-        constexpr std::uint64_t kW13ScaleExp  = 2 * kGateScaleExp;
-        constexpr std::uint64_t kW2CodeExp    = std::uint64_t(kHidden) * (kExpertInter / 2);
-        constexpr std::uint64_t kW2ScaleExp   = std::uint64_t(kHidden) * (kExpertInter / 16);
+        const std::int32_t local_inter       = exp_L.inter_dim;  // 512 (TP=1) or 256 (TP=2)
+        constexpr std::uint64_t kGateCodeRow  = kHidden / 2;     // 1024 B
+        constexpr std::uint64_t kGateScaleRow = kHidden / 16;    // 128 B
+        constexpr std::uint64_t kFullGateCode = std::uint64_t(kExpertInter) * kGateCodeRow;
+        constexpr std::uint64_t kFullGateScale = std::uint64_t(kExpertInter) * kGateScaleRow;
+        const std::uint64_t kGateCodeExp       = std::uint64_t(local_inter) * kGateCodeRow;
+        const std::uint64_t kGateScaleExp      = std::uint64_t(local_inter) * kGateScaleRow;
+        const std::uint64_t kW13CodeExp        = 2 * kGateCodeExp;
+        const std::uint64_t kW13ScaleExp       = 2 * kGateScaleExp;
+
+        constexpr std::uint64_t kFullW2CodeRow  = kExpertInter / 2;   // 256 B
+        constexpr std::uint64_t kFullW2ScaleRow = kExpertInter / 16;  // 32 B
+        constexpr std::uint64_t kFullW2CodeExp  = std::uint64_t(kHidden) * kFullW2CodeRow;
+        constexpr std::uint64_t kFullW2ScaleExp = std::uint64_t(kHidden) * kFullW2ScaleRow;
+        const std::uint64_t kLocalW2CodeRow     = std::uint64_t(local_inter / 2);   // 256 or 128
+        const std::uint64_t kLocalW2ScaleRow    = std::uint64_t(local_inter / 16);  // 32 or 16
+        const std::uint64_t kW2CodeExp          = std::uint64_t(kHidden) * kLocalW2CodeRow;
+        const std::uint64_t kW2ScaleExp         = std::uint64_t(kHidden) * kLocalW2ScaleRow;
 
         for (int l = 0; l < kLayers; ++l) {
             std::atomic<int> next_e{0};
@@ -448,50 +649,100 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             std::exception_ptr err;
             std::mutex err_mu;
 
-            auto* h_w13_c  = h_layer + ExpertLayerBytes::kOffW13Codes;
-            auto* h_w13_s  = h_layer + ExpertLayerBytes::kOffW13Scales;
-            auto* h_w13_gf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13GateF);
-            auto* h_w13_uf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13UpF);
-            auto* h_w2_c   = h_layer + ExpertLayerBytes::kOffW2Codes;
-            auto* h_w2_s   = h_layer + ExpertLayerBytes::kOffW2Scales;
-            auto* h_w2_f   = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW2F);
+            auto* h_w13_c  = h_layer + exp_L.off_w13_codes;
+            auto* h_w13_s  = h_layer + exp_L.off_w13_scales;
+            auto* h_w13_gf = reinterpret_cast<float*>(h_layer + exp_L.off_w13_gate_f);
+            auto* h_w13_uf = reinterpret_cast<float*>(h_layer + exp_L.off_w13_up_f);
+            auto* h_w2_c   = h_layer + exp_L.off_w2_codes;
+            auto* h_w2_s   = h_layer + exp_L.off_w2_scales;
+            auto* h_w2_f   = reinterpret_cast<float*>(h_layer + exp_L.off_w2_f);
 
             const std::string lpfx = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
             auto worker = [&] {
                 std::vector<std::uint8_t> gc(kGateCodeExp), uc(kGateCodeExp);
                 std::vector<std::uint8_t> gs(kGateScaleExp), us(kGateScaleExp);
+                std::vector<std::uint8_t> w2c_full, w2s_full;
+                if (tp > 1) {
+                    w2c_full.resize(kFullW2CodeExp);
+                    w2s_full.resize(kFullW2ScaleExp);
+                }
                 std::uint64_t local_bytes = 0;
                 try {
                     while (true) {
                         const int e = next_e.fetch_add(1, std::memory_order_relaxed);
                         if (e >= kExperts) break;
                         const std::string ep = lpfx + std::to_string(e) + ".";
-                        read_single_u8(model, ep + "gate_proj.weight", kGateCodeExp, gc.data(), local_bytes);
-                        read_single_u8(model, ep + "up_proj.weight", kGateCodeExp, uc.data(), local_bytes);
-                        read_single_u8(model, ep + "gate_proj.weight_scale", kGateScaleExp, gs.data(), local_bytes);
-                        read_single_u8(model, ep + "up_proj.weight_scale", kGateScaleExp, us.data(), local_bytes);
-                        h_w13_gf[e] = read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
-                        h_w13_uf[e] = read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
+                        if (tp == 1) {
+                            read_single_u8(model, ep + "gate_proj.weight", kGateCodeExp, gc.data(),
+                                           local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight", kGateCodeExp, uc.data(),
+                                           local_bytes);
+                            read_single_u8(model, ep + "gate_proj.weight_scale", kGateScaleExp,
+                                           gs.data(), local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight_scale", kGateScaleExp,
+                                           us.data(), local_bytes);
+                        } else {
+                            read_range_u8(model, ep + "gate_proj.weight", kFullGateCode,
+                                          std::uint64_t(r) * kGateCodeExp, kGateCodeExp, gc.data(),
+                                          local_bytes);
+                            read_range_u8(model, ep + "up_proj.weight", kFullGateCode,
+                                          std::uint64_t(r) * kGateCodeExp, kGateCodeExp, uc.data(),
+                                          local_bytes);
+                            read_range_u8(model, ep + "gate_proj.weight_scale", kFullGateScale,
+                                          std::uint64_t(r) * kGateScaleExp, kGateScaleExp,
+                                          gs.data(), local_bytes);
+                            read_range_u8(model, ep + "up_proj.weight_scale", kFullGateScale,
+                                          std::uint64_t(r) * kGateScaleExp, kGateScaleExp,
+                                          us.data(), local_bytes);
+                        }
+                        h_w13_gf[e] =
+                            read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
+                        h_w13_uf[e] =
+                            read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
 
                         // Interleave gate row i -> 2i, up row i -> 2i+1.
                         std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * kW13CodeExp;
                         std::uint8_t* s_dst = h_w13_s + std::uint64_t(e) * kW13ScaleExp;
-                        for (int r = 0; r < kExpertInter; ++r) {
-                            std::memcpy(c_dst + std::uint64_t(2 * r) * kGateCodeRow,
-                                        gc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(c_dst + std::uint64_t(2 * r + 1) * kGateCodeRow,
-                                        uc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * r) * kGateScaleRow,
-                                        gs.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * r + 1) * kGateScaleRow,
-                                        us.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
+                        for (int row = 0; row < local_inter; ++row) {
+                            std::memcpy(c_dst + std::uint64_t(2 * row) * kGateCodeRow,
+                                        gc.data() + std::uint64_t(row) * kGateCodeRow, kGateCodeRow);
+                            std::memcpy(c_dst + std::uint64_t(2 * row + 1) * kGateCodeRow,
+                                        uc.data() + std::uint64_t(row) * kGateCodeRow, kGateCodeRow);
+                            std::memcpy(s_dst + std::uint64_t(2 * row) * kGateScaleRow,
+                                        gs.data() + std::uint64_t(row) * kGateScaleRow,
+                                        kGateScaleRow);
+                            std::memcpy(s_dst + std::uint64_t(2 * row + 1) * kGateScaleRow,
+                                        us.data() + std::uint64_t(row) * kGateScaleRow,
+                                        kGateScaleRow);
                         }
 
-                        read_single_u8(model, ep + "down_proj.weight", kW2CodeExp,
-                                       h_w2_c + std::uint64_t(e) * kW2CodeExp, local_bytes);
-                        read_single_u8(model, ep + "down_proj.weight_scale", kW2ScaleExp,
-                                       h_w2_s + std::uint64_t(e) * kW2ScaleExp, local_bytes);
-                        h_w2_f[e] = read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
+                        if (tp == 1) {
+                            read_single_u8(model, ep + "down_proj.weight", kW2CodeExp,
+                                           h_w2_c + std::uint64_t(e) * kW2CodeExp, local_bytes);
+                            read_single_u8(model, ep + "down_proj.weight_scale", kW2ScaleExp,
+                                           h_w2_s + std::uint64_t(e) * kW2ScaleExp, local_bytes);
+                        } else {
+                            read_single_u8(model, ep + "down_proj.weight", kFullW2CodeExp,
+                                           w2c_full.data(), local_bytes);
+                            read_single_u8(model, ep + "down_proj.weight_scale", kFullW2ScaleExp,
+                                           w2s_full.data(), local_bytes);
+                            std::uint8_t* w2c_dst = h_w2_c + std::uint64_t(e) * kW2CodeExp;
+                            std::uint8_t* w2s_dst = h_w2_s + std::uint64_t(e) * kW2ScaleExp;
+                            for (int row = 0; row < kHidden; ++row) {
+                                std::memcpy(
+                                    w2c_dst + std::uint64_t(row) * kLocalW2CodeRow,
+                                    w2c_full.data() + std::uint64_t(row) * kFullW2CodeRow +
+                                        std::uint64_t(r) * kLocalW2CodeRow,
+                                    kLocalW2CodeRow);
+                                std::memcpy(
+                                    w2s_dst + std::uint64_t(row) * kLocalW2ScaleRow,
+                                    w2s_full.data() + std::uint64_t(row) * kFullW2ScaleRow +
+                                        std::uint64_t(r) * kLocalW2ScaleRow,
+                                    kLocalW2ScaleRow);
+                            }
+                        }
+                        h_w2_f[e] =
+                            read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -505,21 +756,20 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             for (auto& th : pool) th.join();
             if (err) std::rethrow_exception(err);
 
-            std::uint8_t* d_layer = d_exps + std::uint64_t(l) * ExpertLayerBytes::kTotal;
-            CUDA_CHECK(cudaMemcpyAsync(d_layer, h_layer, ExpertLayerBytes::kTotal,
-                                       cudaMemcpyHostToDevice, stream));
+            std::uint8_t* d_layer = d_exps + std::uint64_t(l) * exp_L.total;
+            CUDA_CHECK(
+                cudaMemcpyAsync(d_layer, h_layer, exp_L.total, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            w.layers_[std::size_t(l)].experts = bind_experts(d_layer);
+            w.layers_[std::size_t(l)].experts = bind_experts(d_layer, exp_L);
             bytes_read += layer_read.load();
-            h2d_bytes += ExpertLayerBytes::kTotal;
+            h2d_bytes += exp_L.total;
         }
     }
 
-    // 4. Quantize MTP's 256 experts to NVFP4 on GPU (supports both fused BF16 gate_up_proj/down_proj
-    // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints).
+    // 4. Quantize MTP's 256 experts to NVFP4 on GPU (TP=1 only).
     if (has_mtp) {
-        auto* d_mtp = static_cast<std::uint8_t*>(w.experts_.p) +
-                      std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
+        auto* d_mtp =
+            static_cast<std::uint8_t*>(w.experts_.p) + std::uint64_t(kLayers) * exp_L.total;
         if (model.contains("mtp.layers.0.mlp.experts.gate_up_proj")) {
             constexpr int kBatch = 32;
             {
@@ -539,19 +789,19 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     kernels::quantize_bf16_to_nvfp4_experts(
                         static_cast<const __nv_bfloat16*>(d_stage.p), cnt, 2 * kExpertInter,
                         kHidden, /*interleave_gate_up=*/true,
-                        d_mtp + ExpertLayerBytes::kOffW13Codes +
+                        d_mtp + exp_L.off_w13_codes +
                             std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 2),
-                        d_mtp + ExpertLayerBytes::kOffW13Scales +
+                        d_mtp + exp_L.off_w13_scales +
                             std::uint64_t(e0) * (2 * kExpertInter) * (kHidden / 16),
-                        reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13GateF) + e0,
+                        reinterpret_cast<float*>(d_mtp + exp_L.off_w13_gate_f) + e0,
                         stream);
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     bytes_read += nb;
                     h2d_bytes += nb;
                 }
                 // Same tensor factor for gate and up since gate_up_proj was quantized as one tensor.
-                CUDA_CHECK(cudaMemcpyAsync(d_mtp + ExpertLayerBytes::kOffW13UpF,
-                                           d_mtp + ExpertLayerBytes::kOffW13GateF,
+                CUDA_CHECK(cudaMemcpyAsync(d_mtp + exp_L.off_w13_up_f,
+                                           d_mtp + exp_L.off_w13_gate_f,
                                            std::size_t(kExperts) * sizeof(float),
                                            cudaMemcpyDeviceToDevice, stream));
             }
@@ -572,11 +822,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     kernels::quantize_bf16_to_nvfp4_experts(
                         static_cast<const __nv_bfloat16*>(d_stage.p), cnt, kHidden, kExpertInter,
                         /*interleave_gate_up=*/false,
-                        d_mtp + ExpertLayerBytes::kOffW2Codes +
+                        d_mtp + exp_L.off_w2_codes +
                             std::uint64_t(e0) * kHidden * (kExpertInter / 2),
-                        d_mtp + ExpertLayerBytes::kOffW2Scales +
+                        d_mtp + exp_L.off_w2_scales +
                             std::uint64_t(e0) * kHidden * (kExpertInter / 16),
-                        reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW2F) + e0, stream);
+                        reinterpret_cast<float*>(d_mtp + exp_L.off_w2_f) + e0, stream);
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     bytes_read += nb;
                     h2d_bytes += nb;
@@ -657,22 +907,22 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 }
             };
             quant_mtp_fp8("gate_proj", kExpertInter, kHidden, 2, 0,
-                          d_mtp + ExpertLayerBytes::kOffW13Codes,
-                          d_mtp + ExpertLayerBytes::kOffW13Scales,
-                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13GateF));
+                          d_mtp + exp_L.off_w13_codes,
+                          d_mtp + exp_L.off_w13_scales,
+                          reinterpret_cast<float*>(d_mtp + exp_L.off_w13_gate_f));
             quant_mtp_fp8("up_proj", kExpertInter, kHidden, 2, 1,
-                          d_mtp + ExpertLayerBytes::kOffW13Codes,
-                          d_mtp + ExpertLayerBytes::kOffW13Scales,
-                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW13UpF));
+                          d_mtp + exp_L.off_w13_codes,
+                          d_mtp + exp_L.off_w13_scales,
+                          reinterpret_cast<float*>(d_mtp + exp_L.off_w13_up_f));
             quant_mtp_fp8("down_proj", kHidden, kExpertInter, 1, 0,
-                          d_mtp + ExpertLayerBytes::kOffW2Codes,
-                          d_mtp + ExpertLayerBytes::kOffW2Scales,
-                          reinterpret_cast<float*>(d_mtp + ExpertLayerBytes::kOffW2F));
+                          d_mtp + exp_L.off_w2_codes,
+                          d_mtp + exp_L.off_w2_scales,
+                          reinterpret_cast<float*>(d_mtp + exp_L.off_w2_f));
         } else {
             throw std::runtime_error(
                 "weights: unsupported MTP expert layout (expected fused BF16 or per-expert FP8)");
         }
-        w.mtp_.experts = bind_experts(d_mtp);
+        w.mtp_.experts = bind_experts(d_mtp, exp_L);
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -681,11 +931,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.bytes_read   = bytes_read;
     w.stats_.h2d_bytes    = h2d_bytes;
     w.stats_.dense_vram   = w.dense_.bytes + w.bf16_.bytes;
-    w.stats_.experts_vram = std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
-    w.stats_.mtp_vram     = has_mtp ? ExpertLayerBytes::kTotal : 0;
+    w.stats_.experts_vram = std::uint64_t(kLayers) * exp_L.total;
+    w.stats_.mtp_vram     = has_mtp ? exp_L.total : 0;
 
-    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
-                 w.stats_.load_seconds,
+    spdlog::info("loaded Qwen4-35B-A3B (tp={} rank={}) in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
+                 tp, r, w.stats_.load_seconds,
                  double(w.stats_.dense_vram) / double(1ull << 30),
                  double(w.stats_.experts_vram) / double(1ull << 30),
                  double(w.stats_.mtp_vram) / double(1ull << 30),
@@ -694,20 +944,53 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     return w;
 }
 
-void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream) {
+void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
+                                    const SafetensorsModel* sf) {
     if (vocab.empty()) return;
-    const std::int32_t rows   = static_cast<std::int32_t>(vocab.size());
-    const std::uint64_t cb    = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
-    const std::uint64_t sb    = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
-    const std::uint64_t vb    = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
-    draft_ = DeviceBuffer(cb + sb + vb);
-    auto* base  = static_cast<std::uint8_t*>(draft_.p);
-    auto* codes = base;
-    auto* scales = reinterpret_cast<__nv_bfloat16*>(base + cb);
-    auto* d_voc  = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
+    const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
+    const std::uint64_t sb  = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
+    const std::uint64_t vb  = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
+    draft_                  = DeviceBuffer(cb + sb + vb);
+    auto* base              = static_cast<std::uint8_t*>(draft_.p);
+    auto* codes             = base;
+    auto* scales            = reinterpret_cast<__nv_bfloat16*>(base + cb);
+    auto* d_voc             = reinterpret_cast<std::int32_t*>(base + cb + sb);
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales, stream);
+    if (tp_size_ == 1) {
+        gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales,
+                        stream);
+    } else {
+        if (sf == nullptr) {
+            throw std::invalid_argument(
+                "build_draft_head: SafetensorsModel is required in TP=2 mode (lm_head is sharded)");
+        }
+        const auto ref             = sf->at("lm_head.weight");
+        const std::size_t row_bytes = std::size_t(kHidden) * sizeof(__nv_bfloat16);
+        constexpr std::int32_t kChunkRows = 16384;
+        const std::int32_t max_chunk      = std::min(rows, kChunkRows);
+        PinnedHostBuffer h_buf(std::size_t(max_chunk) * row_bytes);
+        DeviceBuffer d_buf(std::size_t(max_chunk) * row_bytes);
+        auto* h_ptr = static_cast<std::uint8_t*>(h_buf.data());
+        for (std::int32_t r0 = 0; r0 < rows; r0 += max_chunk) {
+            const std::int32_t cnt = std::min(max_chunk, rows - r0);
+            for (std::int32_t i = 0; i < cnt; ++i) {
+                const std::int32_t vid = vocab[std::size_t(r0 + i)];
+                if (vid < 0 || vid >= kVocab) {
+                    throw std::out_of_range("build_draft_head: vocab id out of range");
+                }
+                ref.file->read_range(ref->offset + std::size_t(vid) * row_bytes, row_bytes,
+                                     h_ptr + std::size_t(i) * row_bytes);
+            }
+            const std::size_t nb = std::size_t(cnt) * row_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(d_buf.p, h_ptr, nb, cudaMemcpyHostToDevice, stream));
+            kernels::quantize_bf16_to_fp8_row(
+                static_cast<const __nv_bfloat16*>(d_buf.p), cnt, kHidden,
+                codes + std::size_t(r0) * std::size_t(kHidden), scales + r0, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     draft_head_  = {codes, scales, nullptr, rows, kHidden};
     draft_vocab_ = d_voc;

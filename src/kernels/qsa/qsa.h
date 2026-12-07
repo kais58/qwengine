@@ -36,7 +36,9 @@ namespace qwengine::kernels {
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t kv_heads = 2);
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t kv_heads = 2,
+                      const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
+                      const int32_t* rope_delta_dev = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 2. Paged KV cache (one per QSA layer). Single sequence with an identity page table: token
@@ -102,7 +104,9 @@ void qsa_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* k, cons
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream, const int32_t* block_table = nullptr);
+                                cudaStream_t stream, const int32_t* block_table = nullptr,
+                                const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
+                                const int32_t* rope_delta_dev = nullptr);
 
 // Batched fused Q/K RMSNorm + RoPE + paged KV append across B sequences, each T_per_seq tokens.
 void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* qkv,
@@ -110,7 +114,8 @@ void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bflo
                                         const int32_t* positions, const int32_t* block_tables,
                                         int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
                                         __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                        cudaStream_t stream);
+                                        cudaStream_t stream,
+                                        const int32_t* rope_deltas = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -140,7 +145,8 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
-                     const int32_t* block_table = nullptr);
+                     const int32_t* block_table = nullptr, const int32_t* mrope_pos = nullptr,
+                     int32_t mrope_ld = 0, const int32_t* rope_delta_dev = nullptr);
 
 // Batched indexer prepare across B sequences (each T_per_seq tokens). `indexer_rings` is
 // `[max_slots][16][128]` indexed by `active_slots[b]` (or `b` if `active_slots == nullptr`).
@@ -150,7 +156,8 @@ void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
                              int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
                              const float* q_norm, const float* k_norm,
                              __nv_bfloat16* indexer_rings, __nv_bfloat16* block_keys,
-                             __nv_bfloat16* q_idx, cudaStream_t stream);
+                             __nv_bfloat16* q_idx, cudaStream_t stream,
+                             const int32_t* rope_deltas = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.

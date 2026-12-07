@@ -56,6 +56,12 @@ __device__ __forceinline__ __nv_bfloat16 add_bf16_scalar(__nv_bfloat16 a, std::u
     return __hadd(a, b);
 }
 
+__device__ __forceinline__ float2 add_bf16x2_to_f32(std::uint32_t a, std::uint32_t b) {
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    return make_float2(fa.x + fb.x, fa.y + fb.y);
+}
+
 __device__ __forceinline__ std::uint32_t add_scale_bf16x2_bits(std::uint32_t a,
                                                                std::uint32_t b,
                                                                std::uint32_t res,
@@ -422,6 +428,122 @@ __global__ void tp2_copy_rx_u64_cv_kernel(const std::uint64_t* __restrict__ rx,
     for (std::size_t i = idx; i < count; i += stride) { dst[i] = ld_cv_u64(rx + i); }
 }
 
+// ---------------------------------------------------------------------------
+// Fused BF16 AllReduce + 4-stream GR residual write (H = 2048, 4 streams).
+// ---------------------------------------------------------------------------
+constexpr std::size_t kGrHidden      = 2048;
+constexpr std::size_t kGrVecsPerRow  = kGrHidden / 8;  // 256 uint4 (8 BF16) per token
+
+__device__ __forceinline__ void gr_accum_vec8(const uint4& a, const uint4& b,
+                                              const float* __restrict__ inj,
+                                              float* __restrict__ X, std::size_t vec_idx) {
+    const std::size_t t   = vec_idx >> 8;
+    const std::size_t d8  = (vec_idx & 255u) << 3;
+    const float2 f0       = add_bf16x2_to_f32(a.x, b.x);
+    const float2 f1       = add_bf16x2_to_f32(a.y, b.y);
+    const float2 f2       = add_bf16x2_to_f32(a.z, b.z);
+    const float2 f3       = add_bf16x2_to_f32(a.w, b.w);
+    const float4 inj4     = reinterpret_cast<const float4*>(inj)[t];
+    const float w[4]      = {inj4.x, inj4.y, inj4.z, inj4.w};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        auto* x4      = reinterpret_cast<float4*>(X + (t * 4u + static_cast<std::size_t>(s)) * kGrHidden + d8);
+        float4 cur0   = x4[0];
+        float4 cur1   = x4[1];
+        const float ws = w[s];
+        cur0.x = fmaf(ws, f0.x, cur0.x);
+        cur0.y = fmaf(ws, f0.y, cur0.y);
+        cur0.z = fmaf(ws, f1.x, cur0.z);
+        cur0.w = fmaf(ws, f1.y, cur0.w);
+        cur1.x = fmaf(ws, f2.x, cur1.x);
+        cur1.y = fmaf(ws, f2.y, cur1.y);
+        cur1.z = fmaf(ws, f3.x, cur1.z);
+        cur1.w = fmaf(ws, f3.y, cur1.w);
+        x4[0]  = cur0;
+        x4[1]  = cur1;
+    }
+}
+
+__global__ __launch_bounds__(kFusedThreads) void tp2_allreduce_gr_write_fused_cta_kernel(
+    DeviceCommHandle handle,
+    std::uint32_t slot,
+    const __nv_bfloat16* __restrict__ partial_in,
+    const float* __restrict__ inj,
+    float* __restrict__ X,
+    std::int32_t T,
+    bool direct_tx) {
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int nthreads         = static_cast<int>(blockDim.x);
+    const std::size_t num_vecs = static_cast<std::size_t>(T) * kGrVecsPerRow;
+    const std::size_t num_elems = static_cast<std::size_t>(T) * kGrHidden;
+
+    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+    if (!direct_tx) {
+        if (is_16b_aligned(partial_in)) {
+            const auto* src4 = reinterpret_cast<const uint4*>(partial_in);
+            auto* dst4       = reinterpret_cast<uint4*>(tx);
+            for (std::size_t i = tid; i < num_vecs; i += nthreads) { dst4[i] = src4[i]; }
+        } else {
+            for (std::size_t i = tid; i < num_elems; i += nthreads) { tx[i] = partial_in[i]; }
+        }
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        signal_and_wait_device(handle, slot,
+                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+    }
+    __syncthreads();
+
+    const auto* tx4 = reinterpret_cast<const uint4*>(tx);
+    const auto* rx4 = reinterpret_cast<const uint4*>(rx);
+    for (std::size_t i = tid; i < num_vecs; i += nthreads) {
+        const uint4 a = tx4[i];
+        const uint4 b = ld_cv_u4(rx4 + i);
+        gr_accum_vec8(a, b, inj, X, i);
+    }
+}
+
+__global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
+    const __nv_bfloat16* __restrict__ tx,
+    const __nv_bfloat16* __restrict__ rx,
+    const float* __restrict__ inj,
+    float* __restrict__ X,
+    std::int32_t T) {
+    const std::size_t idx      = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride   = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const std::size_t num_vecs = static_cast<std::size_t>(T) * kGrVecsPerRow;
+    const auto* tx4            = reinterpret_cast<const uint4*>(tx);
+    const auto* rx4            = reinterpret_cast<const uint4*>(rx);
+    for (std::size_t i = idx; i < num_vecs; i += stride) {
+        const uint4 a = tx4[i];
+        const uint4 b = ld_cv_u4(rx4 + i);
+        gr_accum_vec8(a, b, inj, X, i);
+    }
+}
+
+__global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
+    const __nv_bfloat16* __restrict__ partial_in,
+    const float* __restrict__ inj,
+    float* __restrict__ X,
+    std::int32_t T) {
+    const std::size_t idx       = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride    = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const std::size_t num_elems = static_cast<std::size_t>(T) * kGrHidden;
+    for (std::size_t i = idx; i < num_elems; i += stride) {
+        const std::size_t t = i / kGrHidden;
+        const std::size_t d = i - t * kGrHidden;
+        const float y       = __bfloat162float(partial_in[i]);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            X[(t * 4u + static_cast<std::size_t>(s)) * kGrHidden + d] += inj[t * 4u + s] * y;
+        }
+    }
+}
+
 int bulk_grid_size(std::size_t work_items) {
     const std::size_t blocks = (work_items + kBulkThreads - 1) / kBulkThreads;
     return static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(blocks, 1), kMaxBulkBlocks));
@@ -569,6 +691,44 @@ void launch_tp2_exchange_topk(cudaStream_t stream,
             tp2_copy_rx_u64_cv_kernel<<<grid, kBulkThreads, 0, stream>>>(
                 rx, reinterpret_cast<std::uint64_t*>(peer_topk), count);
         }
+    }
+}
+
+void launch_tp2_allreduce_gr_write(cudaStream_t stream,
+                                   const DeviceCommHandle& handle,
+                                   std::uint32_t slot,
+                                   const __nv_bfloat16* partial_in,
+                                   const float* inj,
+                                   float* X,
+                                   std::int32_t T) {
+    if (T <= 0) { return; }
+
+    const std::size_t num_elems = static_cast<std::size_t>(T) * kGrHidden;
+    if (handle.world_size <= 1) {
+        const int grid = bulk_grid_size(num_elems);
+        tp1_bf16_gr_write_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, inj, X, T);
+        return;
+    }
+
+    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    validate_launch(handle, slot, bytes, X);
+
+    const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
+
+    if (bytes <= kFusedSingleCtaMaxBytes) {
+        tp2_allreduce_gr_write_fused_cta_kernel<<<1, kFusedThreads, 0, stream>>>(
+            handle, slot, partial_in, inj, X, T, direct_tx);
+    } else {
+        auto* tx       = handle.tx_buf_as<__nv_bfloat16>(slot);
+        auto* rx       = handle.rx_buf_as<const __nv_bfloat16>(slot);
+        const int grid = bulk_grid_size(static_cast<std::size_t>(T) * kGrVecsPerRow);
+        if (!direct_tx) {
+            tp2_copy_bf16_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, tx,
+                                                                          num_elems);
+        }
+        tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
+            handle, slot, static_cast<std::uint32_t>(bytes));
+        tp2_reduce_gr_write_kernel<<<grid, kBulkThreads, 0, stream>>>(tx, rx, inj, X, T);
     }
 }
 

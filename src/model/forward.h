@@ -2,8 +2,12 @@
 
 // Composition of the Qwen4-35B-A3B forward pass: embedding, 40 decoder layers
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
-// final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
-// nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+// final mixer + lm_head, MTP draft layer, DFlash2 block-diffusion drafter,
+// TP=2 dual-rail RDMA AllReduce + GR-write fusion, Vision embed scatter + 3D mRoPE,
+// and continuous-batching multi-sequence decode/verify forward.
+// Every launch goes to the caller's stream; nothing allocates or synchronizes, so decode/verify
+// and batched decode/verify bodies are 100% CUDA-graph capturable.
+#include "comm/rdma_transport.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -32,8 +36,6 @@ struct RuntimeAblation {
     const float* w2_attn   = nullptr;  // optional device FP32 [40]
     const float* dir2_mlp  = nullptr;  // optional orthogonal rank-2 [40][2048]
     const float* w2_mlp    = nullptr;  // optional device FP32 [40]
-    // Host-side active layer bitmasks used during eager Prefill to skip zero-weight layers
-    // bit-identically (Decode/Verify graphs always read device w_attn/w_mlp without recapture).
     uint64_t attn_mask     = ~uint64_t(0);
     uint64_t mlp_mask      = ~uint64_t(0);
 };
@@ -55,26 +57,51 @@ struct StepIo {
     const uint8_t* ple_rows        = nullptr;
     // Optional event recorded on `s` once ple_dequant finishes reading ple_rows.
     cudaEvent_t ple_done           = nullptr;
+    // Multi-slot & paged KV support (defaults preserve legacy slot-0 identity behavior).
+    int32_t active_slot            = 0;
+    const int32_t* block_table     = nullptr;  // device [max_pages_per_seq] (null -> identity)
+    // Optional Vision 3D mRoPE & embedding scatter (null/0 -> zero overhead on text).
+    const int32_t* mrope_pos            = nullptr;  // device [3][mrope_ld]
+    int32_t mrope_ld                    = 0;
+    const int32_t* rope_delta_dev       = nullptr;  // device [1]
+    const __nv_bfloat16* vision_embeds  = nullptr;  // device [vision_count][2048]
+    const int32_t* vision_chunk_pos     = nullptr;  // device [vision_count]
+    int32_t vision_count                = 0;
+};
+
+struct BatchStepIo {
+    int32_t B                      = 0;        // bucketed batch size (1..32)
+    int32_t T_per_seq              = 1;        // tokens per sequence (1, 4, or 8)
+    const int32_t* tokens          = nullptr;  // device [B * T_per_seq]
+    const int32_t* positions       = nullptr;  // device [B * T_per_seq] (-1 for padded seqs)
+    const int32_t* active_slots    = nullptr;  // device [B] (-1 for padded seqs)
+    const int32_t* block_tables    = nullptr;  // device [B][max_pages_per_seq]
+    int32_t max_pages_per_seq      = 0;
+    const int32_t* ple_history_dev = nullptr;  // device [max_running][2] indexed by active_slots
+    const int32_t* rope_deltas     = nullptr;  // optional device [B] per-seq mRoPE delta
+    const uint8_t* ple_rows        = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
+    bool is_verify                 = false;    // true when T_per_seq > 1 (record, fold after accept)
+    bool capture_dflash            = false;    // capture 5 target taps for batched DFlash2
 };
 
 struct ForwardContext {
-    const ModelWeights* weights          = nullptr;
-    ModelState* state                    = nullptr;
-    Workspace* ws                        = nullptr;
-    const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
-    float ple_weight_scale               = 1.0f;
-    kernels::PleDeviceTable ple_device_table{};      // non-null data -> GPU-resident PLE gather+dequant
-    bool dense_bf16                      = false;
-    kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;
-    kernels::CublasLtContext* cublas     = nullptr;
-    // Background stream for GDN/PLE verify folds overlapped with MTP drafting.
-    cudaStream_t bg_stream               = nullptr;
-    // Auxiliary stream for short parallel branches inside a layer (GDN ab+gating, QSA indexer,
-    // MoE shared expert).
-    cudaStream_t aux_stream              = nullptr;
-    const RuntimeAblation* ablation      = nullptr;
-    const DFlashWeights* dflash          = nullptr;
-    const LoopWeights* loop              = nullptr;
+    const ModelWeights* weights      = nullptr;
+    ModelState* state                = nullptr;
+    Workspace* ws                    = nullptr;
+    const uint8_t* ple_rows          = nullptr;  // device-visible staged FP8 n-gram rows
+    float ple_weight_scale           = 1.0f;
+    kernels::PleDeviceTable ple_device_table{};  // non-null data -> GPU-resident PLE gather+dequant
+    bool dense_bf16                  = false;
+    kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
+    kernels::CublasLtContext* cublas = nullptr;
+    cudaStream_t bg_stream           = nullptr;
+    cudaStream_t aux_stream          = nullptr;
+    const RuntimeAblation* ablation  = nullptr;
+    const DFlashWeights* dflash      = nullptr;
+    const LoopWeights* loop          = nullptr;
+    const comm::RdmaTransport* comm  = nullptr;
+    int tp_size                      = 1;
+    int tp_rank                      = 0;
 };
 
 class Forward {
@@ -86,13 +113,9 @@ public:
 
     void set_workspace(Workspace& workspace) noexcept { ctx_.ws = &workspace; }
     void set_ablation(const RuntimeAblation* ablation) noexcept { ctx_.ablation = ablation; }
-    // Optional prefill probe: called after stream sync right after attn_gr (kind=0) and mlp_gr (kind=1)
-    // with ws.mix BF16 [T][2048] valid on device.
     void set_gr_read_hook(std::function<void(int32_t layer, int32_t kind, int32_t T)> hook) {
         gr_read_hook_ = std::move(hook);
     }
-    // Optional prefill probe: called after stream sync right before out_proj/o_proj (kind=0, K=4096)
-    // and shared_expert.down_proj (kind=1, K=512) with the BF16 [T][K] input valid on device.
     void set_proj_in_hook(
         std::function<void(int32_t layer, int32_t kind, const __nv_bfloat16* x, int32_t K, int32_t T)> hook) {
         proj_in_hook_ = std::move(hook);
@@ -102,8 +125,6 @@ public:
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
                bool capture_dflash = true, bool skip_attn_gr_norm = false,
                const GrWeights* next_attn_gr = nullptr);
-    // Runs all 40 decoder layers, looping [core_start, core_end) with cross-pass bridges when
-    // ctx_.loop is loaded (and executing the exact linear 0..39 loop with zero overhead when off).
     void all_layers(const StepIo& io, cudaStream_t s,
                     const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
@@ -115,19 +136,34 @@ public:
     void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s);
     void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
 
-    // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
-    // valid_count guard so only committed rows enter the sliding-window ring).
+    // DFlash2 context KV materialization (single-seq; active_slot selects ring pool slot).
     void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                     const int32_t* valid_count_dev, int32_t pos0_host,
-                                    cudaStream_t s);
-    // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
+                                    cudaStream_t s, int32_t active_slot = 0);
+    // DFlash2 5-layer block-diffusion draft + candidate selector (single-seq).
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s);
+                            cudaStream_t s, int32_t active_slot = 0);
 
-    // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
+    // Continuous-batching multi-sequence decode/verify forward (CUDA-graph capturable).
+    // Runs embed + all 40 layers + final_mixer + lm_head -> ws.logits [B*T][V_local].
+    void batched_step(const BatchStepIo& bio, cudaStream_t s);
+
+    // Batched DFlash2 context KV materialization across B sequences (T_per_seq rows per seq).
+    void batched_dflash_context_materialize(int32_t B, int32_t T_per_seq,
+                                            const int32_t* active_slots, const int32_t* pos0_dev,
+                                            const int32_t* valid_count_dev, cudaStream_t s);
+
+    // Batched DFlash2 5-layer block-diffusion draft + selector across B sequences (7 drafts/seq).
+    void batched_dflash_draft(int32_t B, const int32_t* active_slots, const int32_t* anchor_dev,
+                              const int32_t* pos0_dev, const int32_t* add_count_dev,
+                              const uint32_t* seq_dev, const kernels::SamplingConfig* configs_dev,
+                              int32_t* drafts_out, kernels::DraftDistribution* dists_out,
+                              bool use_draft_head, cudaStream_t s);
+
+    // Background branch (verify GDN/PLE folds overlapped with MTP/DFlash2 drafts).
     cudaStream_t fork_background(cudaStream_t s);
     void join_background(cudaStream_t s);
 
@@ -148,11 +184,14 @@ private:
              cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
+    void batched_ple(const BatchStepIo& bio, cudaStream_t s);
+    void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s);
+    void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);
 
-    cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
+    cudaStream_t fork_aux(Pass pass, int32_t T, cudaStream_t s);
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;

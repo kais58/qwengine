@@ -1,5 +1,6 @@
 #include "model/forward.h"
 
+#include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
@@ -10,6 +11,7 @@
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
+#include "kernels/vision/vision.h"
 #include "model/step_kernels.h"
 
 #include <algorithm>
@@ -29,11 +31,25 @@ void check(cudaError_t e, const char* what) {
 k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k}; }
 k::Bf16Weight bf16(const Bf16Weight& w) { return {w.data, w.n, w.k}; }
 
+// Dedicated non-conflicting RDMA slot per layer sub-block (small slots 0..79 for T<=256,
+// double-buffered large slots 128/129 for prefill T>256; 82/83 reserved for MTP if ever used).
+std::uint32_t tp2_ar_slot(int32_t layer_idx, bool is_mlp, int32_t T) {
+    if (layer_idx < 0) return is_mlp ? 83u : 82u;
+    const std::uint32_t id = static_cast<std::uint32_t>(2 * layer_idx + (is_mlp ? 1 : 0));
+    return (T <= 256) ? id : (128u + (id & 1u));
+}
+
 }  // namespace
 
 Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (!ctx_.weights || !ctx_.state || !ctx_.ws || !ctx_.cublas) {
         throw std::invalid_argument("Forward: weights, state, workspace and cublas are required");
+    }
+    if (ctx_.tp_size != 1 && ctx_.tp_size != 2) {
+        throw std::invalid_argument("Forward: tp_size must be 1 or 2");
+    }
+    if (ctx_.tp_size > 1 && ctx_.comm == nullptr) {
+        throw std::invalid_argument("Forward: TP=2 requires a non-null RdmaTransport");
     }
     if (ctx_.dense_bf16 && !ctx_.weights->has_bf16()) {
         throw std::invalid_argument("Forward: dense_bf16 requires BF16 weight copies");
@@ -70,8 +86,9 @@ void Forward::join_background(cudaStream_t s) {
     bg_pending_ = false;
 }
 
-cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
-    if (!aux_fork_ || io.pass == Pass::Prefill) return nullptr;
+cudaStream_t Forward::fork_aux(Pass pass, int32_t T, cudaStream_t s) {
+    // Only overlap aux_stream when T <= 16 (GEMV / A16 paths never touch ws.linear_ws).
+    if (!aux_fork_ || pass == Pass::Prefill || T > 16) return nullptr;
     check(cudaEventRecord(aux_fork_, s), "aux fork");
     check(cudaStreamWaitEvent(ctx_.aux_stream, aux_fork_, 0), "aux fork wait");
     return ctx_.aux_stream;
@@ -88,7 +105,8 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
     if (ctx_.dense_bf16) {
         k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
-        const k::Fp8LinearPath path = w.n == dims::kVocab ? k::Fp8LinearPath::Auto : ctx_.fp8_path;
+        const k::Fp8LinearPath path =
+            !k::linear_fp8_has_a8(w.n, w.k) ? k::Fp8LinearPath::Auto : ctx_.fp8_path;
         k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, path);
     }
 }
@@ -102,6 +120,9 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
 void Forward::embed(const StepIo& io, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, nullptr, s);
+    if (io.vision_count > 0 && io.vision_embeds != nullptr && io.vision_chunk_pos != nullptr) {
+        k::vision_embed_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count, ws.X, s);
+    }
 }
 
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
@@ -156,7 +177,7 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
         k::ple_dequant(rows, io.T, ctx_.ple_weight_scale, ws.E, s);
         if (io.ple_done) check(cudaEventRecord(io.ple_done, s), "ple_done record");
     }
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = fork_aux(io.pass, io.T, s);
     if (aux) {
         dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
     }
@@ -167,36 +188,40 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
         dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), s);
     }
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
-    k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
+    k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(io.active_slot), ws.c_record, io.T,
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
 }
 
 void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass) {
-    Workspace& ws       = *ctx_.ws;
-    ModelState& st      = *ctx_.state;
-    const GdnWeights& w = ctx_.weights->layer(l).gdn;
-    const int32_t gi    = dims::gdn_index(l);
-    const int32_t T     = io.T;
-    const cudaStream_t aux = fork_aux(io, s);
+    Workspace& ws          = *ctx_.ws;
+    ModelState& st         = *ctx_.state;
+    const GdnWeights& w    = ctx_.weights->layer(l).gdn;
+    const int32_t gi       = dims::gdn_index(l);
+    const int32_t T        = io.T;
+    const int32_t tp       = ctx_.tp_size;
+    const int32_t conv_c   = k::gdn_dims::conv_channels(tp);
+    const int32_t qkvz_ld  = k::gdn_dims::qkvz_ld(tp);
+    const cudaStream_t aux = fork_aux(io.pass, T, s);
     if (aux) {
         dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), aux);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux, tp);
     }
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
     if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
     switch (io.pass) {
     case Pass::Prefill:
-        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
-                            st.gdn_conv(gi, loop_pass), ws.conv_out, T, s);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass),
-                       st.gdn_recurrent(gi, loop_pass), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
+        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass, io.active_slot),
+                            st.gdn_conv(gi, loop_pass, io.active_slot), ws.conv_out, T, s, tp);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
+        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass, io.active_slot),
+                       st.gdn_recurrent(gi, loop_pass, io.active_slot), ws.core, T, ws.gdn_ws,
+                       ws.gdn_ws_bytes, s, tp);
         break;
     case Pass::Decode:
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            ws.conv_out, s);
         if (aux) join_aux(s);
-        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
         k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
                                 st.gdn_control(), ws.core, s);
         break;
@@ -204,31 +229,39 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            st.gdn_records(loop_pass), T, ws.conv_out, s);
         if (aux) join_aux(s);
-        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
         k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
                                 st.gdn_control(), st.gdn_records(loop_pass), T, ws.core, s);
         break;
     }
-    k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
-                    ws.normed, T, s);
+    k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, T, s, tp);
     if (proj_in_hook_ && io.pass == Pass::Prefill) {
         check(cudaStreamSynchronize(s), "proj_in_hook gdn");
-        proj_in_hook_(l, 0, ws.normed, dims::kGdnValueDim, T);
+        proj_in_hook_(l, 0, ws.normed, dims::kGdnValueDim / tp, T);
     }
     const bool ablate_attn = ctx_.ablation && ctx_.ablation->dir_attn && ctx_.ablation->w_attn &&
                              (io.pass != Pass::Prefill || ((ctx_.ablation->attn_mask >> l) & 1ull));
+    float* target_X = ws.X;
     if (ablate_attn) {
-        check(cudaMemsetAsync(ws.X_mtp, 0,
-                              std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
+        check(cudaMemsetAsync(ws.X_mtp, 0, std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
               "gdn ablate zero");
-        dense(ws.normed, T, w.out, k::linear_gr_write(ws.X_mtp, ws.inj), s);
+        target_X = ws.X_mtp;
+    }
+    if (tp == 1) {
+        dense(ws.normed, T, w.out, k::linear_gr_write(target_X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, T);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.normed, T, w.out, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, target_X, T);
+    }
+    if (ablate_attn) {
         step_ablate_delta_add(
             ws.X, ws.X_mtp, ctx_.ablation->dir_attn + std::size_t(l) * dims::kHidden,
             ctx_.ablation->w_attn + l, T, s,
             ctx_.ablation->dir2_attn ? ctx_.ablation->dir2_attn + std::size_t(l) * dims::kHidden : nullptr,
             ctx_.ablation->w2_attn ? ctx_.ablation->w2_attn + l : nullptr);
-    } else {
-        dense(ws.normed, T, w.out, k::linear_gr_write(ws.X, ws.inj), s);
     }
 }
 
@@ -236,103 +269,148 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
                   cudaStream_t s) {
     Workspace& ws           = *ctx_.ws;
     const QsaLayerState& st = ctx_.state->qsa(cache);
+    __nv_bfloat16* ring     = ctx_.state->indexer_ring_slot(cache, io.active_slot);
     const int32_t T         = io.T;
+    const int32_t tp        = ctx_.tp_size;
     const int32_t max_blocks = io.pass == Pass::Prefill
                                    ? std::max<int32_t>(1, (io.last_position + 1) / 4)
                                    : ctx_.state->max_blocks();
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = fork_aux(io.pass, T, s);
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
-        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, aux);
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
+                           st.block_keys, ws.q_idx, aux, io.block_table, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, aux);
+                              ws.score_ws_bytes, ws.selected, ws.counts, aux, io.block_table);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                                  io.rope_delta_dev);
     if (aux) {
         join_aux(s);
     } else {
-        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
+                           st.block_keys, ws.q_idx, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, s);
+                              ws.score_ws_bytes, ws.selected, ws.counts, s, io.block_table);
     }
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
-                     ws.attn_ws_bytes, ws.attn, s);
+                     ws.attn_ws_bytes, ws.attn, s, io.block_table);
     if (proj_in_hook_ && io.pass == Pass::Prefill && layer_idx >= 0) {
         check(cudaStreamSynchronize(s), "proj_in_hook qsa");
-        proj_in_hook_(layer_idx, 0, ws.attn, dims::kQsaAttnOut, T);
+        proj_in_hook_(layer_idx, 0, ws.attn, dims::kQsaAttnOut / tp, T);
     }
     const bool ablate_attn = layer_idx >= 0 && ctx_.ablation && ctx_.ablation->dir_attn &&
                              ctx_.ablation->w_attn &&
                              (io.pass != Pass::Prefill || ((ctx_.ablation->attn_mask >> layer_idx) & 1ull));
+    float* target_X = X;
     if (ablate_attn) {
-        check(cudaMemsetAsync(ws.X_mtp, 0,
-                              std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
+        check(cudaMemsetAsync(ws.X_mtp, 0, std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
               "qsa ablate zero");
-        dense(ws.attn, T, w.o, k::linear_gr_write(ws.X_mtp, ws.inj), s);
+        target_X = ws.X_mtp;
+    }
+    if (tp == 1) {
+        dense(ws.attn, T, w.o, k::linear_gr_write(target_X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(layer_idx, /*is_mlp=*/false, T);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.attn, T, w.o, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, target_X, T);
+    }
+    if (ablate_attn) {
         step_ablate_delta_add(
             X, ws.X_mtp, ctx_.ablation->dir_attn + std::size_t(layer_idx) * dims::kHidden,
             ctx_.ablation->w_attn + layer_idx, T, s,
             ctx_.ablation->dir2_attn ? ctx_.ablation->dir2_attn + std::size_t(layer_idx) * dims::kHidden : nullptr,
             ctx_.ablation->w2_attn ? ctx_.ablation->w2_attn + layer_idx : nullptr);
-    } else {
-        dense(ws.attn, T, w.o, k::linear_gr_write(X, ws.inj), s);
     }
 }
 
 void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
                   const GrWeights* next_attn_gr) {
     Workspace& ws = *ctx_.ws;
-    const int32_t T = io.T;
-    const bool mtp = l < 0;
+    const int32_t T  = io.T;
+    const int32_t tp = ctx_.tp_size;
+    const bool mtp   = l < 0;
     const k::Nvfp4Experts& exp = mtp ? ctx_.weights->mtp().experts : ctx_.weights->layer(l).experts;
     const bool ablate_mlp =
         !mtp && ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
         (io.pass != Pass::Prefill || ((ctx_.ablation->mlp_mask >> l) & 1ull));
     float* target_X = X;
     if (ablate_mlp) {
-        check(cudaMemsetAsync(ws.X_mtp, 0,
-                              std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
+        check(cudaMemsetAsync(ws.X_mtp, 0, std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
               "moe ablate zero");
         target_X = ws.X_mtp;
     }
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
-    if (io.pass == Pass::Prefill) {
-        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
-        if (proj_in_hook_ && !mtp) {
-            check(cudaStreamSynchronize(s), "proj_in_hook shared");
-            proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
+    const bool use_prefill_moe = (io.pass == Pass::Prefill) || (T > 8);
+    if (tp == 1) {
+        if (use_prefill_moe) {
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+            if (proj_in_hook_ && io.pass == Pass::Prefill && !mtp) {
+                check(cudaStreamSynchronize(s), "proj_in_hook shared");
+                proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
+            }
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  s);
+            k::MoeNextGrNorm next{};
+            const k::MoeNextGrNorm* next_ptr = nullptr;
+            if (io.pass == Pass::Prefill && next_attn_gr != nullptr && !ablate_mlp) {
+                next.hc_norm = next_attn_gr->hc_norm.data;
+                next.inject  = next_attn_gr->inject.data;
+                next.Xn      = ws.Xn;
+                next.inj_out = ws.inj;
+                next_ptr     = &next;
+            }
+            k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj,
+                           target_X, ws.moe_prefill, s, next_ptr);
+        } else {
+            const cudaStream_t aux    = fork_aux(io.pass, T, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  shared);
+            k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx,
+                                ws.moe_decode.wts, s);
+            k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);
+            if (aux) join_aux(s);
+            k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
+                                       exp, ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s);
         }
-        dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride), s);
-        k::MoeNextGrNorm next{};
-        const k::MoeNextGrNorm* next_ptr = nullptr;
-        if (next_attn_gr != nullptr && !ablate_mlp) {
-            next.hc_norm = next_attn_gr->hc_norm.data;
-            next.inject  = next_attn_gr->inject.data;
-            next.Xn      = ws.Xn;
-            next.inj_out = ws.inj;
-            next_ptr     = &next;
-        }
-        k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj, target_X,
-                       ws.moe_prefill, s, next_ptr);
     } else {
-        const cudaStream_t aux    = fork_aux(io, s);
-        const cudaStream_t shared = aux ? aux : s;
-        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
-        dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
-              shared);
-        k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                            s);
-        k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);
-        if (aux) join_aux(s);
-        k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts, exp,
-                                   ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s);
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/true, T);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        if (use_prefill_moe) {
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  s);
+            k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, nullptr,
+                           nullptr, ws.moe_prefill, s, /*next_gr=*/nullptr, /*y_partial_out=*/tx_ptr);
+        } else {
+            const cudaStream_t aux    = fork_aux(io.pass, T, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  shared);
+            k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx,
+                                ws.moe_decode.wts, s);
+            k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);
+            if (aux) join_aux(s);
+            k::moe_down_combine_decode_partial(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, exp, ws.y_shared, tx_ptr,
+                                               /*pdl=*/false, s);
+        }
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, target_X, T);
     }
     if (ablate_mlp) {
         step_ablate_delta_add(
@@ -345,7 +423,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
 
 void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
                     bool capture_dflash, bool skip_attn_gr_norm, const GrWeights* next_attn_gr) {
-    Workspace& ws       = *ctx_.ws;
+    Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
     if (l == dims::kPleLayer && loop_pass == 0) ple(io, s);
     gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm);
@@ -374,7 +452,7 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
 }
 
 void Forward::apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s) {
-    Workspace& ws        = *ctx_.ws;
+    Workspace& ws         = *ctx_.ws;
     const LoopWeights& lw = *ctx_.loop;
     const LoopConfig& lc  = lw.config();
     const auto& pw        = lw.entry_pass(pass_idx);
@@ -389,7 +467,7 @@ void Forward::apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream
 
 void Forward::apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                                cudaStream_t s) {
-    Workspace& ws       = *ctx_.ws;
+    Workspace& ws        = *ctx_.ws;
     const LoopConfig& lc = ctx_.loop->config();
     const auto& pw       = m.passes.at(std::size_t(pass_idx - 1));
     k::loop_mixer_norm(ws.loop_s_prev, m.norm_1p, T, ws.loop_cat, s);
@@ -408,8 +486,8 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
                 ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
                 ((ctx_.ablation->mlp_mask >> l) & 1ull);
             const bool fuse_next =
-                io.pass == Pass::Prefill && !after_layer && !gr_read_hook_ && !ablate_mlp &&
-                io.T > k::kGrNormDownMaxTokens && (l + 1 < dims::kLayers) &&
+                ctx_.tp_size == 1 && io.pass == Pass::Prefill && !after_layer && !gr_read_hook_ &&
+                !ablate_mlp && io.T > k::kGrNormDownMaxTokens && (l + 1 < dims::kLayers) &&
                 (l + 1 != dims::kPleLayer);
             const GrWeights* next_gr = fuse_next ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
             layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr);
@@ -419,25 +497,22 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
         return;
     }
 
-    Workspace& ws         = *ctx_.ws;
-    const LoopWeights& lw = *ctx_.loop;
-    const LoopConfig& lc  = lw.config();
-    const int32_t cs      = lc.core_start;
-    const int32_t ce      = lc.core_end;
-    const int32_t P       = lc.num_passes;
+    Workspace& ws             = *ctx_.ws;
+    const LoopWeights& lw     = *ctx_.loop;
+    const LoopConfig& lc      = lw.config();
+    const int32_t cs          = lc.core_start;
+    const int32_t ce          = lc.core_end;
+    const int32_t P           = lc.num_passes;
     const std::size_t x_bytes = std::size_t(io.T) * dims::kStreamHidden * sizeof(float);
 
-    // 1. Prelude [0, core_start).
     for (int32_t l = 0; l < cs; ++l) {
         layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true);
         if (after_layer) after_layer(l);
     }
 
-    // Save anchor = Prelude exit state.
     check(cudaMemcpyAsync(ws.loop_anchor, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
           "loop save anchor");
 
-    // 2. Core pass 0 [core_start, core_end).
     for (int32_t l = cs; l < ce; ++l) {
         layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/false);
     }
@@ -448,7 +523,6 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
               "loop save s_ref 0");
     }
 
-    // 3. Extra core passes p = 1 .. P - 1.
     for (int32_t p = 1; p < P; ++p) {
         const bool last_pass = (p + 1 == P);
         apply_loop_workspace_entry(p, io.T, s);
@@ -465,17 +539,171 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
         }
     }
 
-    // 4. Optional LoopCD-Hidden extrapolation right before Coda.
     if (lc.loop_cd_omega != 0.0f) {
         const float* s_ref = (lc.loop_cd_ref_first && P > 2) ? ws.loop_s_ref : ws.loop_s_prev;
         k::loop_cd_hidden(ws.X, s_ref, lc.loop_cd_omega, lc.loop_cd_rms_global, io.T, s);
     }
 
-    // 5. Coda [core_end, kLayers).
     for (int32_t l = ce; l < dims::kLayers; ++l) {
         layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true);
         if (after_layer) after_layer(l);
     }
+}
+
+void Forward::batched_ple(const BatchStepIo& bio, cudaStream_t s) {
+    Workspace& ws       = *ctx_.ws;
+    const PleWeights& w = ctx_.weights->ple();
+    const int32_t M     = bio.B * bio.T_per_seq;
+    if (ctx_.ple_device_table.data != nullptr) {
+        k::ple_gather_dequant_batched(ctx_.ple_device_table, bio.tokens, bio.B, bio.T_per_seq,
+                                      bio.ple_history_dev, ws.E, s, bio.active_slots);
+    } else {
+        const uint8_t* rows = bio.ple_rows ? bio.ple_rows : ctx_.ple_rows;
+        k::ple_dequant(rows, M, ctx_.ple_weight_scale, ws.E, s);
+    }
+    const Pass pass        = bio.is_verify ? Pass::Verify : Pass::Decode;
+    const cudaStream_t aux = fork_aux(pass, M, s);
+    if (aux) {
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), aux);
+    }
+    dense(ws.E, M, w.key, k::linear_store_bf16(ws.K), s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), s);
+    }
+    const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
+    k::ple_mix_batched(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state_pool(), ws.c_record,
+                       bio.active_slots, bio.B, bio.T_per_seq, /*commit_state=*/!bio.is_verify,
+                       ws.ple_ws, ws.ple_ws_bytes, s);
+}
+
+void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s) {
+    Workspace& ws          = *ctx_.ws;
+    ModelState& st         = *ctx_.state;
+    const GdnWeights& w    = ctx_.weights->layer(l).gdn;
+    const int32_t gi       = dims::gdn_index(l);
+    const int32_t M        = bio.B * bio.T_per_seq;
+    const int32_t tp       = ctx_.tp_size;
+    const int32_t conv_c   = k::gdn_dims::conv_channels(tp);
+    const int32_t qkvz_ld  = k::gdn_dims::qkvz_ld(tp);
+    const Pass pass        = bio.is_verify ? Pass::Verify : Pass::Decode;
+    const cudaStream_t aux = fork_aux(pass, M, s);
+    if (aux) {
+        dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), aux);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, aux, tp);
+    }
+    dense(ws.mix, M, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
+    if (!aux) dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), s);
+    if (bio.is_verify) {
+        k::gdn_conv_record_batched(ws.qkvz, w.conv.data, st.gdn_pool(0), gi, bio.B, bio.T_per_seq,
+                                   bio.active_slots, st.gdn_records(0), ws.conv_out, s);
+        if (aux) join_aux(s);
+        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
+        k::gdn_recurrent_record_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, bio.B,
+                                        bio.T_per_seq, bio.active_slots, st.gdn_records(0), ws.core,
+                                        s);
+    } else {
+        k::gdn_conv_decode_batched(ws.qkvz, w.conv.data, st.gdn_pool(0), gi, bio.B,
+                                   bio.active_slots, ws.conv_out, s);
+        if (aux) join_aux(s);
+        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
+        k::gdn_recurrent_decode_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, bio.B,
+                                        bio.active_slots, ws.core, s);
+    }
+    k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, M, s, tp);
+    if (tp == 1) {
+        dense(ws.normed, M, w.out, k::linear_gr_write(ws.X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.normed, M, w.out, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, ws.X, M);
+    }
+}
+
+void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const QsaWeights& w     = ctx_.weights->layer(l).attn;
+    const int32_t cache     = dims::qsa_index(l);
+    const QsaLayerState& st = ctx_.state->qsa(cache);
+    __nv_bfloat16* rings    = ctx_.state->indexer_rings(cache);
+    const int32_t M         = bio.B * bio.T_per_seq;
+    const int32_t tp        = ctx_.tp_size;
+    const int32_t max_blk   = ctx_.state->max_blocks();
+    const Pass pass         = bio.is_verify ? Pass::Verify : Pass::Decode;
+    const cudaStream_t aux  = fork_aux(pass, M, s);
+    if (aux) {
+        dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
+        k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
+                                   bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
+                                   w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, aux,
+                                   bio.rope_deltas);
+        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
+                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
+                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, aux);
+    }
+    dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
+    if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    k::qsa_qk_norm_rope_kv_append_batched(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data,
+                                          bio.positions, bio.block_tables, bio.max_pages_per_seq,
+                                          bio.B, bio.T_per_seq, ws.q, ws.k, s, bio.rope_deltas);
+    if (aux) {
+        join_aux(s);
+    } else {
+        k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
+                                   bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
+                                   w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, s,
+                                   bio.rope_deltas);
+        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
+                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
+                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s);
+    }
+    k::qsa_attention_batched(st.kv, ws.q, ws.qkv, bio.positions, ws.selected, ws.counts,
+                             bio.block_tables, bio.max_pages_per_seq, bio.B, bio.T_per_seq,
+                             ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+    if (tp == 1) {
+        dense(ws.attn, M, w.o, k::linear_gr_write(ws.X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.attn, M, w.o, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, ws.X, M);
+    }
+}
+
+void Forward::batched_step(const BatchStepIo& bio, cudaStream_t s) {
+    Workspace& ws   = *ctx_.ws;
+    const int32_t M = bio.B * bio.T_per_seq;
+    if (M <= 0) return;
+    k::embed_gather(ctx_.weights->embedding().device, bio.tokens, M, ws.X, nullptr, s);
+
+    StepIo moe_io;
+    moe_io.T    = M;
+    moe_io.pass = bio.is_verify ? Pass::Verify : Pass::Decode;
+
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        const LayerWeights& L = ctx_.weights->layer(l);
+        if (l == dims::kPleLayer) batched_ple(bio, s);
+        gr_read(L.attn_gr, ws.X, M, s);
+        if (bio.capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
+            const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
+            if (tap_slot >= 0) {
+                k::dflash_capture_tap(ws.mix, M, 0, tap_slot, ws.dflash_feat, s);
+            }
+        }
+        if (L.qsa) {
+            batched_qsa(l, bio, s);
+        } else {
+            batched_gdn(l, bio, s);
+        }
+        gr_read(L.mlp_gr, ws.X, M, s);
+        moe(L.moe, l, ws.X, moe_io, s);
+    }
+    final_mixer(ctx_.weights->mixer(), ws.X, M, ws.mix, s);
+    lm_head(ws.mix, M, ws.logits, s);
 }
 
 void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s) {
@@ -485,7 +713,7 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T        = io.T;
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = fork_aux(io.pass, T, s);
     if (aux) {
         k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, aux);
         k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, aux);
@@ -502,35 +730,38 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     }
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
-    const QsaWeights& w    = m.attn;
-    const cudaStream_t aux2 = fork_aux(io, s);
+    const QsaWeights& w     = m.attn;
+    const cudaStream_t aux2 = fork_aux(io.pass, T, s);
     if (aux2) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux2);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, aux2);
+                           st.block_keys, ws.q_idx, aux2, io.block_table, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux2) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                                  io.rope_delta_dev);
     if (aux2) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
+                           st.block_keys, ws.q_idx, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
     }
 }
 
 void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s) {
-    Workspace& ws           = *ctx_.ws;
-    const MtpWeights& m     = ctx_.weights->mtp();
-    const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
-    const QsaWeights& w     = m.attn;
+    Workspace& ws            = *ctx_.ws;
+    const MtpWeights& m      = ctx_.weights->mtp();
+    const QsaLayerState& st  = ctx_.state->qsa(kMtpCache);
+    const QsaWeights& w      = m.attn;
     const int32_t max_blocks = ctx_.state->max_blocks();
     k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, 1, max_blocks, ws.score_ws,
-                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+                          ws.score_ws_bytes, ws.selected, ws.counts, s, io.block_table);
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, 1, ws.attn_ws,
-                     ws.attn_ws_bytes, ws.attn, s);
+                     ws.attn_ws_bytes, ws.attn, s, io.block_table);
     dense(ws.attn, 1, w.o, k::linear_gr_write(x_inout, ws.inj), s);
     gr_read(m.mlp_gr, x_inout, 1, s);
     moe(m.moe, -1, x_inout, io, s);
@@ -542,7 +773,7 @@ void Forward::mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s) {
     if (!m.experts.w13) throw std::logic_error("MTP experts are not loaded");
     if (x_src == ws.X_mtp) throw std::invalid_argument("mtp_layer: x_src may not alias ws.X_mtp");
     const int32_t T        = io.T;
-    const cudaStream_t aux = fork_aux(io, s);
+    const cudaStream_t aux = fork_aux(io.pass, T, s);
     if (aux) {
         k::embed_gather(ctx_.weights->embedding().device, io.tokens, T, nullptr, ws.emb, aux);
         k::rmsnorm_bf16(ws.emb, T, dims::kHidden, m.pre_fc_norm_embedding.data, ws.emb_n, aux);
@@ -578,28 +809,29 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     dense(ws.emb_n, T, m.fc_embedding, k::linear_store_bf16(ws.e), s);
     k::mtp_merge_streams(ws.h, ws.e, T, ws.X_mtp, s);
     gr_read(m.attn_gr, ws.X_mtp, T, s);
-    // Prefill only needs MTP's KV cache and indexer state; attention/O/MLP/MoE outputs are unused.
     const QsaWeights& w = m.attn;
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                                  io.rope_delta_dev);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                       st.block_keys, ws.q_idx, s);
+                       st.block_keys, ws.q_idx, s, io.block_table, io.mrope_pos, io.mrope_ld,
+                       io.rope_delta_dev);
 }
 
 void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                          const int32_t* valid_count_dev, int32_t pos0_host,
-                                         cudaStream_t s) {
+                                         cudaStream_t s, int32_t active_slot) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_context_materialize: DFlash2 is not loaded");
     }
-    Workspace& ws            = *ctx_.ws;
-    ModelState& st           = *ctx_.state;
-    const DFlashWeights& df  = *ctx_.dflash;
-    const DFlashConfig& cfg  = df.config();
-    const int32_t T_mat      = std::min(T, ws.dflash_max_ctx_rows);
-    const int32_t pos_start  = pos0_host + (T - T_mat);
+    Workspace& ws           = *ctx_.ws;
+    ModelState& st          = *ctx_.state;
+    const DFlashWeights& df = *ctx_.dflash;
+    const DFlashConfig& cfg = df.config();
+    const int32_t T_mat     = std::min(T, ws.dflash_max_ctx_rows);
+    const int32_t pos_start = pos0_host + (T - T_mat);
     if (T_mat <= 0) return;
 
     dense(ws.dflash_feat, T_mat, df.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
@@ -610,7 +842,8 @@ void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
         dense(ws.dflash_ctx, T_mat, L.kv_proj, k::linear_store_bf16(ws.dflash_ctx_kv), s);
         k::dflash_context_kv_write(ws.dflash_ctx_kv, L.k_norm, pos0_dev, valid_count_dev, T_mat,
                                    pos_start, k::kDflashRingCapacity, cfg.rms_norm_eps,
-                                   st.dflash_k_ring(l), st.dflash_v_ring(l), s);
+                                   st.dflash_k_ring(l, active_slot),
+                                   st.dflash_v_ring(l, active_slot), s);
     }
 }
 
@@ -618,7 +851,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                  const int32_t* add_count_dev, const uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                                  k::DraftDistribution* dists_out, bool use_draft_head,
-                                 cudaStream_t s) {
+                                 cudaStream_t s, int32_t active_slot) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
     }
@@ -642,10 +875,10 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
         dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
         k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
                                cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s);
-        k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l),
-                                st.dflash_v_ring(l), ws.dflash_frontier, B, cfg.sliding_window,
-                                k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
-                                ws.dflash_attn_ws, s);
+        k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                st.dflash_k_ring(l, active_slot), st.dflash_v_ring(l, active_slot),
+                                ws.dflash_frontier, B, cfg.sliding_window, k::kDflashRingCapacity,
+                                cfg.is_causal, ws.dflash_attn_out, ws.dflash_attn_ws, s);
         dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                           L.attention_conv.base_kernel, ws.dflash_x,
@@ -665,14 +898,18 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                           last_layer ? 1 : 0, cfg.rms_norm_eps, ws.dflash_n, s);
     }
 
-    // ws.dflash_n[0..6] now holds the 7 final normalized mask hidden states.
-    const bool use_short = use_draft_head && ctx_.weights->draft_head().codes != nullptr;
+    // In TP=2 mode, lm_head is sharded across ranks so DFlash2 always uses replicated draft_head
+    // without supplement indexing into lm_head.
+    const bool use_short = (ctx_.tp_size > 1) ||
+                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
+    const bool use_supp  = use_short && (ctx_.tp_size == 1);
+    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
+        throw std::logic_error("dflash_draft_block: TP=2 requires replicated draft_head");
+    }
     const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
-    StepIo fake_io;
-    fake_io.pass           = Pass::Decode;
-    const cudaStream_t aux = fork_aux(fake_io, s);
+    const cudaStream_t aux = fork_aux(Pass::Decode, S, s);
     auto launch_supp       = [&](cudaStream_t st_s) {
         if (ctx_.dense_bf16 && ctx_.weights->lm_head().bf16) {
             k::dflash_score_supplement_bf16(ws.dflash_n, S, ctx_.weights->lm_head().bf16,
@@ -687,20 +924,21 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     if (aux) {
         dense(ws.dflash_n, S, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
               aux);
-        if (use_short) launch_supp(aux);
+        if (use_supp) launch_supp(aux);
     }
     if (use_short) {
         draft_head(ws.dflash_n, S, ws.logits, s);
         if (!aux) {
             dense(ws.dflash_n, S, df.selector().hidden_projection,
                   k::linear_store_f32(ws.dflash_g), s);
-            launch_supp(s);
+            if (use_supp) launch_supp(s);
         } else {
             join_aux(s);
         }
         k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
-                         ws.dflash_supp_count);
+                         ws.dflash_topk_ids, s, use_supp ? ws.dflash_supp_logits : nullptr,
+                         use_supp ? ws.dflash_supp_ids : nullptr,
+                         use_supp ? ws.dflash_supp_count : nullptr);
     } else {
         lm_head(ws.dflash_n, S, ws.logits, s);
         k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
@@ -716,6 +954,116 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                 df.selector().predecessor_codebook,
                                 df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
                                 seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+}
+
+void Forward::batched_dflash_context_materialize(int32_t B, int32_t T_per_seq,
+                                                 const int32_t* active_slots,
+                                                 const int32_t* pos0_dev,
+                                                 const int32_t* valid_count_dev, cudaStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("batched_dflash_context_materialize: DFlash2 is not loaded");
+    }
+    if (B <= 0 || T_per_seq <= 0) return;
+    Workspace& ws           = *ctx_.ws;
+    ModelState& st          = *ctx_.state;
+    const DFlashWeights& df = *ctx_.dflash;
+    const DFlashConfig& cfg = df.config();
+    const int32_t M         = B * T_per_seq;
+
+    dense(ws.dflash_feat, M, df.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
+    k::dflash_rmsnorm_bf16(ws.dflash_ctx, df.hidden_norm(), M, cfg.rms_norm_eps, ws.dflash_ctx, s);
+    for (int32_t l = 0; l < k::kDflashLayers; ++l) {
+        const auto& L = df.layer(l);
+        dense(ws.dflash_ctx, M, L.kv_proj, k::linear_store_bf16(ws.dflash_ctx_kv), s);
+        k::dflash_context_kv_write_batched(ws.dflash_ctx_kv, L.k_norm, active_slots, pos0_dev,
+                                           valid_count_dev, B, T_per_seq, k::kDflashRingCapacity,
+                                           cfg.rms_norm_eps, st.dflash_k_ring_pool(l),
+                                           st.dflash_v_ring_pool(l), s);
+    }
+}
+
+void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
+                                   const int32_t* anchor_dev, const int32_t* pos0_dev,
+                                   const int32_t* add_count_dev, const uint32_t* seq_dev,
+                                   const k::SamplingConfig* configs_dev, int32_t* drafts_out,
+                                   k::DraftDistribution* dists_out, bool use_draft_head,
+                                   cudaStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("batched_dflash_draft: DFlash2 is not loaded");
+    }
+    if (B <= 0) return;
+    Workspace& ws            = *ctx_.ws;
+    ModelState& st           = *ctx_.state;
+    const DFlashWeights& df  = *ctx_.dflash;
+    const DFlashConfig& cfg  = df.config();
+    constexpr int32_t kBlk   = k::kDflashBlockSize;
+    constexpr int32_t kSlots = k::kDflashDraftSlots;
+    const int32_t M_blk      = B * kBlk;
+    const int32_t M_slots    = B * kSlots;
+
+    k::dflash_embed_block_batched(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
+                                  df.layer(0).input_layernorm, B, kBlk, cfg.rms_norm_eps,
+                                  ws.dflash_x, ws.dflash_n, pos0_dev, add_count_dev,
+                                  ws.dflash_frontier, s);
+
+    for (int32_t l = 0; l < k::kDflashLayers; ++l) {
+        const auto& L = df.layer(l);
+        dense(ws.dflash_n, M_blk, L.attention_conv.kernel_projection,
+              k::linear_store_bf16(ws.dflash_conv_proj), s);
+        k::dflash_conv_prepare_batched(ws.dflash_n, ws.dflash_conv_proj,
+                                       L.attention_conv.base_kernel, B, kBlk, ws.dflash_conv_in, s);
+        dense(ws.dflash_conv_in, M_blk, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
+        k::dflash_qk_norm_rope_batched(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
+                                       kBlk, cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k,
+                                       ws.dflash_v, s);
+        k::dflash_swa_attention_batched(ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                        st.dflash_k_ring_pool(l), st.dflash_v_ring_pool(l),
+                                        active_slots, ws.dflash_frontier, B, kBlk,
+                                        cfg.sliding_window, k::kDflashRingCapacity, cfg.is_causal,
+                                        ws.dflash_attn_out, ws.dflash_attn_ws, s);
+        dense(ws.dflash_attn_out, M_blk, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        k::dflash_conv_finish_add_rmsnorm_batched(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                  L.attention_conv.base_kernel, ws.dflash_x,
+                                                  L.post_attention_layernorm, B, kBlk, 0,
+                                                  cfg.rms_norm_eps, ws.dflash_n, s);
+
+        dense(ws.dflash_n, M_blk, L.mlp_conv.kernel_projection,
+              k::linear_store_bf16(ws.dflash_conv_proj), s);
+        k::dflash_conv_prepare_batched(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
+                                       kBlk, ws.dflash_conv_in, s);
+        dense(ws.dflash_conv_in, M_blk, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
+        dense(ws.dflash_mlp_h, M_blk, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        const bool last_layer          = (l + 1 == k::kDflashLayers);
+        const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
+        k::dflash_conv_finish_add_rmsnorm_batched(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                  L.mlp_conv.base_kernel, ws.dflash_x, next_norm, B,
+                                                  kBlk, last_layer ? 1 : 0, cfg.rms_norm_eps,
+                                                  ws.dflash_n, s);
+    }
+
+    const bool use_short = (ctx_.tp_size > 1) ||
+                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
+    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
+        throw std::logic_error("batched_dflash_draft: replicated draft_head is required");
+    }
+    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
+    const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
+
+    if (use_short) {
+        draft_head(ws.dflash_n, M_slots, ws.logits, s);
+    } else {
+        lm_head(ws.dflash_n, M_slots, ws.logits, s);
+    }
+    dense(ws.dflash_n, M_slots, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
+          s);
+    k::dflash_topk16(ws.logits, M_slots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                     ws.dflash_topk_ids, s);
+    k::dflash_select_candidates_batched(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
+                                        df.selector().predecessor_codebook,
+                                        df.selector().successor_codebook, anchor_dev,
+                                        ws.dflash_frontier, seq_dev, configs_dev, B, kSlots,
+                                        drafts_out, dists_out, s, /*slot_base=*/0,
+                                        /*per_seq_config=*/true);
 }
 
 }  // namespace qwengine::model

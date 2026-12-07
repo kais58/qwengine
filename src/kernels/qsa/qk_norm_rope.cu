@@ -28,6 +28,8 @@ template <int KvHeads>
 __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
+    const std::int32_t* __restrict__ rope_delta_dev, std::int32_t tokens_per_seq,
     __nv_bfloat162* __restrict__ q_out, __nv_bfloat162* __restrict__ k_out, std::int32_t tokens) {
     using G                     = qsa::TpGeometry<KvHeads>;
     constexpr int kRowsPerToken = G::kHeads + G::kKvHeads;
@@ -72,8 +74,15 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
 
     const int frequency = 2 * (lane & (kRotaryPairs - 1));
     float s0, c0, s1, c1;
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    std::int32_t rope_delta = 0;
+    if (rope_delta_dev != nullptr) {
+        rope_delta = tokens_per_seq > 0 ? rope_delta_dev[token / tokens_per_seq] : *rope_delta_dev;
+    }
+    qsa_rope_sincos(qsa_rope_position(position, token, frequency, mrope_pos, mrope_ld, rope_delta),
+                    frequency, &s0, &c0);
+    qsa_rope_sincos(
+        qsa_rope_position(position, token, frequency + 1, mrope_pos, mrope_ld, rope_delta),
+        frequency + 1, &s1, &c1);
     const float2 own     = __bfloat1622float2(out[0]);
     const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kRotaryPairs),
                                        __shfl_xor_sync(kFullWarpMask, own.y, kRotaryPairs));
@@ -96,13 +105,16 @@ __global__ __launch_bounds__(kRowsPerCta * 32) void qsa_qk_norm_rope_kernel(
 template <int KvHeads>
 void launch_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                          const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                         __nv_bfloat16* k_out, cudaStream_t stream) {
+                         __nv_bfloat16* k_out, cudaStream_t stream, const int32_t* mrope_pos,
+                         int32_t mrope_ld, const int32_t* rope_delta_dev,
+                         int32_t tokens_per_seq = 0) {
     using G                     = qsa::TpGeometry<KvHeads>;
     constexpr int kRowsPerToken = G::kHeads + G::kKvHeads;
     const int rows              = tokens * kRowsPerToken;
     CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kernel<KvHeads>,
                           dim3(static_cast<unsigned>((rows + kRowsPerCta - 1) / kRowsPerCta)),
                           dim3(kRowsPerCta * 32), 0, stream, qkv, q_norm, k_norm, positions,
+                          mrope_pos, mrope_ld, rope_delta_dev, tokens_per_seq,
                           reinterpret_cast<__nv_bfloat162*>(q_out),
                           reinterpret_cast<__nv_bfloat162*>(k_out), tokens));
 }
@@ -111,12 +123,16 @@ void launch_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const fl
 
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t kv_heads) {
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t kv_heads,
+                      const int32_t* mrope_pos, int32_t mrope_ld,
+                      const int32_t* rope_delta_dev) {
     if (tokens <= 0) return;
     if (kv_heads == 2) {
-        launch_qk_norm_rope<2>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+        launch_qk_norm_rope<2>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream,
+                               mrope_pos, mrope_ld, rope_delta_dev);
     } else if (kv_heads == 1) {
-        launch_qk_norm_rope<1>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream);
+        launch_qk_norm_rope<1>(qkv, q_norm, k_norm, positions, tokens, q_out, k_out, stream,
+                               mrope_pos, mrope_ld, rope_delta_dev);
     } else {
         throw std::invalid_argument("qsa_qk_norm_rope: kv_heads must be 1 or 2");
     }
