@@ -374,6 +374,69 @@ __device__ __forceinline__ void load_k8v8_half(const KvPlanes& cache, int kv_hea
     __syncthreads();
 }
 
+__device__ __forceinline__ void fetch_k8v8_v_scales(const KvPlanes& cache, int kv_head,
+                                                    const int* pos, float* scale_smem, int thread) {
+    const auto* scales_plane = static_cast<const __half*>(cache.v_scale);
+    if (thread < kChunkKeys) {
+        const int p = pos[thread];
+        if (p >= 0) {
+            const int page = paged_kv_physical_page(p);
+            const int off  = p & kPagedKVPageMask;
+            scale_smem[thread] =
+                __half2float(scales_plane[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
+        } else {
+            scale_smem[thread] = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void fetch_k8v8_v_codes(const KvPlanes& cache, int kv_head,
+                                                   const int* pos,
+                                                   int4 (&codes)[kChunkKeys * (kD / 16) / kThreads],
+                                                   int thread) {
+    constexpr int kParts = kD / 16;
+    constexpr int kLoads = kChunkKeys * kParts / kThreads;
+    const auto* codes_plane = static_cast<const std::uint8_t*>(cache.v);
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int idx  = thread + j * kThreads;
+        const int key  = idx / kParts;
+        const int part = idx % kParts;
+        const int p    = pos[key];
+        if (p >= 0) {
+            const int page = paged_kv_physical_page(p);
+            const int off  = p & kPagedKVPageMask;
+            codes[j] = load_vec<int4>(
+                codes_plane + kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
+        } else {
+            codes[j] = make_int4(0, 0, 0, 0);
+        }
+    }
+}
+
+__device__ __forceinline__ void unpack_k8v8_codes(const int4 (&codes)[kChunkKeys * (kD / 16) / kThreads],
+                                                  __half* dst_smem, int thread) {
+    constexpr int kParts = kD / 16;
+    constexpr int kLoads = kChunkKeys * kParts / kThreads;
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int idx  = thread + j * kThreads;
+        const int key  = idx / kParts;
+        const int part = idx % kParts;
+        const auto* c2 = reinterpret_cast<const std::uint16_t*>(&codes[j]);
+        unsigned h[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const __half2 value = kv_cache_fp8_code2_to_half2(c2[i]);
+            h[i]                = load_vec<unsigned>(&value);
+        }
+        __half* dst = dst_smem + key * kStride + part * 16;
+        store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
+        store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
+    }
+}
+
+
 // Final output of one query-head row held as values[r] = dim lane + 32 r (already normalized,
 // in the cache basis): inverse Hadamard for K8V4/K8V8, gate, BF16 store.
 template <QsaKvFormat Format>
@@ -728,7 +791,8 @@ struct PairSharedLayout {
     static constexpr int state  = u_cur + 4;                         // [i0, i1, count, b0_base]
     static constexpr int sel0   = ((state + 24) + 15) & ~15;         // 32-block cache
     static constexpr int sel1   = sel0 + 32 * 4;                     // 32-block cache
-    static constexpr int bytes_k8v8 = ((sel1 + 32 * 4) + 15) & ~15;  // ~29904 B (3 CTAs/SM!)
+    static constexpr int qscale = sel1 + 32 * 4;                     // per-row Holder L1 scale for QK f16acc
+    static constexpr int bytes_k8v8 = ((qscale + kPairRows * 4) + 15) & ~15;  // ~29968 B (3 CTAs/SM!)
     static constexpr int bytes      = bytes_k8v8 + kChunkKeys * kStride * 2;
 };
 static_assert(PairSharedLayout::kPairRows * kOStride * 4 <= kChunkKeys * kStride * 2,
@@ -759,6 +823,7 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     int* sstate    = reinterpret_cast<int*>(smem + PairSharedLayout::state + kExtra);
     int* ssel0     = reinterpret_cast<int*>(smem + PairSharedLayout::sel0 + kExtra);
     int* ssel1     = reinterpret_cast<int*>(smem + PairSharedLayout::sel1 + kExtra);
+    float* sqscale = reinterpret_cast<float*>(smem + PairSharedLayout::qscale + kExtra);
 
     const int thread  = static_cast<int>(threadIdx.x);
     const int warp    = thread >> 5;
@@ -793,9 +858,21 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
 #pragma unroll
             for (int r = 0; r < 8; ++r) values[r] = 0.0f;
         }
+        float q_sc = 1.0f;
+        if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
+            float l1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) l1 += fabsf(values[r]);
+            l1 = warp_sum(l1);
+            // Keys are raw E4M3 codes (|k| <= 448). Accumulating 128-dim halves in FP16 stays
+            // strictly bounded by |sum| <= 448 * l1 / q_sc <= 58000 << 65504.
+            q_sc = fmaxf(1.0f, l1 * (448.0f / 58000.0f));
+        }
+        const float inv_qsc = 1.0f / q_sc;
+        if (lane == 0) sqscale[row] = q_sc;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            sq[row * kStride + lane + 32 * r] = E::from_float(values[r]);
+            sq[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_qsc);
         }
     }
     if (thread == 0) {
@@ -920,45 +997,72 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             __syncthreads();
             if (sstate[2] == 0) break;
         }
+        int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
         if constexpr (Format == QsaKvFormat::K8V8) {
+            // Prefetch V scales into svscale alongside K so softmax can run in parallel with V unpack.
+            fetch_k8v8_v_scales(cache, kv_head, spos, svscale, thread);
             load_k8v8_half<true>(cache, kv_head, spos, sk, skscale, thread);
+            // Issue V global loads ahead of QK^T so DRAM latency hides behind Tensor Core MMA.
+            fetch_k8v8_v_codes(cache, kv_head, spos, v_codes, thread);
         } else {
             load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
         }
 
         // S = Q K^T (full 16x8x16 MMA: rows 0..7 = t0, rows 8..15 = t1).
+        // Two 128-dim FP16-accumulating halves (2x SM120 issue rate) folded into FP32; Holder L1
+        // query scaling (`sqscale`) guarantees |half_sum| <= 58000 < 65504.
         {
             float acc[4] = {};
 #pragma unroll
-            for (int ks = 0; ks < kD / 16; ks += 2) {
-                const int key = warp * 8 + (lane & 7);
-                const int col = ks * 16 + (lane >> 3) * 8;
-                unsigned b0, b1, b2, b3;
-                ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
-                unsigned qa0[4], qa1[4];
-                const int qrow = lane & 15;
-                const int qsub = (lane >> 4) * 8;
-                ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3], smem_addr(sq + qrow * kStride + ks * 16 + qsub));
-                ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3], smem_addr(sq + qrow * kStride + (ks + 1) * 16 + qsub));
-                E::mma(acc, qa0, b0, b1);
-                E::mma(acc, qa1, b2, b3);
+            for (int half = 0; half < 2; ++half) {
+                unsigned d0 = 0u, d1 = 0u;
+#pragma unroll
+                for (int ksub = 0; ksub < kD / 32; ksub += 2) {
+                    const int ks  = half * (kD / 32) + ksub;
+                    const int key = warp * 8 + (lane & 7);
+                    const int col = ks * 16 + (lane >> 3) * 8;
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                    unsigned qa0[4], qa1[4];
+                    const int qrow = lane & 15;
+                    const int qsub = (lane >> 4) * 8;
+                    ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3],
+                                smem_addr(sq + qrow * kStride + ks * 16 + qsub));
+                    ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3],
+                                smem_addr(sq + qrow * kStride + (ks + 1) * 16 + qsub));
+                    if (ksub == 0) {
+                        mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1);
+                    } else {
+                        mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1, d0, d1);
+                    }
+                    mma_f16_f16acc(d0, d1, qa1[0], qa1[1], qa1[2], qa1[3], b2, b3, d0, d1);
+                }
+                const float2 f0 = E::unpack(d0);
+                const float2 f1 = E::unpack(d1);
+                acc[0] += f0.x;
+                acc[1] += f0.y;
+                acc[2] += f1.x;
+                acc[3] += f1.y;
             }
             const int key   = warp * 8 + 2 * c;
             const float sc0 = kScaleLog2 * skscale[key];
             const float sc1 = kScaleLog2 * skscale[key + 1];
+            const float qs0 = sqscale[g];
+            const float qs1 = sqscale[g + 8];
             const int m0    = smask[key];
             const int m1    = smask[key + 1];
             store_vec(ss + g * kSStride + key,
-                      make_float2((m0 & 1) ? acc[0] * sc0 : -INFINITY,
-                                  (m1 & 1) ? acc[1] * sc1 : -INFINITY));
+                      make_float2((m0 & 1) ? acc[0] * (sc0 * qs0) : -INFINITY,
+                                  (m1 & 1) ? acc[1] * (sc1 * qs0) : -INFINITY));
             store_vec(ss + (g + 8) * kSStride + key,
-                      make_float2((m0 & 2) ? acc[2] * sc0 : -INFINITY,
-                                  (m1 & 2) ? acc[3] * sc1 : -INFINITY));
+                      make_float2((m0 & 2) ? acc[2] * (sc0 * qs1) : -INFINITY,
+                                  (m1 & 2) ? acc[3] * (sc1 * qs1) : -INFINITY));
         }
         __syncthreads();
 
+        // Unpack prefetched V into sv (aliases sk, now dead) — shares the softmax __syncthreads() below.
         if constexpr (Format == QsaKvFormat::K8V8) {
-            load_k8v8_half<false>(cache, kv_head, spos, sv, svscale, thread);
+            unpack_k8v8_codes(v_codes, sv, thread);
         }
 
         // Online softmax across all 16 rows (8 threads per row, all 4 warps active).
@@ -970,12 +1074,12 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 2));
             m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 4));
             const float m_new = fmaxf(m_run, m_local);
-            const float alpha = (m_new == -INFINITY) ? 1.0f : exp2f(m_run - m_new);
+            const float alpha = (m_new == -INFINITY) ? 1.0f : exp2_approx(m_run - m_new);
             float p[4];
             float sum = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                p[i] = (s4[i] == -INFINITY) ? 0.0f : exp2f(s4[i] - m_new);
+                p[i] = (s4[i] == -INFINITY) ? 0.0f : exp2_approx(s4[i] - m_new);
                 sum += p[i];
             }
             sum += __shfl_xor_sync(kFullWarpMask, sum, 1);
@@ -987,9 +1091,10 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             if constexpr (Format == QsaKvFormat::K8V8) {
                 float u = warp_max(svscale[lane]);
                 if (u == 0.0f) u = u_run;
+                const float inv_u = 1.0f / u;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] / u;
-                alpha_out = alpha * (u_run / u);
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
+                alpha_out = alpha * (u_run * inv_u);
                 u_run     = u;
             }
             store_vec(sp + srow * kPStride + ssub * 4,
