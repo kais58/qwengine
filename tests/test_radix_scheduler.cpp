@@ -828,6 +828,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         cfg.max_running = 2;
         cfg.prefill_chunk_size = 1024;
         cfg.checkpoint_interval = 1024;
+        cfg.short_prefill_threshold = 0;  // Strict FIFO order for mid-prefill R1 cancellation test.
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
         // R1: 4096-tok prompt (will cancel mid-prefill after 2 chunks = 2048 committed tokens!).
@@ -1342,6 +1343,53 @@ void test_8_packed_short_prefill_batch() {
                     r.push_back(PrefillChunkResult{pf.request_id, dims::kEosToken});
                 }
                 sched.finish_prefill_batch(r);
+            } else if (sp.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> d;
+                for (const auto& e : sp.decode_entries) {
+                    d.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, false});
+                }
+                (void)sched.finish_decode_step(d);
+            }
+        }
+        (void)sched.take_completed();
+    }
+
+    // Also verify short prompts arriving mid-long-prefill (while decoding_ is still empty)
+    // immediately preempt the long prefill and pack into a single PrefillBatch on the next step!
+    {
+        RequestSpec long_spec;
+        long_spec.prompt_tokens = make_tokens(9601, 8192);
+        long_spec.max_new_tokens = 2;
+        const std::uint64_t r_long = sched.submit_request(std::move(long_spec));
+
+        StepPlan s0 = sched.next_step();
+        require(s0.kind == StepPlan::Kind::PrefillChunk && s0.prefill.request_id == r_long,
+                "long prompt runs chunk 0");
+        sched.finish_prefill_chunk(PrefillChunkResult{r_long, std::nullopt});
+
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec ss;
+            ss.prompt_tokens = make_tokens(9700u + static_cast<std::uint32_t>(i), 64);
+            ss.max_new_tokens = 2;
+            (void)sched.submit_request(std::move(ss));
+        }
+
+        StepPlan s1 = sched.next_step();
+        require(s1.kind == StepPlan::Kind::PrefillBatch && s1.prefill_batch.size() == 4u,
+                "short prompts must preempt active long prefill and pack into PrefillBatch");
+        std::vector<PrefillChunkResult> r;
+        for (const auto& pf : s1.prefill_batch) {
+            r.push_back(PrefillChunkResult{pf.request_id, dims::kEosToken});
+        }
+        sched.finish_prefill_batch(r);
+
+        while (!sched.empty()) {
+            StepPlan sp = sched.next_step();
+            if (sp.kind == StepPlan::Kind::PrefillChunk) {
+                sched.finish_prefill_chunk(PrefillChunkResult{
+                    sp.prefill.request_id,
+                    sp.prefill.is_final_chunk ? std::optional<TokenId>(dims::kEosToken)
+                                              : std::nullopt});
             } else if (sp.kind == StepPlan::Kind::DecodeBatch) {
                 std::vector<DecodeStepResult> d;
                 for (const auto& e : sp.decode_entries) {

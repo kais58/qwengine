@@ -42,12 +42,6 @@ int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
     int width = default_spec_width;
     switch (batch_spec_mode()) {
     case BatchSpecMode::Auto:
-        if (active_dec >= 25) width = 4;
-        else if (active_dec >= 9) width = 1;
-        else if (active_dec >= 5) width = 2;
-        else if (active_dec >= 2) width = 4;
-        else width = 8;
-        break;
     case BatchSpecMode::Spec4Hi:
         if (active_dec >= 9) width = 4;
         else if (active_dec >= 5) width = 1;
@@ -1301,16 +1295,11 @@ StepPlan Scheduler::next_step() {
         return build_decode_step();
     }
 
-    if (decoding_.empty() && !prefilling_.empty()) {
-        consecutive_decode_steps_ = 0;
-        return build_prefill_step();
-    }
-
-    // Short-Prompt Fast Admission: if any prefilling request has <= short_prefill_threshold
-    // uncached prompt tokens (e.g., short prompt or warm prefix hit), admit/run its chunk
-    // immediately so c=24 simultaneous short prompts join the decode batch in < 0.2 s while
-    // long cold prefills (> threshold) continue interleaving via decode_priority_ratio.
-    if (config_.short_prefill_threshold > 0) {
+    // Short-Prompt Fast Admission: run BEFORE the decoding_.empty() check so newly arrived short
+    // prompts (or warm prefix hits) preempt an active multi-chunk long cold prefill (e.g. 128K)
+    // on the very next chunk boundary (~0.3 s) even when no request is decoding yet, pack together
+    // into PrefillBatch, and start decoding immediately while the long prefill interleaves 2:1.
+    if (!prefilling_.empty() && config_.short_prefill_threshold > 0) {
         for (auto it = prefilling_.begin(); it != prefilling_.end(); ++it) {
             const auto rit = running_.find(*it);
             if (rit == running_.end()) continue;
@@ -1327,6 +1316,11 @@ StepPlan Scheduler::next_step() {
                 return build_prefill_step();
             }
         }
+    }
+
+    if (decoding_.empty() && !prefilling_.empty()) {
+        consecutive_decode_steps_ = 0;
+        return build_prefill_step();
     }
 
     // Both decoding_ and prefilling_ are active: decode-priority interleaving.
