@@ -51,6 +51,10 @@ struct StepIo {
     const int32_t* ple_history_dev = nullptr;
     int32_t ple_prev1              = dims::kEosToken;
     int32_t ple_prev2              = dims::kEosToken;
+    // Optional double-buffered prefill PLE staging override (null -> ctx_.ple_rows).
+    const uint8_t* ple_rows        = nullptr;
+    // Optional event recorded on `s` once ple_dequant finishes reading ple_rows.
+    cudaEvent_t ple_done           = nullptr;
 };
 
 struct ForwardContext {

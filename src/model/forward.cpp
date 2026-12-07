@@ -147,7 +147,9 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
         k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
                               io.ple_prev1, io.ple_prev2, ws.E, s);
     } else {
-        k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+        const uint8_t* rows = io.ple_rows ? io.ple_rows : ctx_.ple_rows;
+        k::ple_dequant(rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+        if (io.ple_done) check(cudaEventRecord(io.ple_done, s), "ple_done record");
     }
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
