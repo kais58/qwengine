@@ -63,7 +63,7 @@ public:
         write_u64(s.seed);
     }
 
-    void write_ckpt_ops(const std::vector<StepPlan::CheckpointOp>& ops) {
+    void write_ckpt_ops(std::span<const StepPlan::CheckpointOp> ops) {
         write_u32(static_cast<std::uint32_t>(ops.size()));
         for (const auto& op : ops) {
             write_u8(static_cast<std::uint8_t>(op.type));
@@ -190,6 +190,8 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            block_table_delta == other.block_table_delta &&
            is_final_chunk == other.is_final_chunk &&
            reset_active_slot == other.reset_active_slot &&
+           history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
+           rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
            sampling_equal(sampling, other.sampling);
 }
 
@@ -198,7 +200,8 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            pos == other.pos && last_token == other.last_token &&
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
-           enable_dflash == other.enable_dflash;
+           enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
+           rope_delta == other.rope_delta;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -226,6 +229,10 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
         w.write_i32_vec(prefill.block_table_delta);
         w.write_bool(prefill.is_final_chunk);
         w.write_bool(prefill.reset_active_slot);
+        w.write_i32(prefill.history_prev1);
+        w.write_i32(prefill.history_prev2);
+        w.write_i32(prefill.rope_delta);
+        w.write_bool(prefill.enable_dflash);
         w.write_sampling(prefill.sampling);
     } else if (kind == Kind::DecodeBatch) {
         w.write_u32(static_cast<std::uint32_t>(decode_entries.size()));
@@ -239,6 +246,8 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_i32_vec(e.kv_pages_delta);
             w.write_sampling(e.sampling);
             w.write_bool(e.enable_dflash);
+            w.write_u32(e.seq_step);
+            w.write_i32(e.rope_delta);
         }
     }
 
@@ -258,7 +267,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
 
     StepPlan plan;
     const std::uint8_t kind_raw = r.read_u8();
-    if (kind_raw > static_cast<std::uint8_t>(Kind::DecodeBatch)) {
+    if (kind_raw > static_cast<std::uint8_t>(Kind::Shutdown)) {
         throw std::runtime_error("StepPlan::deserialize: invalid StepPlan::Kind");
     }
     plan.kind = static_cast<Kind>(kind_raw);
@@ -276,6 +285,10 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
         plan.prefill.block_table_delta = r.read_i32_vec();
         plan.prefill.is_final_chunk = r.read_bool();
         plan.prefill.reset_active_slot = r.read_bool();
+        plan.prefill.history_prev1 = r.read_i32();
+        plan.prefill.history_prev2 = r.read_i32();
+        plan.prefill.rope_delta = r.read_i32();
+        plan.prefill.enable_dflash = r.read_bool();
         plan.prefill.sampling = r.read_sampling();
     } else if (plan.kind == Kind::DecodeBatch) {
         const std::uint32_t n = r.read_u32();
@@ -291,12 +304,27 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.kv_pages_delta = r.read_i32_vec();
             e.sampling = r.read_sampling();
             e.enable_dflash = r.read_bool();
+            e.seq_step = r.read_u32();
+            e.rope_delta = r.read_i32();
             plan.decode_entries.push_back(std::move(e));
         }
     }
 
     r.require_eof();
     return plan;
+}
+
+std::vector<std::uint8_t> StepPlan::serialize_ops(std::span<const CheckpointOp> ops) {
+    BinaryWriter w;
+    w.write_ckpt_ops(ops);
+    return w.take();
+}
+
+std::vector<StepPlan::CheckpointOp> StepPlan::deserialize_ops(std::span<const std::uint8_t> bytes) {
+    BinaryReader r(bytes);
+    auto ops = r.read_ckpt_ops();
+    r.require_eof();
+    return ops;
 }
 
 // ---- Scheduler ----
@@ -326,6 +354,9 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
     }
     if (config_.decode_priority_ratio <= 0) {
         throw std::invalid_argument("Scheduler: decode_priority_ratio must be positive");
+    }
+    if (config_.short_prefill_threshold < 0) {
+        throw std::invalid_argument("Scheduler: short_prefill_threshold must be non-negative");
     }
     if (config_.reserve_pages_per_running < 0) {
         throw std::invalid_argument("Scheduler: reserve_pages_per_running must be non-negative");
@@ -366,6 +397,7 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     pending.stop_tokens = std::move(spec.stop_tokens);
     pending.allow_prefix_reuse = spec.allow_prefix_reuse;
     pending.enable_dflash = spec.enable_dflash;
+    pending.rope_delta = spec.rope_delta;
 
     waiting_.push_back(std::move(pending));
     ++metrics_.submitted_requests;
@@ -526,6 +558,7 @@ void Scheduler::admit_waiting() {
         req.stop_tokens = std::move(pending.stop_tokens);
         req.allow_prefix_reuse = pending.allow_prefix_reuse;
         req.enable_dflash = pending.enable_dflash;
+        req.rope_delta = pending.rope_delta;
         req.prompt_tokens = std::move(pending.prompt_tokens);
         req.page_vision_hashes = std::move(pending.page_vision_hashes);
         req.all_tokens = req.prompt_tokens;
@@ -675,6 +708,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.stop_tokens = std::move(req.stop_tokens);
     resumed.allow_prefix_reuse = req.allow_prefix_reuse;
     resumed.enable_dflash = req.enable_dflash;
+    resumed.rope_delta = req.rope_delta;
     resumed.generated_tokens = std::move(req.generated_tokens);
     resumed.resumed_from_preemption = true;
     resumed.initial_matched_tokens = req.initial_matched_tokens;
@@ -749,6 +783,15 @@ StepPlan Scheduler::build_prefill_step() {
         const std::uint32_t aligned_prompt_end =
             (prompt_len / static_cast<std::uint32_t>(kPageSize)) *
             static_cast<std::uint32_t>(kPageSize);
+        // Prompt-end -64 checkpoint: when A >= 128 and A - 64 > matched_tokens, also checkpoint at
+        // A - 64 so Turn-2 / warm probes that replace the final 15..50 tokens hit 99.6%-99.95% on
+        // try #1 without backtracking up to 1024 tokens.
+        const std::uint32_t pre_prompt_end_ckpt =
+            (req.allow_prefix_reuse &&
+             aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
+             (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
+                ? (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
+                : 0u;
 
         std::uint32_t chunk_len =
             std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(config_.prefill_chunk_size));
@@ -761,11 +804,17 @@ StepPlan Scheduler::build_prefill_step() {
             chunk_len = next_ckpt_boundary - start_pos;
         }
 
+        // Split at aligned_prompt_end - 64 when applicable.
+        if (pre_prompt_end_ckpt > 0 && start_pos < pre_prompt_end_ckpt &&
+            start_pos + chunk_len > pre_prompt_end_ckpt) {
+            chunk_len = pre_prompt_end_ckpt - start_pos;
+        }
+
         // Prompt-end alignment split: if this chunk would cross `aligned_prompt_end` into an
         // unaligned tail (< 64 tokens), stop at `aligned_prompt_end` first so we save a GDN
         // checkpoint at exact prompt-end aligned to 64 tokens (giving 99.7% hit on 1st branch!).
-        if (start_pos < aligned_prompt_end && start_pos + chunk_len > aligned_prompt_end &&
-            aligned_prompt_end < prompt_len) {
+        if (req.allow_prefix_reuse && start_pos < aligned_prompt_end &&
+            start_pos + chunk_len > aligned_prompt_end && aligned_prompt_end < prompt_len) {
             chunk_len = aligned_prompt_end - start_pos;
         }
 
@@ -812,13 +861,14 @@ StepPlan Scheduler::build_prefill_step() {
             plan.prefill.reset_active_slot = true;
         }
 
-        // Schedule a Level-3 GDN checkpoint at every checkpoint_interval boundary AND at
-        // prompt-end aligned to 64 tokens.
+        // Schedule a Level-3 GDN checkpoint at every checkpoint_interval boundary, at
+        // aligned_prompt_end - 64, AND at aligned_prompt_end.
         const bool at_aligned_boundary = (end_pos % static_cast<std::uint32_t>(kPageSize)) == 0;
         const bool reached_interval = (end_pos - req.last_ckpt_pos) >= interval;
+        const bool at_pre_prompt_end = (pre_prompt_end_ckpt > 0 && end_pos == pre_prompt_end_ckpt);
         const bool at_aligned_prompt_end = (end_pos == aligned_prompt_end && end_pos > 0);
         if (req.allow_prefix_reuse && at_aligned_boundary && end_pos > req.last_ckpt_pos &&
-            (reached_interval || at_aligned_prompt_end)) {
+            (reached_interval || at_pre_prompt_end || at_aligned_prompt_end)) {
             const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
             if (ckpt_slot >= 0) {
                 plan.post_ops.push_back(StepPlan::CheckpointOp{
@@ -854,6 +904,12 @@ StepPlan Scheduler::build_prefill_step() {
         }
 
         plan.prefill.is_final_chunk = is_final;
+        plan.prefill.history_prev1 =
+            (start_pos >= 1u) ? req.prompt_tokens[start_pos - 1u] : dims::kEosToken;
+        plan.prefill.history_prev2 =
+            (start_pos >= 2u) ? req.prompt_tokens[start_pos - 2u] : dims::kEosToken;
+        plan.prefill.rope_delta = req.rope_delta;
+        plan.prefill.enable_dflash = req.enable_dflash;
         plan.prefill.sampling = req.sampling;
 
         req.in_flight_end_pos = end_pos;
@@ -907,8 +963,19 @@ StepPlan Scheduler::build_decode_step() {
         }
         RunningRequest& req = it->second;
 
-        // Clamp spec_width so we land cleanly on the next checkpoint_interval boundary when close.
+        // Clamp spec_width so we land cleanly on the next checkpoint_interval boundary when close
+        // and never overshoot max_new_tokens or per-request cap (e.g., thinking budget / control).
         int spec_width = req.enable_dflash ? batch_spec_width : 1;
+        if (req.max_spec_width_override > 0) {
+            spec_width = std::min(spec_width, req.max_spec_width_override);
+        }
+        if (req.max_new_tokens > 0) {
+            const std::uint32_t rem_out =
+                (req.max_new_tokens > req.generated_tokens.size())
+                    ? (req.max_new_tokens - static_cast<std::uint32_t>(req.generated_tokens.size()))
+                    : 1u;
+            spec_width = std::min<int>(spec_width, static_cast<int>(rem_out));
+        }
         const std::uint32_t next_ckpt = ((req.pos / interval) + 1u) * interval;
         if (req.allow_prefix_reuse && req.pos + static_cast<std::uint32_t>(spec_width) > next_ckpt) {
             spec_width = static_cast<int>(next_ckpt - req.pos);
@@ -917,9 +984,12 @@ StepPlan Scheduler::build_decode_step() {
             spec_width = 1;
         }
 
+        // BatchStepRunner executes in T_bucket in {1, 4, 8} columns, so ensure KV pages cover the
+        // full bucket span [pos .. pos + bucket_width) to prevent out-of-range block table reads.
+        const int bucket_width = (spec_width <= 1) ? 1 : (spec_width <= 4 ? 4 : 8);
         const std::size_t current_pages = req.block_table.size();
         const std::size_t max_end_pos =
-            static_cast<std::size_t>(req.pos) + static_cast<std::size_t>(spec_width);
+            static_cast<std::size_t>(req.pos) + static_cast<std::size_t>(bucket_width);
         const std::size_t target_pages =
             (max_end_pos + static_cast<std::size_t>(kPageSize) - 1u) /
             static_cast<std::size_t>(kPageSize);
@@ -994,6 +1064,11 @@ StepPlan Scheduler::build_decode_step() {
         entry.kv_pages_delta = std::move(p.delta_pages);
         entry.sampling = live_req.sampling;
         entry.enable_dflash = live_req.enable_dflash;
+        if (++decode_seq_counter_ == 0u) {
+            decode_seq_counter_ = 1u;
+        }
+        entry.seq_step = decode_seq_counter_;
+        entry.rope_delta = live_req.rope_delta;
 
         plan.decode_entries.push_back(std::move(entry));
     }
@@ -1040,6 +1115,29 @@ StepPlan Scheduler::next_step() {
     if (decoding_.empty() && !prefilling_.empty()) {
         consecutive_decode_steps_ = 0;
         return build_prefill_step();
+    }
+
+    // Short-Prompt Fast Admission: if any prefilling request has <= short_prefill_threshold
+    // uncached prompt tokens (e.g., short prompt or warm prefix hit), admit/run its chunk
+    // immediately so c=24 simultaneous short prompts join the decode batch in < 0.2 s while
+    // long cold prefills (> threshold) continue interleaving via decode_priority_ratio.
+    if (config_.short_prefill_threshold > 0) {
+        for (auto it = prefilling_.begin(); it != prefilling_.end(); ++it) {
+            const auto rit = running_.find(*it);
+            if (rit == running_.end()) continue;
+            const RunningRequest& req = rit->second;
+            const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
+            const std::uint32_t total_uncached =
+                (prompt_len > req.matched_tokens) ? (prompt_len - req.matched_tokens) : 0u;
+            if (total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold)) {
+                if (it != prefilling_.begin()) {
+                    const std::uint64_t fast_id = *it;
+                    prefilling_.erase(it);
+                    prefilling_.push_front(fast_id);
+                }
+                return build_prefill_step();
+            }
+        }
     }
 
     // Both decoding_ and prefilling_ are active: decode-priority interleaving.
@@ -1112,6 +1210,13 @@ void Scheduler::finish_prefill_chunk(const PrefillChunkResult& result) {
         req.all_tokens.push_back(tok);
         req.last_token = tok;
 
+        if (result.finished) {
+            const FinishReason reason = (result.finish_reason != FinishReason::None)
+                                            ? result.finish_reason
+                                            : FinishReason::StopString;
+            release_running_request(req.request_id, reason);
+            return;
+        }
         if (is_stop_token(req, tok)) {
             release_running_request(req.request_id, FinishReason::StopToken);
             return;
@@ -1122,8 +1227,16 @@ void Scheduler::finish_prefill_chunk(const PrefillChunkResult& result) {
         }
     } else {
         req.last_token = req.prompt_tokens.back();
+        if (result.finished) {
+            const FinishReason reason = (result.finish_reason != FinishReason::None)
+                                            ? result.finish_reason
+                                            : FinishReason::StopString;
+            release_running_request(req.request_id, reason);
+            return;
+        }
     }
 
+    req.max_spec_width_override = result.next_max_spec_width;
     req.is_decoding = true;
     decoding_.push_back(req.request_id);
 }
@@ -1149,8 +1262,10 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
 
         FinishReason finish_reason = FinishReason::None;
         if (res.finished) {
-            finish_reason = FinishReason::StopString;
+            finish_reason = (res.finish_reason != FinishReason::None) ? res.finish_reason
+                                                                      : FinishReason::StopString;
         }
+        req.max_spec_width_override = res.next_max_spec_width;
 
         // Advance KV/GDN processed position by accepted token count and record newly sampled tokens.
         for (TokenId tok : res.accepted_tokens) {
@@ -1160,11 +1275,11 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
             req.last_token = tok;
 
             if (is_stop_token(req, tok)) {
-                finish_reason = FinishReason::StopToken;
+                if (finish_reason == FinishReason::None) finish_reason = FinishReason::StopToken;
                 break;
             }
             if (req.generated_tokens.size() >= req.max_new_tokens) {
-                finish_reason = FinishReason::OutputLimit;
+                if (finish_reason == FinishReason::None) finish_reason = FinishReason::OutputLimit;
                 break;
             }
         }
@@ -1176,7 +1291,8 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
 
         if (finish_reason != FinishReason::None) {
             // Gen-end checkpoint when processed position lands on an aligned 64-token page boundary.
-            if (req.allow_prefix_reuse && req.pos > req.committed_tokens &&
+            if (res.allow_gen_end_checkpoint && req.allow_prefix_reuse &&
+                req.pos > req.committed_tokens &&
                 (req.pos % static_cast<std::uint32_t>(kPageSize)) == 0 &&
                 req.pos <= req.all_tokens.size() &&
                 (req.pos / static_cast<std::uint32_t>(kPageSize)) <= req.block_table.size()) {

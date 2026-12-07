@@ -22,6 +22,7 @@ struct SchedulerConfig {
     int prefill_chunk_size = 1024;
     int checkpoint_interval = 1024;
     int decode_priority_ratio = 2;
+    int short_prefill_threshold = 256;
     int reserve_pages_per_running = 4;
     int default_spec_width = 8;
     int high_batch_spec_width = 4;
@@ -34,6 +35,7 @@ struct StepPlan {
         Idle = 0,
         PrefillChunk = 1,
         DecodeBatch = 2,
+        Shutdown = 3,
     };
 
     struct CheckpointOp {
@@ -66,6 +68,11 @@ struct StepPlan {
         bool is_final_chunk = false;
         // True on cold start (start_pos == 0 with no Restore op) to zero active GDN/PLE state.
         bool reset_active_slot = false;
+        // Exact PLE n-gram history immediately preceding `start_pos` for bit-identical TP=2.
+        TokenId history_prev1 = dims::kEosToken;
+        TokenId history_prev2 = dims::kEosToken;
+        std::int32_t rope_delta = 0;
+        bool enable_dflash = false;
         ResolvedSamplingParameters sampling;
 
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
@@ -81,6 +88,8 @@ struct StepPlan {
         std::vector<std::int32_t> kv_pages_delta;
         ResolvedSamplingParameters sampling;
         bool enable_dflash = false;
+        std::uint32_t seq_step = 0;
+        std::int32_t rope_delta = 0;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };
@@ -97,6 +106,10 @@ struct StepPlan {
     // Exact little-endian binary serialization for Rank 0 -> Rank 1 OOB broadcast.
     [[nodiscard]] std::vector<std::uint8_t> serialize() const;
     [[nodiscard]] static StepPlan deserialize(std::span<const std::uint8_t> bytes);
+    [[nodiscard]] static std::vector<std::uint8_t> serialize_ops(
+        std::span<const CheckpointOp> ops);
+    [[nodiscard]] static std::vector<CheckpointOp> deserialize_ops(
+        std::span<const std::uint8_t> bytes);
 };
 
 struct RequestSpec {
@@ -109,12 +122,16 @@ struct RequestSpec {
     std::vector<TokenId> stop_tokens{dims::kEosToken};
     bool allow_prefix_reuse = true;
     bool enable_dflash = true;
+    std::int32_t rope_delta = 0;
 };
 
 struct PrefillChunkResult {
     std::uint64_t request_id = 0;
     // Sampled first token produced when `is_final_chunk == true`.
     std::optional<TokenId> first_generated_token;
+    bool finished = false;
+    FinishReason finish_reason = FinishReason::None;
+    int next_max_spec_width = 0;
 };
 
 struct DecodeStepResult {
@@ -122,6 +139,9 @@ struct DecodeStepResult {
     // Newly accepted tokens (1..spec_width). The final element becomes the next step's last_token.
     std::vector<TokenId> accepted_tokens;
     bool finished = false;
+    FinishReason finish_reason = FinishReason::None;
+    bool allow_gen_end_checkpoint = true;
+    int next_max_spec_width = 0;
 };
 
 struct CompletedRequestInfo {
@@ -204,6 +224,7 @@ private:
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
+        std::int32_t rope_delta = 0;
         // Preserved across preemption so metrics and completion info remain accurate.
         std::vector<TokenId> generated_tokens;
         bool resumed_from_preemption = false;
@@ -223,6 +244,8 @@ private:
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
+        std::int32_t rope_delta = 0;
+        int max_spec_width_override = 0;
 
         // Full token stream: prompt_tokens + generated_tokens.
         // Tokens [0 .. pos) have been processed through KV/GDN.
@@ -281,6 +304,7 @@ private:
 
     std::uint64_t next_request_id_ = 1;
     std::uint64_t step_id_ = 0;
+    std::uint32_t decode_seq_counter_ = 0;
     std::uint64_t admit_clock_ = 0;
     int consecutive_decode_steps_ = 0;
     bool step_in_flight_ = false;

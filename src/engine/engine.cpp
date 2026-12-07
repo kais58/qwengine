@@ -8,9 +8,16 @@
 // (the frontend is immutable).
 #include "qwengine/engine.h"
 
+#include "cache/gdn_pool_allocator.h"
+#include "cache/kv_allocator.h"
+#include "cache/radix_tree.h"
+#include "cache/scheduler.h"
+#include "comm/rdma_transport.h"
+#include "core/device.h"
 #include "core/model_dims.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
+#include "model/batch_step_runner.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 #include "text/frontend.h"
@@ -26,6 +33,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -33,11 +42,11 @@
 #include <limits>
 #include <mutex>
 #include <random>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -128,6 +137,213 @@ void apply_draft_shape(kernels::SamplingConfig& sampling) {
         sampling.draft_temp_scale[j]   = scale;
         sampling.draft_cut[j]          = cut;
     }
+}
+
+kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp) {
+    kernels::SamplingConfig sampling;
+    sampling.temperature       = sp.temperature;
+    sampling.top_k             = sp.top_k;
+    sampling.top_p             = sp.top_p;
+    sampling.min_p             = sp.min_p;
+    sampling.presence_penalty  = sp.presence_penalty;
+    sampling.frequency_penalty = sp.frequency_penalty;
+    sampling.seed              = sp.seed;
+    apply_draft_shape(sampling);
+    return sampling;
+}
+
+// Per-page 64-bit vision span hashes for RadixTree prefix-cache disambiguation.
+std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& prompt) {
+    if (!prompt.has_vision()) return {};
+    const std::size_t full_pages =
+        prompt.token_ids.size() / static_cast<std::size_t>(cache::kPageSize);
+    std::vector<std::uint64_t> hashes(full_pages, 0ULL);
+    for (std::size_t p = 0; p < full_pages; ++p) {
+        const std::int32_t page_lo = static_cast<std::int32_t>(p * cache::kPageSize);
+        const std::int32_t page_hi = page_lo + cache::kPageSize;
+        bool intersects            = false;
+        for (const auto& img : prompt.images) {
+            if (img.token_offset < page_hi && img.token_offset + img.token_count > page_lo) {
+                intersects = true;
+                break;
+            }
+        }
+        if (!intersects) continue;
+        std::array<std::pair<TokenId, std::uint64_t>, cache::kPageSize> pairs{};
+        for (int i = 0; i < cache::kPageSize; ++i) {
+            const std::int32_t pos = page_lo + i;
+            std::uint64_t img_hash = 0ULL;
+            for (const auto& img : prompt.images) {
+                if (pos >= img.token_offset && pos < img.token_offset + img.token_count) {
+                    img_hash = img.image.content_hash;
+                    break;
+                }
+            }
+            pairs[static_cast<std::size_t>(i)] = {prompt.token_ids[static_cast<std::size_t>(pos)],
+                                                  img_hash};
+        }
+        hashes[p] = cache::PageKey::make_with_vision_spans(pairs).vision_hash;
+    }
+    return hashes;
+}
+
+// Chunk-scoped multimodal vision sideband broadcast from Rank 0 -> Rank 1 on PrefillChunk.
+struct VisionSidebandImage {
+    std::int32_t grid_h       = 0;
+    std::int32_t grid_w       = 0;
+    std::int32_t token_offset = 0;
+    std::int32_t token_count  = 0;
+    std::vector<std::uint16_t> patches;
+};
+
+struct VisionChunkSideband {
+    std::int32_t rope_delta = 0;
+    std::vector<std::int32_t> mrope_t;  // len = T + 1 (last element = block_start)
+    std::vector<std::int32_t> mrope_h;  // len = T + 1
+    std::vector<std::int32_t> mrope_w;  // len = T + 1
+    std::vector<VisionSidebandImage> images;
+};
+
+VisionChunkSideband build_vision_chunk_sideband(const text::PreparedText& prompt,
+                                                std::uint32_t start_pos, std::uint32_t T) {
+    VisionChunkSideband sb;
+    sb.rope_delta = prompt.mrope_delta;
+    const std::size_t ld = static_cast<std::size_t>(T) + 1u;
+    sb.mrope_t.resize(ld);
+    sb.mrope_h.resize(ld);
+    sb.mrope_w.resize(ld);
+
+    auto mrope_at = [&](const std::vector<std::int32_t>& arr, std::uint32_t pos) -> std::int32_t {
+        if (pos < arr.size()) return arr[pos];
+        return static_cast<std::int32_t>(pos) + prompt.mrope_delta;
+    };
+    for (std::uint32_t i = 0; i < T; ++i) {
+        sb.mrope_t[i] = mrope_at(prompt.mrope_t, start_pos + i);
+        sb.mrope_h[i] = mrope_at(prompt.mrope_h, start_pos + i);
+        sb.mrope_w[i] = mrope_at(prompt.mrope_w, start_pos + i);
+    }
+    const std::uint32_t blk_start = (start_pos / 4u) * 4u;
+    sb.mrope_t[T]                 = mrope_at(prompt.mrope_t, blk_start);
+    sb.mrope_h[T]                 = mrope_at(prompt.mrope_h, blk_start);
+    sb.mrope_w[T]                 = mrope_at(prompt.mrope_w, blk_start);
+
+    const std::int32_t chunk_lo = static_cast<std::int32_t>(start_pos);
+    const std::int32_t chunk_hi = static_cast<std::int32_t>(start_pos + T);
+    for (const auto& pi : prompt.images) {
+        if (pi.token_offset + pi.token_count > chunk_lo && pi.token_offset < chunk_hi) {
+            VisionSidebandImage img;
+            img.grid_h       = pi.image.grid_h;
+            img.grid_w       = pi.image.grid_w;
+            img.token_offset = pi.token_offset;
+            img.token_count  = pi.token_count;
+            img.patches      = pi.image.patches_bf16;
+            sb.images.push_back(std::move(img));
+        }
+    }
+    return sb;
+}
+
+std::vector<std::uint8_t> serialize_vision_sideband(const VisionChunkSideband& sb) {
+    std::vector<std::uint8_t> buf;
+    auto append_raw = [&](const void* src, std::size_t n) {
+        const auto* p = static_cast<const std::uint8_t*>(src);
+        buf.insert(buf.end(), p, p + n);
+    };
+    auto append_u32 = [&](std::uint32_t v) { append_raw(&v, sizeof(v)); };
+    auto append_i32 = [&](std::int32_t v) { append_raw(&v, sizeof(v)); };
+
+    const std::uint32_t mlen = static_cast<std::uint32_t>(sb.mrope_t.size());
+    append_i32(sb.rope_delta);
+    append_u32(mlen);
+    if (mlen > 0) {
+        append_raw(sb.mrope_t.data(), sizeof(std::int32_t) * mlen);
+        append_raw(sb.mrope_h.data(), sizeof(std::int32_t) * mlen);
+        append_raw(sb.mrope_w.data(), sizeof(std::int32_t) * mlen);
+    }
+    const std::uint32_t nimg = static_cast<std::uint32_t>(sb.images.size());
+    append_u32(nimg);
+    for (const auto& img : sb.images) {
+        append_i32(img.grid_h);
+        append_i32(img.grid_w);
+        append_i32(img.token_offset);
+        append_i32(img.token_count);
+        const std::uint32_t plen = static_cast<std::uint32_t>(img.patches.size());
+        append_u32(plen);
+        if (plen > 0) {
+            append_raw(img.patches.data(), sizeof(std::uint16_t) * plen);
+        }
+    }
+    return buf;
+}
+
+VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> bytes) {
+    std::size_t off = 0;
+    auto read_raw   = [&](void* dst, std::size_t n) {
+        if (n > bytes.size() - off) {
+            throw std::runtime_error("deserialize_vision_sideband: truncated buffer");
+        }
+        if (n > 0) std::memcpy(dst, bytes.data() + off, n);
+        off += n;
+    };
+    auto read_u32 = [&] {
+        std::uint32_t v = 0;
+        read_raw(&v, sizeof(v));
+        return v;
+    };
+    auto read_i32 = [&] {
+        std::int32_t v = 0;
+        read_raw(&v, sizeof(v));
+        return v;
+    };
+
+    VisionChunkSideband sb;
+    sb.rope_delta            = read_i32();
+    const std::uint32_t mlen = read_u32();
+    sb.mrope_t.resize(mlen);
+    sb.mrope_h.resize(mlen);
+    sb.mrope_w.resize(mlen);
+    if (mlen > 0) {
+        read_raw(sb.mrope_t.data(), sizeof(std::int32_t) * mlen);
+        read_raw(sb.mrope_h.data(), sizeof(std::int32_t) * mlen);
+        read_raw(sb.mrope_w.data(), sizeof(std::int32_t) * mlen);
+    }
+    const std::uint32_t nimg = read_u32();
+    sb.images.reserve(nimg);
+    for (std::uint32_t i = 0; i < nimg; ++i) {
+        VisionSidebandImage img;
+        img.grid_h               = read_i32();
+        img.grid_w               = read_i32();
+        img.token_offset         = read_i32();
+        img.token_count          = read_i32();
+        const std::uint32_t plen = read_u32();
+        img.patches.resize(plen);
+        if (plen > 0) {
+            read_raw(img.patches.data(), sizeof(std::uint16_t) * plen);
+        }
+        sb.images.push_back(std::move(img));
+    }
+    if (off != bytes.size()) {
+        throw std::runtime_error("deserialize_vision_sideband: trailing bytes");
+    }
+    return sb;
+}
+
+void send_control_frame(comm::RdmaTransport* comm, std::span<const std::uint8_t> bytes) {
+    const std::uint64_t len = static_cast<std::uint64_t>(bytes.size());
+    comm->send_control(&len, sizeof(len));
+    if (len > 0) {
+        comm->send_control(bytes.data(), bytes.size());
+    }
+}
+
+std::vector<std::uint8_t> recv_control_frame(comm::RdmaTransport* comm) {
+    std::uint64_t len = 0;
+    comm->recv_control(&len, sizeof(len));
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(len));
+    if (len > 0) {
+        comm->recv_control(buf.data(), buf.size());
+    }
+    return buf;
 }
 
 }  // namespace
@@ -224,6 +440,7 @@ public:
     void enqueue(const std::shared_ptr<RequestState>& request);
 
     EngineOptions options;
+    bool multi_mode = false;
     text::Frontend frontend;
 
     std::mutex mu;
@@ -239,16 +456,49 @@ public:
     std::mt19937_64 seed_rng{std::random_device{}()};
 
 private:
+    struct BatchedRequestContext {
+        std::uint64_t req_id = 0;
+        std::shared_ptr<RequestState> rq;
+        text::OutputSession session;
+        GenerationResult result;
+        std::vector<TokenId> generated;
+        std::uint32_t effective_max_tokens = 0;
+        FinishReason limit_reason          = FinishReason::OutputLimit;
+        Clock::time_point t_begin{};
+        Clock::time_point t_first{};
+        bool started_prefill     = false;
+        bool start_event_sent    = false;
+        bool first_token_sent    = false;
+        bool decision_finished   = false;
+        bool timed_out           = false;
+        FinishReason final_reason = FinishReason::None;
+        double prefill_accum_s   = 0.0;
+        double decode_accum_s    = 0.0;
+        std::vector<TokenId> control_tokens_full;
+        std::size_t control_cursor = 0;
+    };
+
     void run(std::promise<void>* ready);
+    void run_single();
+    void run_batched_rank0();
+    void run_batched_rank1();
     void start_runtime();
+    void execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
+                                const io::NgramHistory* restore_history, cudaStream_t s);
+    double execute_step_plan(const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
+                             std::int32_t* first_token_out,
+                             std::vector<model::BatchDecodeOutput>* decode_outputs_out);
+    void publish_batched_stats(const cache::RadixTree& radix, const cache::Scheduler& scheduler);
     void process(RequestState& request);
     void publish_stats();
 
     std::thread worker_;
 
     // Engine-thread state.
+    std::int32_t eos_token_ = dims::kEosToken;
     std::unique_ptr<model::ModelRuntime> rt_;
     std::unique_ptr<model::StepRunner> runner_;
+    std::unique_ptr<model::BatchStepRunner> batch_runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
@@ -258,6 +508,7 @@ private:
 
 Engine::Impl::Impl(EngineOptions engine_options)
     : options(std::move(engine_options)),
+      multi_mode(options.max_running_requests > 1 || options.tp_size > 1),
       frontend([&] {
           if (options.model_dir.empty()) {
               throw std::invalid_argument("EngineOptions.model_dir is empty");
@@ -271,7 +522,8 @@ Engine::Impl::Impl(EngineOptions engine_options)
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
-                  text::FrontendOptions{options.chat_template_path, options.max_context});
+                  text::FrontendOptions{options.chat_template_path, options.max_context,
+                                        options.compat_medium_effort});
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
@@ -303,7 +555,11 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
         if (!available || stopping) {
             throw RequestError(RequestErrorKind::Unavailable, "engine is not available");
         }
-        if (queue.size() >= options.max_pending_requests) {
+        const std::size_t cap =
+            multi_mode ? (static_cast<std::size_t>(options.max_running_requests) +
+                          static_cast<std::size_t>(options.max_pending_requests))
+                       : static_cast<std::size_t>(options.max_pending_requests);
+        if (queue.size() >= cap) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         queue.push_back(request);
@@ -330,8 +586,9 @@ void Engine::Impl::start_runtime() {
     const bool dflash = !dflash_dir.empty() &&
                         (options.speculative.backend == SpeculativeBackend::Auto ||
                          options.speculative.backend == SpeculativeBackend::DFlash);
-    const bool mtp = !dflash && (options.speculative.backend == SpeculativeBackend::Auto ||
-                                 options.speculative.backend == SpeculativeBackend::Mtp);
+    const bool mtp = !dflash && options.tp_size == 1 && !multi_mode &&
+                     (options.speculative.backend == SpeculativeBackend::Auto ||
+                      options.speculative.backend == SpeculativeBackend::Mtp);
     model::RuntimeOptions ro;
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
@@ -353,38 +610,94 @@ void Engine::Impl::start_runtime() {
         ro.kv = kernels::QsaKvFormat::BF16;
         break;
     }
-    ro.dense_bf16   = options.dense_bf16;
-    ro.mtp          = mtp;
-    ro.read_threads = options.read_threads;
+    ro.dense_bf16     = options.dense_bf16;
+    ro.mtp            = mtp;
+    ro.read_threads   = options.read_threads;
+    ro.tp_size        = options.tp_size;
+    ro.tp_rank        = options.tp_rank;
+    ro.tp_master_addr = options.tp_master_addr;
+    ro.tp_master_port = options.tp_master_port;
+    ro.tp_rail_a      = options.tp_rail_a;
+    ro.tp_rail_b      = options.tp_rail_b;
+    ro.tp_gid_index   = options.tp_gid_index;
+    ro.max_running =
+        multi_mode ? std::max<std::int32_t>(1, static_cast<std::int32_t>(options.max_running_requests))
+                   : 1;
+    ro.enable_vision = options.enable_vision;
 
-    rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
-                                                  /*logit_diagnostics=*/false, dflash);
-    runner_->warmup_graphs();
-    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
-                                  : engine::SpeculationController::kMaxMtpDrafts;
-    const int max_mtp = options.speculative.max_mtp_drafts == 0
-                            ? source_cap
-                            : static_cast<int>(std::min<std::uint32_t>(
-                                  options.speculative.max_mtp_drafts,
-                                  static_cast<std::uint32_t>(source_cap)));
-    const int max_look = options.speculative.max_lookup_drafts == 0
-                             ? engine::SpeculationController::kMaxLookupDrafts
-                             : static_cast<int>(std::min<std::uint32_t>(
-                                   options.speculative.max_lookup_drafts,
-                                   engine::SpeculationController::kMaxLookupDrafts));
-    controller_ = std::make_unique<engine::SpeculationController>(
-        to_mode(options.speculative.backend), max_mtp, max_look);
-    std::uint32_t snapshot_slots = options.snapshots;
-    int integrated = 0;
-    if (snapshot_slots == EngineOptions{}.snapshots &&
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, options.device) == cudaSuccess &&
-        integrated != 0 && total >= (64ull << 30)) {
-        // Unified-memory GPUs with ample RAM (e.g. DGX Spark 128 GB): keep more lazy prefix
-        // snapshots for multi-turn agentic / tool-calling reuse.
-        snapshot_slots = 32;
+    if (multi_mode) {
+        const bool large_mem = (total >= (64ULL << 30)) || (options.tp_size > 1);
+        const std::int32_t min_ctx_pages =
+            (ro.max_context + cache::kPageSize - 1) / cache::kPageSize;
+        if (options.kv_cache_pages > 0) {
+            ro.kv_pages = static_cast<std::int32_t>(options.kv_cache_pages);
+        } else if (large_mem) {
+            std::int32_t auto_pages = 32768;
+            if (options.tp_size > 1) {
+                auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 32768 : 49152;
+            } else {
+                auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 24576 : 32768;
+            }
+            ro.kv_pages = std::max(auto_pages, min_ctx_pages);
+        } else {
+            ro.kv_pages = min_ctx_pages;
+        }
+
+        if (options.gdn_checkpoint_slots > 0) {
+            ro.gdn_ckpt_slots = static_cast<std::int32_t>(options.gdn_checkpoint_slots);
+        } else if (options.tp_size > 1) {
+            ro.gdn_ckpt_slots = 1536;
+        } else if (large_mem) {
+            ro.gdn_ckpt_slots = 512;
+        } else {
+            ro.gdn_ckpt_slots = 64;
+        }
+
+        ro.dflash_tip_slots = dflash ? 64 : 0;
     }
-    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
+
+    rt_        = std::make_unique<model::ModelRuntime>(ro);
+    eos_token_ = rt_->config().eos_token_ids.empty() ? dims::kEosToken
+                                                     : rt_->config().eos_token_ids.front();
+
+    std::uint32_t snapshot_slots = options.snapshots;
+    if (multi_mode) {
+        batch_runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options.use_cuda_graph);
+        if (options.use_cuda_graph) {
+            // Pre-warm B=1 only at startup (<15s); larger batch buckets capture lazily on first use.
+            const std::int32_t b1[1] = {1};
+            batch_runner_->warmup_graphs(b1);
+        }
+        snapshot_slots = static_cast<std::uint32_t>(rt_->state().gdn_ckpt_slots());
+    } else {
+        runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
+                                                      /*logit_diagnostics=*/false, dflash);
+        runner_->warmup_graphs();
+        const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
+                                      : engine::SpeculationController::kMaxMtpDrafts;
+        const int max_mtp = options.speculative.max_mtp_drafts == 0
+                                ? source_cap
+                                : static_cast<int>(std::min<std::uint32_t>(
+                                      options.speculative.max_mtp_drafts,
+                                      static_cast<std::uint32_t>(source_cap)));
+        const int max_look = options.speculative.max_lookup_drafts == 0
+                                 ? engine::SpeculationController::kMaxLookupDrafts
+                                 : static_cast<int>(std::min<std::uint32_t>(
+                                       options.speculative.max_lookup_drafts,
+                                       engine::SpeculationController::kMaxLookupDrafts));
+        controller_ = std::make_unique<engine::SpeculationController>(
+            to_mode(options.speculative.backend), max_mtp, max_look);
+        int integrated = 0;
+        if (snapshot_slots == EngineOptions{}.snapshots &&
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, options.device) ==
+                cudaSuccess &&
+            integrated != 0 && total >= (64ull << 30)) {
+            // Unified-memory GPUs with ample RAM (e.g. DGX Spark 128 GB): keep more lazy prefix
+            // snapshots for multi-turn agentic / tool-calling reuse.
+            snapshot_slots = 32;
+        }
+        sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
+    }
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -402,7 +715,7 @@ void Engine::Impl::start_runtime() {
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
-        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
+        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes() + rt_->vision_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
@@ -410,20 +723,821 @@ void Engine::Impl::start_runtime() {
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();
     memory.host_pinned_bytes    = rt_->host_pinned_bytes();
     memory.snapshot_slots       = snapshot_slots;
-    available                   = true;
+
+    local_.max_running_requests = static_cast<std::uint32_t>(rt_->state().max_running());
+    local_.max_kv_tokens =
+        static_cast<std::uint64_t>(rt_->state().kv_pages()) * static_cast<std::uint64_t>(cache::kPageSize);
+    local_.max_gdn_slots      = static_cast<std::uint64_t>(rt_->state().gdn_ckpt_slots());
+    local_.kv_cache_memory_gb = static_cast<double>(rt_->state().bytes()) / double(1ULL << 30);
+    stats                     = local_;
+    available                 = true;
 }
 
-void Engine::Impl::run(std::promise<void>* ready) {
-    try {
-        start_runtime();
-    } catch (...) {
-        runner_.reset();
-        rt_.reset();
-        ready->set_exception(std::current_exception());
+void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
+                                          const io::NgramHistory* restore_history,
+                                          cudaStream_t s) {
+    for (const auto& op : ops) {
+        if (op.type == cache::StepPlan::CheckpointOp::Restore) {
+            rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, s);
+            if (op.dflash_tip_slot >= 0 && rt_->state().dflash_tip_slots() > 0) {
+                rt_->state().restore_dflash_tip(op.dflash_tip_slot, op.active_slot, s);
+            } else if (rt_->state().has_dflash()) {
+                // Prevent cross-session DFlash2 SWA KV leakage when restoring an interior node.
+                const std::size_t df_bytes =
+                    std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim *
+                    sizeof(__nv_bfloat16);
+                for (std::int32_t l = 0; l < kernels::kDflashLayers; ++l) {
+                    CUDA_CHECK(
+                        cudaMemsetAsync(rt_->state().dflash_k_ring(l, op.active_slot), 0, df_bytes, s));
+                    CUDA_CHECK(
+                        cudaMemsetAsync(rt_->state().dflash_v_ring(l, op.active_slot), 0, df_bytes, s));
+                }
+            }
+            const io::NgramHistory hist =
+                restore_history != nullptr ? *restore_history : io::NgramHistory::start(eos_token_);
+            batch_runner_->reset_slot(op.active_slot, hist, s);
+        } else {
+            rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, s);
+            if (op.dflash_tip_slot >= 0 && rt_->state().dflash_tip_slots() > 0) {
+                rt_->state().save_dflash_tip(op.active_slot, op.dflash_tip_slot, s);
+            }
+        }
+    }
+}
+
+double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
+                                       const VisionChunkSideband* vision_sb,
+                                       std::int32_t* first_token_out,
+                                       std::vector<model::BatchDecodeOutput>* decode_outputs_out) {
+    cudaStream_t s = rt_->stream();
+    const auto t0  = Clock::now();
+
+    if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+        const auto& pf = plan.prefill;
+        const io::NgramHistory hist{pf.history_prev1, pf.history_prev2};
+        execute_checkpoint_ops(plan.pre_ops, &hist, s);
+        if (pf.reset_active_slot) {
+            rt_->state().clear_active_slot(pf.active_slot, s);
+            batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
+        }
+        if (!pf.block_table_delta.empty()) {
+            rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
+                                            static_cast<std::int32_t>(pf.block_table_offset), s);
+        }
+
+        model::EncodedVisionBatch encoded_vision;
+        std::vector<std::int32_t> vision_chunk_pos;
+        model::VisionChunkInput vci{};
+        const model::VisionChunkInput* vci_ptr = nullptr;
+        if (vision_sb != nullptr) {
+            const std::int32_t T  = static_cast<std::int32_t>(pf.tokens.size());
+            const std::int32_t p0 = static_cast<std::int32_t>(pf.start_pos);
+            vci.mrope_t           = vision_sb->mrope_t.data();
+            vci.mrope_h           = vision_sb->mrope_h.data();
+            vci.mrope_w           = vision_sb->mrope_w.data();
+            vci.mrope_len         = static_cast<std::int32_t>(vision_sb->mrope_t.size());
+            vci.full_prompt_mrope = false;
+            vci.rope_delta        = vision_sb->rope_delta;
+
+            if (!vision_sb->images.empty()) {
+                std::vector<model::VisionImageInput> imgs;
+                imgs.reserve(vision_sb->images.size());
+                for (const auto& img : vision_sb->images) {
+                    model::VisionImageInput vii;
+                    vii.grid_h       = img.grid_h;
+                    vii.grid_w       = img.grid_w;
+                    vii.patches      = img.patches.data();
+                    vii.token_offset = img.token_offset;
+                    vii.token_count  = img.token_count;
+                    imgs.push_back(vii);
+                }
+                encoded_vision = rt_->encode_vision(imgs, p0);
+                if (encoded_vision.embeds != nullptr && !encoded_vision.token_positions.empty()) {
+                    const auto* vpos = encoded_vision.token_positions.data();
+                    const auto vn    = static_cast<std::int32_t>(encoded_vision.token_positions.size());
+                    const auto* lo   = std::lower_bound(vpos, vpos + vn, p0);
+                    const auto* hi   = std::lower_bound(lo, vpos + vn, p0 + T);
+                    const auto cnt   = static_cast<std::int32_t>(hi - lo);
+                    if (cnt > 0) {
+                        const auto first_idx = static_cast<std::size_t>(lo - vpos);
+                        vision_chunk_pos.resize(static_cast<std::size_t>(cnt));
+                        for (std::int32_t i = 0; i < cnt; ++i) {
+                            vision_chunk_pos[static_cast<std::size_t>(i)] = lo[i] - p0;
+                        }
+                        vci.vision_embeds    = encoded_vision.embeds + first_idx * dims::kHidden;
+                        vci.vision_chunk_pos = vision_chunk_pos.data();
+                        vci.vision_count     = cnt;
+                    }
+                }
+            }
+            vci_ptr = &vci;
+        }
+
+        const kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
+        std::int32_t sampled_first       = 0;
+        rt_->prefill_paged_chunk(pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos),
+                                 {}, hist, nullptr, pf.is_final_chunk, &sc, sc.seed,
+                                 pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr);
+
+        execute_checkpoint_ops(plan.post_ops, nullptr, s);
+        if (pf.is_final_chunk) {
+            batch_runner_->draft_after_prefill(
+                pf.active_slot, sampled_first,
+                static_cast<std::int32_t>(pf.start_pos + pf.tokens.size()), sc, s);
+            if (first_token_out != nullptr) *first_token_out = sampled_first;
+        } else if (!plan.post_ops.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+    } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+        execute_checkpoint_ops(plan.pre_ops, nullptr, s);
+        std::vector<model::BatchDecodeEntry> entries;
+        entries.reserve(plan.decode_entries.size());
+        for (const auto& e : plan.decode_entries) {
+            if (!e.kv_pages_delta.empty()) {
+                rt_->state().upload_block_table(e.active_slot, e.kv_pages_delta,
+                                                static_cast<std::int32_t>(e.block_table_offset), s);
+            }
+            model::BatchDecodeEntry bde;
+            bde.active_slot   = e.active_slot;
+            bde.position      = static_cast<std::int32_t>(e.pos);
+            bde.anchor        = e.last_token;
+            bde.spec_width    = e.spec_width;
+            bde.enable_dflash = e.enable_dflash;
+            bde.sampling      = to_sampling_config(e.sampling);
+            bde.seq_step      = e.seq_step;
+            bde.rope_delta    = e.rope_delta;
+            entries.push_back(bde);
+        }
+        auto outputs = batch_runner_->step(entries);
+        execute_checkpoint_ops(plan.post_ops, nullptr, s);
+        if (!plan.post_ops.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        if (decode_outputs_out != nullptr) {
+            *decode_outputs_out = std::move(outputs);
+        }
+    }
+
+    return seconds_between(t0, Clock::now());
+}
+
+void Engine::Impl::publish_batched_stats(const cache::RadixTree& radix,
+                                         const cache::Scheduler& scheduler) {
+    const cache::RadixMetrics rm     = radix.metrics();
+    const cache::SchedulerMetrics sm = scheduler.metrics();
+
+    local_.ple_lookups = rt_->ple_store().lookups();
+    local_.accepted_tokens_per_round_mtp =
+        local_.mtp_rounds ? static_cast<double>(local_.mtp_accepted_tokens) /
+                                static_cast<double>(local_.mtp_rounds)
+                          : 0.0;
+    local_.accepted_tokens_per_round_lookup =
+        local_.lookup_rounds ? static_cast<double>(local_.lookup_accepted_tokens) /
+                                   static_cast<double>(local_.lookup_rounds)
+                             : 0.0;
+
+    local_.waiting_requests = static_cast<std::uint32_t>(sm.waiting_requests);
+    local_.running_requests =
+        static_cast<std::uint32_t>(sm.prefilling_requests + sm.decoding_requests);
+    local_.active_request       = (local_.running_requests > 0);
+    local_.max_running_requests = static_cast<std::uint32_t>(rt_->state().max_running());
+    local_.used_kv_tokens =
+        static_cast<std::uint64_t>(rm.used_kv_pages) * static_cast<std::uint64_t>(cache::kPageSize);
+    local_.max_kv_tokens = static_cast<std::uint64_t>(rm.capacity_kv_pages) *
+                           static_cast<std::uint64_t>(cache::kPageSize);
+    local_.evicted_tokens_total = rm.evicted_tokens_total;
+    local_.used_gdn_slots       = static_cast<std::uint64_t>(rm.used_gdn_slots);
+    local_.max_gdn_slots        = static_cast<std::uint64_t>(rm.capacity_gdn_slots);
+    local_.kv_cache_memory_gb   = static_cast<double>(rt_->state().bytes()) / double(1ULL << 30);
+    local_.cache_hit_rate       = rm.cache_hit_rate();
+    local_.preemptions_total    = sm.preemptions_total;
+    local_.total_prompt_tokens  = rm.prompt_tokens_total;
+
+    std::lock_guard lock(mu);
+    stats                    = local_;
+    active                   = local_.active_request;
+    memory.snapshot_occupied = static_cast<std::uint32_t>(rm.used_gdn_slots);
+    memory.host_pinned_bytes = rt_->host_pinned_bytes();
+}
+
+void Engine::Impl::run_batched_rank0() {
+    cache::KvBlockAllocator kv_alloc(static_cast<std::size_t>(rt_->state().kv_pages()));
+    cache::ActiveSlotPool active_pool(static_cast<std::size_t>(rt_->state().max_running()));
+    cache::GdnCheckpointPool gdn_pool(static_cast<std::size_t>(rt_->state().gdn_ckpt_slots()));
+    cache::DFlashTipCache dflash_tips(static_cast<std::size_t>(rt_->state().dflash_tip_slots()));
+
+    const std::uint32_t ckpt_interval =
+        std::max<std::uint32_t>(cache::kPageSize, (options.checkpoint_interval / cache::kPageSize) *
+                                                      cache::kPageSize);
+    const std::uint32_t max_rt_chunk =
+        static_cast<std::uint32_t>(std::max<std::int32_t>(cache::kPageSize, rt_->options().prefill_chunk));
+    const std::uint32_t chunk_size = std::max<std::uint32_t>(
+        cache::kPageSize,
+        (std::min<std::uint32_t>(options.prefill_chunk, max_rt_chunk) / cache::kPageSize) *
+            cache::kPageSize);
+
+    cache::RadixTree radix_tree(kv_alloc, gdn_pool,
+                                rt_->state().dflash_tip_slots() > 0 ? &dflash_tips : nullptr,
+                                ckpt_interval);
+
+    const bool enable_spec =
+        rt_->has_dflash() && options.speculative.backend != SpeculativeBackend::None;
+    cache::SchedulerConfig sched_cfg;
+    sched_cfg.max_running             = rt_->state().max_running();
+    sched_cfg.max_pending             = std::max<int>(1, static_cast<int>(options.max_pending_requests));
+    sched_cfg.prefill_chunk_size      = static_cast<int>(chunk_size);
+    sched_cfg.checkpoint_interval     = static_cast<int>(ckpt_interval);
+    sched_cfg.decode_priority_ratio   = 2;
+    sched_cfg.short_prefill_threshold = 256;
+    sched_cfg.reserve_pages_per_running = 4;
+    sched_cfg.default_spec_width      = enable_spec ? 8 : 1;
+    sched_cfg.high_batch_spec_width   = enable_spec ? 4 : 1;
+    sched_cfg.high_batch_threshold    = 12;
+
+    cache::Scheduler scheduler(sched_cfg, kv_alloc, active_pool, gdn_pool, dflash_tips, radix_tree);
+    std::unordered_map<std::uint64_t, BatchedRequestContext> active_requests;
+
+    const std::int32_t capacity     = rt_->options().max_context;
+    comm::RdmaTransport* const comm = (rt_->tp_size() > 1) ? rt_->comm() : nullptr;
+
+    auto publish_ctx_output = [](BatchedRequestContext& ctx, text::PublishedOutput output) {
+        for (OutputDelta& delta : output) {
+            if (delta.text.empty()) continue;
+            (delta.channel == OutputChannel::Reasoning ? ctx.result.reasoning : ctx.result.content) +=
+                delta.text;
+            if (ctx.rq->streaming()) {
+                Event e;
+                e.kind  = Event::Kind::Delta;
+                e.delta = std::move(delta);
+                ctx.rq->push(std::move(e));
+            }
+        }
+    };
+
+    auto push_ctx_timing = [](BatchedRequestContext& ctx) {
+        if (!ctx.rq->streaming() || !ctx.rq->observation.live_timings || !ctx.first_token_sent) {
+            return;
+        }
+        Event e;
+        e.kind   = Event::Kind::Timing;
+        e.timing = GenerationTimingObservation{static_cast<std::uint32_t>(ctx.generated.size()),
+                                               ns_between(ctx.t_begin, ctx.t_first),
+                                               ns_between(ctx.t_first, Clock::now())};
+        ctx.rq->push(std::move(e));
+    };
+
+    auto push_ctx_progress = [](BatchedRequestContext& ctx, std::uint32_t position) {
+        if (!ctx.rq->streaming() || !ctx.rq->observation.prompt_progress) return;
+        Event e;
+        e.kind     = Event::Kind::Progress;
+        e.progress = PromptProgress{ctx.rq->summary.prompt_tokens,
+                                    ctx.result.reused_prompt_tokens,
+                                    position,
+                                    ns_between(ctx.t_begin, Clock::now())};
+        ctx.rq->push(std::move(e));
+    };
+
+    auto compute_next_spec_cap = [&](const BatchedRequestContext& ctx,
+                                     std::uint32_t pos_after) -> int {
+        if (!ctx.control_tokens_full.empty()) return 1;
+        const std::uint32_t rem =
+            ctx.effective_max_tokens > ctx.generated.size()
+                ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
+                : 0u;
+        const std::uint32_t model_rem = ctx.session.model_token_budget_remaining(rem);
+        int cap                       = (model_rem < 8u) ? std::max<int>(1, static_cast<int>(model_rem)) : 0;
+        if (pos_after + 4u > static_cast<std::uint32_t>(capacity)) {
+            cap = 1;
+        } else if (pos_after + 8u > static_cast<std::uint32_t>(capacity)) {
+            cap = (cap == 0) ? 4 : std::min(cap, 4);
+        }
+        return cap;
+    };
+
+    auto drain_completed = [&] {
+        const auto completed = scheduler.take_completed();
+        for (const auto& info : completed) {
+            auto it = active_requests.find(info.request_id);
+            if (it == active_requests.end()) continue;
+            BatchedRequestContext ctx = std::move(it->second);
+            active_requests.erase(it);
+
+            if (ctx.timed_out) {
+                ctx.rq->fail(std::make_exception_ptr(
+                    RequestError(RequestErrorKind::QueueTimeout,
+                                 "inference request expired while waiting in the queue")));
+                continue;
+            }
+            if (info.finish_reason == FinishReason::ContextCapacity && !ctx.first_token_sent) {
+                ctx.rq->fail(std::make_exception_ptr(
+                    RequestError(RequestErrorKind::ContextLengthExceeded,
+                                 "request exceeded KV cache pool capacity")));
+                continue;
+            }
+            if (!ctx.decision_finished) {
+                const text::OutputDecision term = ctx.session.preview_terminal(info.finish_reason);
+                publish_ctx_output(ctx, ctx.session.commit_preview());
+                ctx.final_reason      = term.finish_reason;
+                ctx.decision_finished = true;
+            }
+
+            const auto t_end                 = Clock::now();
+            ctx.result.generated_token_ids   = std::move(ctx.generated);
+            ctx.result.finish_reason         = ctx.final_reason;
+            ctx.result.matched_stop_string   = ctx.session.matched_stop_string();
+            ctx.result.tool_calls            = ctx.session.take_tool_calls();
+            ctx.result.tool_call_parse       = ctx.session.tool_call_parse_diagnostics();
+            ctx.result.reasoning_tokens      = ctx.session.reasoning_tokens();
+            ctx.result.thinking              = ctx.session.thinking_stats();
+            ctx.result.timings.prefill_seconds = ctx.prefill_accum_s;
+            ctx.result.timings.decode_seconds  = ctx.decode_accum_s;
+            if (ctx.first_token_sent) {
+                ctx.result.timings.generation_wall_seconds = seconds_between(ctx.t_first, t_end);
+            }
+            ctx.result.timings.total_seconds =
+                ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, t_end);
+            ctx.rq->finish(std::move(ctx.result));
+        }
+    };
+
+    auto drain_inbox = [&] {
+        std::deque<std::shared_ptr<RequestState>> incoming;
+        {
+            std::lock_guard lock(mu);
+            incoming.swap(queue);
+        }
+        const auto now = Clock::now();
+        for (auto& rq : incoming) {
+            if (rq->cancelled.load()) {
+                GenerationResult res;
+                res.prompt                     = rq->summary;
+                res.thinking.configured_budget = rq->options.execution.thinking.budget;
+                res.speculative.backend        = options.speculative.backend;
+                res.timings.prepare_seconds    = rq->preparation.seconds;
+                res.timings.total_seconds =
+                    rq->preparation.seconds + seconds_between(rq->submitted, now);
+                res.finish_reason = FinishReason::Cancelled;
+                rq->finish(std::move(res));
+                continue;
+            }
+            if (now > rq->deadline) {
+                rq->fail(std::make_exception_ptr(
+                    RequestError(RequestErrorKind::QueueTimeout,
+                                 "inference request expired while waiting in the queue")));
+                continue;
+            }
+            const auto n = static_cast<std::int32_t>(rq->prompt.token_ids.size());
+            if (n == 0) {
+                rq->fail(std::make_exception_ptr(
+                    RequestError(RequestErrorKind::InvalidRequest, "prompt is empty")));
+                continue;
+            }
+            if (n >= capacity) {
+                rq->fail(std::make_exception_ptr(RequestError(
+                    RequestErrorKind::ContextLengthExceeded,
+                    "prompt of " + std::to_string(n) + " tokens leaves no room in context " +
+                        std::to_string(capacity))));
+                continue;
+            }
+            if (rq->prompt.has_vision() && !rt_->has_vision()) {
+                rq->fail(std::make_exception_ptr(RequestError(
+                    RequestErrorKind::InvalidRequest,
+                    "vision encoder is not loaded for multimodal prompt")));
+                continue;
+            }
+
+            const std::uint32_t requested = rq->options.execution.requested_output_tokens;
+            const auto room               = static_cast<std::uint32_t>(capacity - n);
+            const std::uint32_t effective = std::min(requested, room);
+            const FinishReason limit_reason =
+                requested <= room ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
+
+            text::OutputSession session = frontend.make_output_session(
+                rq->prompt, rq->options.stop, rq->options.output, rq->options.execution.thinking);
+            try {
+                session.validate_generation_capacity(effective);
+            } catch (const std::invalid_argument& error) {
+                rq->fail(std::make_exception_ptr(RequestError(
+                    RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what())));
+                continue;
+            }
+
+            cache::RequestSpec spec;
+            spec.prompt_tokens      = rq->prompt.token_ids;
+            spec.page_vision_hashes = compute_page_vision_hashes(rq->prompt);
+            spec.max_new_tokens     = effective;
+            spec.sampling           = rq->sampling;
+            spec.stop_tokens.clear();  // OutputSession is authoritative for all stop semantics.
+            spec.allow_prefix_reuse =
+                rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
+            spec.enable_dflash = enable_spec;
+            spec.rope_delta    = rq->prompt.mrope_delta;
+
+            std::uint64_t req_id = 0;
+            try {
+                req_id = scheduler.submit_request(std::move(spec));
+            } catch (...) {
+                rq->fail(std::current_exception());
+                continue;
+            }
+
+            BatchedRequestContext ctx;
+            ctx.req_id                             = req_id;
+            ctx.rq                                 = std::move(rq);
+            ctx.session                            = std::move(session);
+            ctx.effective_max_tokens               = effective;
+            ctx.limit_reason                       = limit_reason;
+            ctx.t_begin                            = now;
+            ctx.result.prompt                      = ctx.rq->summary;
+            ctx.result.thinking.configured_budget  = ctx.rq->options.execution.thinking.budget;
+            ctx.result.speculative.backend         = options.speculative.backend;
+            ctx.result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
+            ctx.result.timings.prepare_seconds     = ctx.rq->preparation.seconds;
+            active_requests.emplace(req_id, std::move(ctx));
+        }
+    };
+
+    std::uint64_t step_counter = 0;
+    for (;;) {
+        drain_inbox();
+
+        // Propagate cancellations and waiting queue timeouts into Scheduler.
+        const auto now = Clock::now();
+        for (auto& [req_id, ctx] : active_requests) {
+            if (ctx.rq->cancelled.load()) {
+                (void)scheduler.cancel_request(req_id);
+            } else if (!ctx.started_prefill && now > ctx.rq->deadline) {
+                ctx.timed_out = true;
+                (void)scheduler.cancel_request(req_id);
+            }
+        }
+        drain_completed();
+
+        if (scheduler.empty()) {
+            publish_batched_stats(radix_tree, scheduler);
+            std::unique_lock lock(mu);
+            cv.wait(lock, [this] { return stopping || !queue.empty(); });
+            if (stopping) break;
+            continue;
+        }
+        {
+            std::lock_guard lock(mu);
+            if (stopping) break;
+        }
+
+        cache::StepPlan plan = scheduler.next_step();
+        drain_completed();
+        if (plan.kind == cache::StepPlan::Kind::Idle) {
+            continue;
+        }
+
+        try {
+            if (comm != nullptr) {
+                send_control_frame(comm, plan.serialize());
+            }
+
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+                auto& ctx = active_requests.at(plan.prefill.request_id);
+                if (!ctx.started_prefill) {
+                    ctx.started_prefill              = true;
+                    ctx.t_begin                      = Clock::now();
+                    const std::uint32_t reused       = plan.prefill.start_pos;
+                    ctx.result.reused_prompt_tokens  = reused;
+                    ++local_.requests;
+                    local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
+                    if (reused > 0) ++local_.snapshot_restores;
+                    if (!ctx.start_event_sent) {
+                        ctx.start_event_sent = true;
+                        if (ctx.rq->streaming()) {
+                            Event start;
+                            start.kind  = Event::Kind::Start;
+                            start.start = GenerationStart{ctx.rq->summary, reused};
+                            ctx.rq->push(std::move(start));
+                        }
+                        push_ctx_progress(ctx, reused);
+                    }
+                }
+
+                std::optional<VisionChunkSideband> vision_sb;
+                if (ctx.rq->prompt.has_vision()) {
+                    vision_sb = build_vision_chunk_sideband(
+                        ctx.rq->prompt, plan.prefill.start_pos,
+                        static_cast<std::uint32_t>(plan.prefill.tokens.size()));
+                }
+                if (comm != nullptr) {
+                    const std::uint8_t has_vis = vision_sb.has_value() ? 1u : 0u;
+                    comm->send_control(&has_vis, sizeof(has_vis));
+                    if (vision_sb.has_value()) {
+                        send_control_frame(comm, serialize_vision_sideband(*vision_sb));
+                    }
+                }
+
+                std::int32_t first_token = 0;
+                const double secs = execute_step_plan(
+                    plan, vision_sb ? &(*vision_sb) : nullptr, &first_token, nullptr);
+                ctx.prefill_accum_s += secs;
+                local_.prefill_seconds += secs;
+                local_.computed_prefill_tokens +=
+                    static_cast<std::uint64_t>(plan.prefill.tokens.size());
+
+                const std::uint32_t end_pos =
+                    plan.prefill.start_pos + static_cast<std::uint32_t>(plan.prefill.tokens.size());
+                if (end_pos <= ctx.rq->summary.prompt_tokens) {
+                    push_ctx_progress(ctx, end_pos);
+                }
+
+                cache::PrefillChunkResult pcr;
+                pcr.request_id = plan.prefill.request_id;
+                if (plan.prefill.is_final_chunk) {
+                    if (!ctx.first_token_sent) {
+                        ctx.t_first                            = Clock::now();
+                        ctx.first_token_sent                   = true;
+                        ctx.result.timings.prefill_seconds     = ctx.prefill_accum_s;
+                        ctx.result.timings.prompt_wall_seconds = seconds_between(ctx.t_begin, ctx.t_first);
+                        ctx.result.timings.first_token_seconds =
+                            ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, ctx.t_first);
+                    }
+
+                    const std::uint32_t remaining =
+                        ctx.effective_max_tokens > ctx.generated.size()
+                            ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
+                            : 0u;
+                    const TokenId tok_arr[1] = {first_token};
+                    const text::OutputDecision dec =
+                        ctx.session.preview_model(tok_arr, remaining, ctx.limit_reason);
+                    publish_ctx_output(ctx, ctx.session.commit_preview());
+                    if (dec.accepted_tokens > 0) {
+                        ctx.generated.push_back(first_token);
+                    }
+                    push_ctx_timing(ctx);
+
+                    if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
+                        const auto ctrl = ctx.session.pending_control_tokens();
+                        ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
+                        ctx.control_cursor = 0;
+                    }
+                    pcr.first_generated_token = first_token;
+                    pcr.finished              = dec.finished();
+                    pcr.finish_reason         = dec.finish_reason;
+                    if (dec.finished()) {
+                        ctx.decision_finished = true;
+                        ctx.final_reason      = dec.finish_reason;
+                    } else {
+                        pcr.next_max_spec_width = compute_next_spec_cap(ctx, end_pos);
+                    }
+                }
+                scheduler.finish_prefill_chunk(pcr);
+                drain_completed();
+            } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+                std::vector<model::BatchDecodeOutput> outputs;
+                const double wall_secs = execute_step_plan(plan, nullptr, nullptr, &outputs);
+                ++local_.decode_steps;
+                local_.decode_seconds += wall_secs;
+
+                std::vector<cache::DecodeStepResult> results;
+                results.reserve(plan.decode_entries.size());
+
+                for (std::size_t i = 0; i < plan.decode_entries.size(); ++i) {
+                    const auto& entry = plan.decode_entries[i];
+                    const auto& out   = outputs[i];
+                    auto& ctx         = active_requests.at(entry.request_id);
+
+                    ctx.decode_accum_s += out.seconds;
+                    local_.committed_decode_tokens += static_cast<std::uint64_t>(out.accepted_count);
+
+                    ++ctx.result.speculative.rounds;
+                    if (entry.spec_width > 1 && entry.enable_dflash && rt_->has_dflash()) {
+                        const int drafted = std::min(7, entry.spec_width - 1);
+                        ++ctx.result.speculative.mtp_rounds;
+                        ctx.result.speculative.mtp_drafted += static_cast<std::uint64_t>(drafted);
+                        ctx.result.speculative.mtp_accepted +=
+                            static_cast<std::uint64_t>(out.drafts_accepted);
+                        ctx.result.speculative.drafted_tokens += static_cast<std::uint64_t>(drafted);
+                        ctx.result.speculative.accepted_tokens +=
+                            static_cast<std::uint64_t>(out.drafts_accepted);
+                        ++local_.mtp_rounds;
+                        local_.mtp_drafted_tokens += static_cast<std::uint64_t>(drafted);
+                        local_.mtp_accepted_tokens +=
+                            static_cast<std::uint64_t>(out.drafts_accepted);
+                        for (int p = 0; p < std::min(out.drafts_accepted, kMaxPositionStats); ++p) {
+                            ++ctx.result.speculative.accepted_per_position[static_cast<std::size_t>(p)];
+                        }
+                    } else {
+                        ++ctx.result.speculative.plain_steps;
+                    }
+
+                    cache::DecodeStepResult dsr;
+                    dsr.request_id = entry.request_id;
+                    const std::uint32_t pos_after =
+                        entry.pos + static_cast<std::uint32_t>(out.accepted_count);
+
+                    if (!ctx.control_tokens_full.empty()) {
+                        // Thinking-budget forced close: inject control token 1-by-1.
+                        const TokenId ctok = ctx.control_tokens_full[ctx.control_cursor++];
+                        dsr.accepted_tokens = {ctok};
+                        if (ctx.control_cursor >= ctx.control_tokens_full.size()) {
+                            const std::uint32_t rem =
+                                ctx.effective_max_tokens > ctx.generated.size()
+                                    ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
+                                                                 ctx.generated.size())
+                                    : 0u;
+                            const text::OutputDecision dec =
+                                ctx.session.preview_control(ctx.control_tokens_full, rem);
+                            publish_ctx_output(ctx, ctx.session.commit_preview());
+                            ctx.generated.insert(ctx.generated.end(),
+                                                 ctx.control_tokens_full.begin(),
+                                                 ctx.control_tokens_full.end());
+                            push_ctx_timing(ctx);
+                            ctx.control_tokens_full.clear();
+                            ctx.control_cursor = 0;
+
+                            dsr.finished      = dec.finished();
+                            dsr.finish_reason = dec.finish_reason;
+                            if (dec.finished()) {
+                                ctx.decision_finished = true;
+                                ctx.final_reason      = dec.finish_reason;
+                            } else if (pos_after + 1u > static_cast<std::uint32_t>(capacity)) {
+                                const auto term =
+                                    ctx.session.preview_terminal(FinishReason::ContextCapacity);
+                                publish_ctx_output(ctx, ctx.session.commit_preview());
+                                dsr.finished          = true;
+                                dsr.finish_reason     = term.finish_reason;
+                                ctx.decision_finished = true;
+                                ctx.final_reason      = term.finish_reason;
+                            } else {
+                                dsr.next_max_spec_width = compute_next_spec_cap(ctx, pos_after);
+                            }
+                        } else {
+                            dsr.next_max_spec_width = 1;
+                        }
+                    } else {
+                        const std::uint32_t rem =
+                            ctx.effective_max_tokens > ctx.generated.size()
+                                ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
+                                                             ctx.generated.size())
+                                : 0u;
+                        const text::OutputDecision dec =
+                            ctx.session.preview_model(out.tokens(), rem, ctx.limit_reason);
+                        publish_ctx_output(ctx, ctx.session.commit_preview());
+                        ctx.generated.insert(
+                            ctx.generated.end(), out.accepted_tokens,
+                            out.accepted_tokens + static_cast<std::ptrdiff_t>(dec.accepted_tokens));
+                        push_ctx_timing(ctx);
+
+                        dsr.accepted_tokens.assign(
+                            out.accepted_tokens,
+                            out.accepted_tokens + static_cast<std::ptrdiff_t>(dec.accepted_tokens));
+                        dsr.allow_gen_end_checkpoint =
+                            (static_cast<std::int32_t>(dec.accepted_tokens) == out.accepted_count);
+
+                        if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
+                            const auto ctrl = ctx.session.pending_control_tokens();
+                            ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
+                            ctx.control_cursor      = 0;
+                            dsr.next_max_spec_width = 1;
+                        } else if (dec.finished()) {
+                            dsr.finished          = true;
+                            dsr.finish_reason     = dec.finish_reason;
+                            ctx.decision_finished = true;
+                            ctx.final_reason      = dec.finish_reason;
+                        } else {
+                            const std::uint32_t rem_after =
+                                ctx.effective_max_tokens > ctx.generated.size()
+                                    ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
+                                                                 ctx.generated.size())
+                                    : 0u;
+                            const std::uint32_t model_rem =
+                                ctx.session.model_token_budget_remaining(rem_after);
+                            if (model_rem == 0u ||
+                                pos_after + 1u > static_cast<std::uint32_t>(capacity)) {
+                                const auto term =
+                                    ctx.session.preview_terminal(FinishReason::ContextCapacity);
+                                publish_ctx_output(ctx, ctx.session.commit_preview());
+                                dsr.finished          = true;
+                                dsr.finish_reason     = term.finish_reason;
+                                ctx.decision_finished = true;
+                                ctx.final_reason      = term.finish_reason;
+                            } else {
+                                dsr.next_max_spec_width = compute_next_spec_cap(ctx, pos_after);
+                            }
+                        }
+                    }
+                    results.push_back(std::move(dsr));
+                }
+
+                const auto extra_ops = scheduler.finish_decode_step(results);
+                if (comm != nullptr) {
+                    send_control_frame(comm, cache::StepPlan::serialize_ops(extra_ops));
+                }
+                if (!extra_ops.empty()) {
+                    execute_checkpoint_ops(extra_ops, nullptr, rt_->stream());
+                }
+                drain_completed();
+            }
+        } catch (const std::exception& error) {
+            spdlog::error("batched engine step failed: {}", error.what());
+            auto ex = std::current_exception();
+            for (auto& [id, ctx] : active_requests) {
+                ctx.rq->fail(ex);
+            }
+            active_requests.clear();
+            break;
+        }
+
+        if (++step_counter % 8u == 0u || active_requests.empty()) {
+            publish_batched_stats(radix_tree, scheduler);
+        }
+    }
+
+    // Signal Rank 1 cleanly on shutdown.
+    if (comm != nullptr) {
+        try {
+            cache::StepPlan shutdown_plan;
+            shutdown_plan.kind = cache::StepPlan::Kind::Shutdown;
+            send_control_frame(comm, shutdown_plan.serialize());
+        } catch (...) {
+        }
+    }
+
+    std::deque<std::shared_ptr<RequestState>> abandoned;
+    {
+        std::lock_guard lock(mu);
+        available = false;
+        active    = false;
+        abandoned.swap(queue);
+    }
+    const auto shutdown_ex = std::make_exception_ptr(
+        RequestError(RequestErrorKind::Unavailable, "engine is shutting down"));
+    for (auto& [id, ctx] : active_requests) {
+        ctx.rq->fail(shutdown_ex);
+    }
+    active_requests.clear();
+    for (auto& request : abandoned) {
+        request->fail(shutdown_ex);
+    }
+}
+
+void Engine::Impl::run_batched_rank1() {
+    comm::RdmaTransport* const comm = rt_->comm();
+    if (comm == nullptr) {
+        spdlog::error("rank 1 worker missing RDMA transport");
+        std::lock_guard lock(mu);
+        available = false;
         return;
     }
-    ready->set_value();
 
+    for (;;) {
+        {
+            std::lock_guard lock(mu);
+            if (stopping) break;
+        }
+        std::vector<std::uint8_t> frame;
+        try {
+            frame = recv_control_frame(comm);
+        } catch (const std::exception& error) {
+            spdlog::info("rank 1 control channel closed: {}", error.what());
+            break;
+        }
+
+        cache::StepPlan plan = cache::StepPlan::deserialize(frame);
+        if (plan.kind == cache::StepPlan::Kind::Shutdown) {
+            spdlog::info("rank 1 received shutdown plan");
+            break;
+        }
+        if (plan.kind == cache::StepPlan::Kind::Idle) {
+            continue;
+        }
+
+        try {
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+                std::uint8_t has_vis = 0u;
+                comm->recv_control(&has_vis, sizeof(has_vis));
+                std::optional<VisionChunkSideband> vision_sb;
+                if (has_vis != 0u) {
+                    const auto sb_bytes = recv_control_frame(comm);
+                    vision_sb           = deserialize_vision_sideband(sb_bytes);
+                }
+                (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, nullptr, nullptr);
+            } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+                (void)execute_step_plan(plan, nullptr, nullptr, nullptr);
+                const auto extra_bytes = recv_control_frame(comm);
+                const auto extra_ops   = cache::StepPlan::deserialize_ops(extra_bytes);
+                if (!extra_ops.empty()) {
+                    execute_checkpoint_ops(extra_ops, nullptr, rt_->stream());
+                }
+            }
+        } catch (const std::exception& error) {
+            spdlog::error("rank 1 step execution failed: {}", error.what());
+            break;
+        }
+    }
+
+    std::lock_guard lock(mu);
+    available = false;
+    active    = false;
+}
+
+void Engine::Impl::run_single() {
     for (;;) {
         std::shared_ptr<RequestState> request;
         {
@@ -456,6 +1570,29 @@ void Engine::Impl::run(std::promise<void>* ready) {
         request->fail(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
+}
+
+void Engine::Impl::run(std::promise<void>* ready) {
+    try {
+        start_runtime();
+    } catch (...) {
+        batch_runner_.reset();
+        runner_.reset();
+        rt_.reset();
+        ready->set_exception(std::current_exception());
+        return;
+    }
+    ready->set_value();
+
+    if (multi_mode && options.tp_size > 1 && options.tp_rank > 0) {
+        run_batched_rank1();
+    } else if (multi_mode) {
+        run_batched_rank0();
+    } else {
+        run_single();
+    }
+
+    batch_runner_.reset();
     runner_.reset();
     rt_.reset();
 }
@@ -535,7 +1672,8 @@ void Engine::Impl::process(RequestState& rq) {
     // Session reuse.
     std::int32_t reused = 0;
     try {
-        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse &&
+            !rq.prompt.has_vision()) {
             const std::size_t lcp = engine::common_prefix(seq_, prompt);
             reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
         }
@@ -624,8 +1762,38 @@ void Engine::Impl::process(RequestState& rq) {
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         try {
+            model::EncodedVisionBatch encoded_vision;
+            model::VisionPrefillInput vpi{};
+            const model::VisionPrefillInput* vpi_ptr = nullptr;
+            if (rq.prompt.has_vision()) {
+                if (!rt_->has_vision()) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "vision encoder is not loaded for multimodal prompt");
+                }
+                std::vector<model::VisionImageInput> imgs;
+                imgs.reserve(rq.prompt.images.size());
+                for (const auto& pi : rq.prompt.images) {
+                    model::VisionImageInput vii;
+                    vii.grid_h       = pi.image.grid_h;
+                    vii.grid_w       = pi.image.grid_w;
+                    vii.patches      = pi.image.patches_bf16.data();
+                    vii.token_offset = pi.token_offset;
+                    vii.token_count  = pi.token_count;
+                    imgs.push_back(vii);
+                }
+                encoded_vision          = rt_->encode_vision(imgs, reused);
+                vpi.mrope_t             = rq.prompt.mrope_t.data();
+                vpi.mrope_h             = rq.prompt.mrope_h.data();
+                vpi.mrope_w             = rq.prompt.mrope_w.data();
+                vpi.prompt_len          = n;
+                vpi.rope_delta          = rq.prompt.mrope_delta;
+                vpi.vision_embeds       = encoded_vision.embeds;
+                vpi.vision_token_pos    = encoded_vision.token_positions.data();
+                vpi.total_vision_tokens = static_cast<std::int32_t>(encoded_vision.token_positions.size());
+                vpi_ptr                 = &vpi;
+            }
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks);
+                         &hooks, std::nullopt, vpi_ptr);
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
             sessions_->drop_above(cancelled.position);
@@ -900,7 +2068,8 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     auto impl     = std::make_unique<PreparedPrompt::Impl>();
     impl->text    = impl_->frontend.prepare(std::move(input), control);
     impl->summary = PromptSummary{impl->text.starts_in_reasoning,
-                                  static_cast<std::uint32_t>(impl->text.token_ids.size())};
+                                  static_cast<std::uint32_t>(impl->text.token_ids.size()),
+                                  impl->text.image_tokens};
     return PreparedPrompt(std::move(impl));
 }
 
@@ -908,7 +2077,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                       bool allow_prefix_reuse) const {
     auto impl     = std::make_unique<PreparedPrompt::Impl>();
     impl->text    = impl_->frontend.prepare_tokens(std::move(token_ids), allow_prefix_reuse);
-    impl->summary = PromptSummary{false, static_cast<std::uint32_t>(impl->text.token_ids.size())};
+    impl->summary = PromptSummary{false, static_cast<std::uint32_t>(impl->text.token_ids.size()), 0u};
     return PreparedPrompt(std::move(impl));
 }
 
@@ -994,9 +2163,14 @@ MemorySummary Engine::memory_summary() const {
 
 RuntimeStats Engine::runtime_stats() const {
     std::lock_guard lock(impl_->mu);
-    RuntimeStats stats     = impl_->stats;
-    stats.waiting_requests = static_cast<std::uint32_t>(impl_->queue.size());
-    stats.active_request   = impl_->active;
+    RuntimeStats stats = impl_->stats;
+    if (impl_->multi_mode) {
+        stats.waiting_requests += static_cast<std::uint32_t>(impl_->queue.size());
+        stats.active_request = (stats.running_requests > 0);
+    } else {
+        stats.waiting_requests = static_cast<std::uint32_t>(impl_->queue.size());
+        stats.active_request   = impl_->active;
+    }
     return stats;
 }
 

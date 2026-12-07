@@ -377,11 +377,25 @@ void test_2_branching_probe() {
     require(hit_rate > 0.99,
             "expected branching hit rate > 99%, got " + std::to_string(hit_rate));
 
+    // 2nd branching call: diverges 30 tokens BEFORE aligned_prompt_end (replacing final 70 tokens)
+    // -> must hit the prompt-end -64 checkpoint at 12800 - 64 = 12736 (99.19%) on try #1!
+    auto branch2_prompt = seed_prompt;
+    auto branch2_tail = make_tokens(88888, 70);
+    std::copy(branch2_tail.begin(), branch2_tail.end(), branch2_prompt.begin() + 12770);
+    RequestSpec branch2;
+    branch2.prompt_tokens = branch2_prompt;
+    branch2.max_new_tokens = 16;
+    auto branch2_done = run_single_request_to_completion(sched, std::move(branch2), 21);
+    require(branch2_done.matched_prefix_tokens == 12736,
+            "expected exact 12736 (A-64) matched tokens, got " +
+                std::to_string(branch2_done.matched_prefix_tokens));
+
     sched.validate_invariants();
     std::cout << std::fixed << std::setprecision(2)
               << "  [PASS] Test 2: Branching probe (12,840 seed) -> matched="
               << branch_done.matched_prefix_tokens << "/12840 (" << (hit_rate * 100.0)
-              << "% > 99%)\n";
+              << "%), A-64 matched=" << branch2_done.matched_prefix_tokens << "/12840 ("
+              << (100.0 * double(branch2_done.matched_prefix_tokens) / 12840.0) << "%)\n";
 }
 
 // ---- Test 3: Mid-prompt divergence (12,564 tokens: 50% and 90% divergence) ----
@@ -721,45 +735,52 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
         }
     }
 
-    require(prefill_chunks == 128,
-            "128K / 1024 expected 128 chunks, got " + std::to_string(prefill_chunks));
+    require(prefill_chunks == 129,
+            "128K / 1024 + A-64 split expected 129 chunks, got " + std::to_string(prefill_chunks));
     require(max_consecutive_prefills == 1, "zero decode starvation: never >1 consecutive prefill");
-    require(decode_batches_during_prefill == 256,
-            "expected 256 decode batches interleaved across 128 prefill chunks, got " +
+    require(decode_batches_during_prefill == 258,
+            "expected 258 decode batches interleaved across 129 prefill chunks, got " +
                 std::to_string(decode_batches_during_prefill));
     for (const auto& [id, count] : decode_progress) {
-        require(count == 256, "every decode stream must make equal progress (256 steps)");
+        require(count == 258, "every decode stream must make equal progress (258 steps)");
     }
 
-    // Verify adaptive speculative width drop at high_batch_threshold (12): add 6 more streams
-    // (total 13 decoding including cold_id) and confirm spec_width drops to high_batch_spec_width=4!
+    // Verify Short-Prompt Fast Admission (<= 256 tokens): while 7 decode streams are active,
+    // submit 6 short 64-token prompts -> ALL 6 must prefill IMMEDIATELY before any decode step!
     for (int i = 0; i < 6; ++i) {
         RequestSpec r;
         r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(900 + i), 64);
         r.max_new_tokens = 100;
         sched.submit_request(std::move(r));
     }
-    bool observed_high_batch_width = false;
-    for (int step = 0; step < 60 && !observed_high_batch_width; ++step) {
+    int fast_short_prefills = 0;
+    for (int i = 0; i < 6; ++i) {
         StepPlan plan = sched.next_step();
-        if (plan.kind == StepPlan::Kind::PrefillChunk) {
-            sched.finish_prefill_chunk(PrefillChunkResult{
-                plan.prefill.request_id,
-                plan.prefill.is_final_chunk ? std::optional<TokenId>(777) : std::nullopt});
-        } else if (plan.kind == StepPlan::Kind::DecodeBatch) {
-            if (plan.decode_entries.size() >= static_cast<std::size_t>(cfg.high_batch_threshold)) {
-                for (const auto& e : plan.decode_entries) {
-                    require(e.spec_width <= cfg.high_batch_spec_width,
-                            "high-batch spec_width must drop to <= 4");
-                }
-                observed_high_batch_width = true;
-            }
-            std::vector<DecodeStepResult> dr;
-            for (const auto& e : plan.decode_entries) {
-                dr.push_back(DecodeStepResult{e.request_id, {static_cast<TokenId>(333)}, false});
-            }
-            (void)sched.finish_decode_step(dr);
+        require(plan.kind == StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk,
+                "short prompt <= 256 tokens must fast-admit immediately before decode");
+        ++fast_short_prefills;
+        sched.finish_prefill_chunk(PrefillChunkResult{plan.prefill.request_id, 777});
+    }
+    require(fast_short_prefills == 6 && sched.decoding_count() == 13,
+            "all 6 short prompts joined decode batch immediately (total 13)");
+
+    // Verify adaptive speculative width drop at high_batch_threshold (12) on the very next decode!
+    bool observed_high_batch_width = false;
+    {
+        StepPlan plan = sched.next_step();
+        require(plan.kind == StepPlan::Kind::DecodeBatch &&
+                    plan.decode_entries.size() >= static_cast<std::size_t>(cfg.high_batch_threshold),
+                "expected high-batch decode step with >= 12 active streams");
+        for (const auto& e : plan.decode_entries) {
+            require(e.spec_width <= cfg.high_batch_spec_width,
+                    "high-batch spec_width must drop to <= 4");
         }
+        observed_high_batch_width = true;
+        std::vector<DecodeStepResult> dr;
+        for (const auto& e : plan.decode_entries) {
+            dr.push_back(DecodeStepResult{e.request_id, {static_cast<TokenId>(333)}, false});
+        }
+        (void)sched.finish_decode_step(dr);
     }
     require(observed_high_batch_width, "must observe adaptive spec_width drop at batch >= 12");
 
@@ -833,12 +854,16 @@ void test_6_cancellation_and_preemption_leak_check() {
                 "R1's 2048 completed prefill tokens must remain cached after cancel");
         tree.unlock_path(probe_r1.locked_node_id);
 
-        // Step 3: R2 finishes prefill -> enters decode.
-        StepPlan s3 = sched.next_step();
-        require(s3.kind == StepPlan::Kind::PrefillChunk && s3.prefill.request_id == r2 &&
-                    s3.prefill.is_final_chunk,
-                "R2 final prefill");
-        sched.finish_prefill_chunk(PrefillChunkResult{r2, 42});
+        // Step 3: R2 finishes prefill (64 + 64 with A-64 split) -> enters decode.
+        bool r2_finished_prefill = false;
+        while (!r2_finished_prefill) {
+            StepPlan s3 = sched.next_step();
+            require(s3.kind == StepPlan::Kind::PrefillChunk && s3.prefill.request_id == r2,
+                    "R2 prefill chunk");
+            r2_finished_prefill = s3.prefill.is_final_chunk;
+            sched.finish_prefill_chunk(PrefillChunkResult{
+                r2, r2_finished_prefill ? std::optional<TokenId>(42) : std::nullopt});
+        }
 
         // Step 4: R2 runs 1 decode step, then cancel R2 between steps!
         StepPlan s4 = sched.next_step();
@@ -1075,12 +1100,17 @@ void test_7_step_plan_serialization_round_trip() {
         require(bytes == rebytes, "StepPlan re-serialized bytes not bit-identical: " + label);
     };
 
-    // 1. Idle plan.
+    // 1. Idle & Shutdown plans.
     {
         StepPlan idle;
         idle.kind = StepPlan::Kind::Idle;
         idle.step_id = 42;
         verify_round_trip(idle, "Idle");
+
+        StepPlan shutdown;
+        shutdown.kind = StepPlan::Kind::Shutdown;
+        shutdown.step_id = 43;
+        verify_round_trip(shutdown, "Shutdown");
     }
 
     // 2. PrefillChunk plan with Restore + Save ops, tokens, KV pages, and non-default sampling.
@@ -1099,12 +1129,16 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.block_table_delta = {12, 13};
         p.prefill.is_final_chunk = true;
         p.prefill.reset_active_slot = false;
+        p.prefill.history_prev1 = 12345;
+        p.prefill.history_prev2 = 67890;
+        p.prefill.rope_delta = -48;
+        p.prefill.enable_dflash = true;
         p.prefill.sampling = ResolvedSamplingParameters{0.85F, 40, 0.92F, 0.05F, 1.25F, 0.33F,
                                                         0xDEADBEEFCAFEBABEULL};
         verify_round_trip(p, "PrefillChunk");
     }
 
-    // 3. DecodeBatch plan with multiple entries and pre_ops checkpoint save.
+    // 3. DecodeBatch plan with multiple entries and pre_ops checkpoint save + ops round-trip.
     {
         StepPlan d;
         d.kind = StepPlan::Kind::DecodeBatch;
@@ -1130,9 +1164,15 @@ void test_7_step_plan_serialization_round_trip() {
                 0.0F,
                 static_cast<std::uint64_t>(i + 1) * 1234567ULL};
             e.enable_dflash = (i != 3);
+            e.seq_step = static_cast<std::uint32_t>(100 + i);
+            e.rope_delta = (i == 1) ? -32 : 0;
             d.decode_entries.push_back(std::move(e));
         }
         verify_round_trip(d, "DecodeBatch");
+
+        const auto ops_bytes = StepPlan::serialize_ops(d.pre_ops);
+        const auto ops_dec = StepPlan::deserialize_ops(ops_bytes);
+        require(ops_dec == d.pre_ops, "serialize_ops/deserialize_ops round-trip");
     }
 
     // 4. Corruption / truncation guards.

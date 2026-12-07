@@ -10,4 +10,4 @@ target_include_directories(qwengine_engine PUBLIC
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(qwengine_engine
   PUBLIC qwengine_text Threads::Threads
-  PRIVATE qwengine_model qwengine_speculation spdlog::spdlog CUDA::cudart)
+  PRIVATE qwengine_model qwengine_cache qwengine_comm qwengine_speculation spdlog::spdlog CUDA::cudart)

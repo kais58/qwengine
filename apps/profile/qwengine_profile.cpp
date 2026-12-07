@@ -373,6 +373,13 @@ int main(int argc, char** argv) {
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
+            else if (a == "--tp-size" && i + 1 < argc) opt.tp_size = std::stoi(argv[++i]);
+            else if (a == "--tp-rank" && i + 1 < argc) opt.tp_rank = std::stoi(argv[++i]);
+            else if (a == "--tp-master" && i + 1 < argc) opt.tp_master_addr = argv[++i];
+            else if (a == "--tp-port" && i + 1 < argc) opt.tp_master_port = std::stoi(argv[++i]);
+            else if (a == "--tp-rail-a" && i + 1 < argc) opt.tp_rail_a = argv[++i];
+            else if (a == "--tp-rail-b" && i + 1 < argc) opt.tp_rail_b = argv[++i];
+            else if (a == "--tp-gid" && i + 1 < argc) opt.tp_gid_index = std::stoi(argv[++i]);
             else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
