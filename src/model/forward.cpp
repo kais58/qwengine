@@ -300,17 +300,17 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
             proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
         }
         dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
-        k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj, target_X,
+              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride), s);
+        k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj, target_X,
                        ws.moe_prefill, s);
     } else {
         const cudaStream_t aux    = fork_aux(io, s);
         const cudaStream_t shared = aux ? aux : s;
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
         dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
+              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
               shared);
-        k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts,
+        k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx, ws.moe_decode.wts,
                             s);
         k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);
         if (aux) join_aux(s);
