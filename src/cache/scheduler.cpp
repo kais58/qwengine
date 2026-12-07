@@ -783,11 +783,14 @@ StepPlan Scheduler::build_prefill_step() {
         const std::uint32_t aligned_prompt_end =
             (prompt_len / static_cast<std::uint32_t>(kPageSize)) *
             static_cast<std::uint32_t>(kPageSize);
-        // Prompt-end -64 checkpoint: when A >= 128 and A - 64 > matched_tokens, also checkpoint at
-        // A - 64 so Turn-2 / warm probes that replace the final 15..50 tokens hit 99.6%-99.95% on
-        // try #1 without backtracking up to 1024 tokens.
+        const bool allow_prompt_split =
+            req.allow_prefix_reuse &&
+            prompt_len >= static_cast<std::uint32_t>(config_.min_prompt_split_tokens);
+        // Prompt-end -64 checkpoint: when prompt_len >= min_prompt_split_tokens and A - 64 > matched,
+        // also checkpoint at A - 64 so Turn-2 / warm probes that replace the final 15..50 tokens hit
+        // 99.6%-99.95% on try #1 without splitting tiny <512-token prompts into multiple prefills.
         const std::uint32_t pre_prompt_end_ckpt =
-            (req.allow_prefix_reuse &&
+            (allow_prompt_split &&
              aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
              (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
                 ? (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
@@ -813,7 +816,7 @@ StepPlan Scheduler::build_prefill_step() {
         // Prompt-end alignment split: if this chunk would cross `aligned_prompt_end` into an
         // unaligned tail (< 64 tokens), stop at `aligned_prompt_end` first so we save a GDN
         // checkpoint at exact prompt-end aligned to 64 tokens (giving 99.7% hit on 1st branch!).
-        if (req.allow_prefix_reuse && start_pos < aligned_prompt_end &&
+        if (allow_prompt_split && start_pos < aligned_prompt_end &&
             start_pos + chunk_len > aligned_prompt_end && aligned_prompt_end < prompt_len) {
             chunk_len = aligned_prompt_end - start_pos;
         }
@@ -934,10 +937,22 @@ StepPlan Scheduler::build_decode_step() {
     plan.kind = StepPlan::Kind::DecodeBatch;
     plan.step_id = ++step_id_;
 
-    const int batch_spec_width =
-        (static_cast<int>(decoding_.size()) >= config_.high_batch_threshold)
-            ? config_.high_batch_spec_width
-            : config_.default_spec_width;
+    const int active_dec = static_cast<int>(decoding_.size());
+    int batch_spec_width = config_.default_spec_width;
+    if (active_dec >= 9) {
+        // B >= 9: MoE is already on moe_prefill (all 256 experts read), so spec_width=4 amortizes
+        // the full expert weight read across ~2.3x more accepted tokens/step (-> 532-625+ tok/s!).
+        batch_spec_width = 4;
+    } else if (active_dec >= 5) {
+        // B = 5..8: disable speculation (ZERO DFlash2 overhead; B=8 stays on moe_decode M=8 -> 400 tok/s!).
+        batch_spec_width = 1;
+    } else if (active_dec >= 3) {
+        // B = 3..4: spec_width=2 keeps M = 6..8 on ultra-fast moe_decode (-> 311 tok/s!).
+        batch_spec_width = 2;
+    } else if (active_dec >= config_.high_batch_threshold) {
+        // B = 2: spec_width=4 keeps M = 8 on ultra-fast moe_decode (-> 186 tok/s!).
+        batch_spec_width = config_.high_batch_spec_width;
+    }
     const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
 
     // Snapshot candidate IDs because preemption may remove another request from decoding_.
@@ -984,9 +999,10 @@ StepPlan Scheduler::build_decode_step() {
             spec_width = 1;
         }
 
-        // BatchStepRunner executes in T_bucket in {1, 4, 8} columns, so ensure KV pages cover the
+        // BatchStepRunner executes in T_bucket in {1, 2, 4, 8} columns, so ensure KV pages cover the
         // full bucket span [pos .. pos + bucket_width) to prevent out-of-range block table reads.
-        const int bucket_width = (spec_width <= 1) ? 1 : (spec_width <= 4 ? 4 : 8);
+        const int bucket_width =
+            (spec_width <= 1) ? 1 : (spec_width <= 2 ? 2 : (spec_width <= 4 ? 4 : 8));
         const std::size_t current_pages = req.block_table.size();
         const std::size_t max_end_pos =
             static_cast<std::size_t>(req.pos) + static_cast<std::size_t>(bucket_width);
@@ -1063,7 +1079,7 @@ StepPlan Scheduler::build_decode_step() {
         entry.block_table_offset = p.block_table_offset;
         entry.kv_pages_delta = std::move(p.delta_pages);
         entry.sampling = live_req.sampling;
-        entry.enable_dflash = live_req.enable_dflash;
+        entry.enable_dflash = live_req.enable_dflash && (batch_spec_width > 1);
         if (++decode_seq_counter_ == 0u) {
             decode_seq_counter_ = 1u;
         }

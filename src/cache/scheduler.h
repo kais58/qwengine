@@ -26,7 +26,8 @@ struct SchedulerConfig {
     int reserve_pages_per_running = 4;
     int default_spec_width = 8;
     int high_batch_spec_width = 4;
-    int high_batch_threshold = 12;
+    int high_batch_threshold = 2;
+    int min_prompt_split_tokens = 512;
 };
 
 // Rank 0 -> Rank 1 broadcastable execution plan for a single engine step.

@@ -197,7 +197,7 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
     cudaStream_t s = rt_.stream();
     for (const int32_t B : bs) {
         for (const int32_t T : ts) {
-            if (T != 1 && T != 4 && T != 8) continue;
+            if (T != 1 && T != 2 && T != 4 && T != 8) continue;
             const bool df_en = rt_.has_dflash();
             const GraphKey key{B, T, df_en ? 1 : 0};
             if (graphs_.count(key)) continue;
@@ -421,8 +421,8 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     }
 
     std::vector<BatchDecodeOutput> outputs(entries.size());
-    std::vector<const BatchDecodeEntry*> g8, g4, g1;
-    std::vector<std::size_t> i8, i4, i1;
+    std::vector<const BatchDecodeEntry*> g8, g4, g2, g1;
+    std::vector<std::size_t> i8, i4, i2, i1;
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
@@ -437,6 +437,9 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
         if (!can_verify) {
             g1.push_back(&e);
             i1.push_back(i);
+        } else if (e.spec_width <= 2) {
+            g2.push_back(&e);
+            i2.push_back(i);
         } else if (e.spec_width <= 4) {
             g4.push_back(&e);
             i4.push_back(i);
@@ -448,6 +451,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
 
     if (!g8.empty()) execute_bucket(g8, 8, i8, outputs);
     if (!g4.empty()) execute_bucket(g4, 4, i4, outputs);
+    if (!g2.empty()) execute_bucket(g2, 2, i2, outputs);
     if (!g1.empty()) execute_bucket(g1, 1, i1, outputs);
     return outputs;
 }

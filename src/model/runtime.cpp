@@ -697,7 +697,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
 
     forward_->embed(io, stream_);
     forward_->all_layers(io, stream_);
-    if (dflash_weights_.loaded()) {
+    if (dflash_weights_.loaded() && (compute_last_logits || T < options_.prefill_chunk)) {
         forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_, active_slot);
     }
 
