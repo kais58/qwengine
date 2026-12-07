@@ -839,43 +839,148 @@ std::size_t fp4_act_scratch_bytes(std::int32_t max_tokens) {
     return std::max(t_b, p_b);
 }
 
+__device__ __forceinline__ float4 combine_block_sum4(float4 v, float4* scratch) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
+        v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
+        v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
+        v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+    constexpr int kCombWarps = (kHidden / 8) / 32;
+#pragma unroll
+    for (int w = 0; w < kCombWarps; ++w) {
+        const float4 s = scratch[w];
+        total.x += s.x;
+        total.y += s.y;
+        total.z += s.z;
+        total.w += s.w;
+    }
+    __syncthreads();
+    return total;
+}
+
 // Combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> 4-stream GR write into X.
-__global__ void __launch_bounds__(kHidden / 4)
-prefill_combine_gr_kernel(const uint2* __restrict__ down, const float* __restrict__ wts,
+// When FuseNorm is true, immediately emits next layer's grouped RMSNorm (Xn) and 4-row inject
+// projection (inj_out) straight from the live X registers, bit-identical to gr_norm_kernel<true>.
+template <bool FuseNorm>
+__global__ void __launch_bounds__(kHidden / 8)
+prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
                           const float* __restrict__ y_shared, const float* __restrict__ inj,
-                          float* __restrict__ X) {
-    const int t = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(threadIdx.x);  // 0..511, owns channels 4c..4c+3
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                          float* __restrict__ X, MoeNextGrNorm next) {
+    constexpr int kStreams   = dims::kStreams;
+    constexpr int kWidth     = kHidden * kStreams;
+    constexpr int kCombWarps = (kHidden / 8) / 32;
+    __shared__ float4 scratch[kCombWarps];
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);  // 0..255, owns channels 8*tid..8*tid+7
+    const int d0  = tid * 8;
+    float acc[8]  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const uint2 d = down[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 4) + c];
+        const uint4 d  = down[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid];
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
         acc[2] = fmaf(bf_lo(d.y), wk, acc[2]);
         acc[3] = fmaf(bf_hi(d.y), wk, acc[3]);
+        acc[4] = fmaf(bf_lo(d.z), wk, acc[4]);
+        acc[5] = fmaf(bf_hi(d.z), wk, acc[5]);
+        acc[6] = fmaf(bf_lo(d.w), wk, acc[6]);
+        acc[7] = fmaf(bf_hi(d.w), wk, acc[7]);
     }
     if (y_shared != nullptr) {
-        const float4 ys =
-            *reinterpret_cast<const float4*>(y_shared + static_cast<std::size_t>(t) * kHidden + 4 * c);
-        acc[0] += ys.x;
-        acc[1] += ys.y;
-        acc[2] += ys.z;
-        acc[3] += ys.w;
+        const float* yp = y_shared + static_cast<std::size_t>(t) * kHidden + d0;
+        const float4 y0 = *reinterpret_cast<const float4*>(yp);
+        const float4 y1 = *reinterpret_cast<const float4*>(yp + 4);
+        acc[0] += y0.x;
+        acc[1] += y0.y;
+        acc[2] += y0.z;
+        acc[3] += y0.w;
+        acc[4] += y1.x;
+        acc[5] += y1.y;
+        acc[6] += y1.z;
+        acc[7] += y1.w;
     }
-    const float4 g = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
+    // Load current layer's inject scale before any potential alias write to next.inj_out.
+    const float4 g    = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
     const float gs[4] = {g.x, g.y, g.z, g.w};
+    float* xt         = X + static_cast<std::size_t>(t) * kWidth + d0;
+
+    float v[kStreams][8];
+    float ss[kStreams];
 #pragma unroll
-    for (int s = 0; s < dims::kStreams; ++s) {
-        float4* dst = reinterpret_cast<float4*>(
-            X + (static_cast<std::size_t>(t) * dims::kStreams + s) * kHidden + 4 * c);
-        float4 xv = *dst;
-        xv.x = fmaf(gs[s], acc[0], xv.x);
-        xv.y = fmaf(gs[s], acc[1], xv.y);
-        xv.z = fmaf(gs[s], acc[2], xv.z);
-        xv.w = fmaf(gs[s], acc[3], xv.w);
-        *dst = xv;
+    for (int s = 0; s < kStreams; ++s) {
+        float* dst      = xt + s * kHidden;
+        const float4 a  = *reinterpret_cast<const float4*>(dst);
+        const float4 b  = *reinterpret_cast<const float4*>(dst + 4);
+        const float4 oa = make_float4(fmaf(gs[s], acc[0], a.x), fmaf(gs[s], acc[1], a.y),
+                                      fmaf(gs[s], acc[2], a.z), fmaf(gs[s], acc[3], a.w));
+        const float4 ob = make_float4(fmaf(gs[s], acc[4], b.x), fmaf(gs[s], acc[5], b.y),
+                                      fmaf(gs[s], acc[6], b.z), fmaf(gs[s], acc[7], b.w));
+        *reinterpret_cast<float4*>(dst)     = oa;
+        *reinterpret_cast<float4*>(dst + 4) = ob;
+        if constexpr (FuseNorm) {
+            v[s][0] = oa.x, v[s][1] = oa.y, v[s][2] = oa.z, v[s][3] = oa.w;
+            v[s][4] = ob.x, v[s][5] = ob.y, v[s][6] = ob.z, v[s][7] = ob.w;
+            float sq = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sq = fmaf(v[s][i], v[s][i], sq);
+            ss[s] = sq;
+        }
+    }
+
+    if constexpr (FuseNorm) {
+        const float4 sums        = combine_block_sum4(make_float4(ss[0], ss[1], ss[2], ss[3]), scratch);
+        const float rs[kStreams] = {rsqrtf(sums.x / kHidden + dims::kRmsEps),
+                                    rsqrtf(sums.y / kHidden + dims::kRmsEps),
+                                    rsqrtf(sums.z / kHidden + dims::kRmsEps),
+                                    rsqrtf(sums.w / kHidden + dims::kRmsEps)};
+
+        __nv_bfloat16* xnt   = next.Xn + static_cast<std::size_t>(t) * kWidth + d0;
+        float dot[kStreams]  = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float* hp = next.hc_norm + s * kHidden + d0;
+            const float4 ha = *reinterpret_cast<const float4*>(hp);
+            const float4 hb = *reinterpret_cast<const float4*>(hp + 4);
+            const float h[8] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
+            std::uint32_t packed[4];
+            float rf[8];
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const __nv_bfloat16 lo = __float2bfloat16_rn(v[s][i] * rs[s] * h[i]);
+                const __nv_bfloat16 hi = __float2bfloat16_rn(v[s][i + 1] * rs[s] * h[i + 1]);
+                rf[i]                  = __bfloat162float(lo);
+                rf[i + 1]              = __bfloat162float(hi);
+                packed[i / 2] = static_cast<std::uint32_t>(__bfloat16_as_ushort(lo)) |
+                                (static_cast<std::uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+            }
+            *reinterpret_cast<uint4*>(xnt + s * kHidden) =
+                make_uint4(packed[0], packed[1], packed[2], packed[3]);
+#pragma unroll
+            for (int r = 0; r < kStreams; ++r) {
+                const uint4 w = *reinterpret_cast<const uint4*>(
+                    next.inject + static_cast<std::size_t>(r) * kWidth + s * kHidden + d0);
+                const float wf[8] = {bf_lo(w.x), bf_hi(w.x), bf_lo(w.y), bf_hi(w.y),
+                                     bf_lo(w.z), bf_hi(w.z), bf_lo(w.w), bf_hi(w.w)};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dot[r] = fmaf(wf[i], rf[i], dot[r]);
+            }
+        }
+        const float4 total = combine_block_sum4(make_float4(dot[0], dot[1], dot[2], dot[3]), scratch);
+        if (tid == 0) {
+            auto sig2 = [](float z) { return 2.f / (1.f + expf(-z)); };
+            *reinterpret_cast<float4*>(next.inj_out + static_cast<std::size_t>(t) * kStreams) =
+                make_float4(sig2(total.x * 0.25f), sig2(total.y * 0.25f),
+                            sig2(total.z * 0.25f), sig2(total.w * 0.25f));
+        }
     }
 }
 
@@ -929,7 +1034,8 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream) {
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 const MoeNextGrNorm* next_gr) {
     if (T <= 0) return;
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
@@ -996,8 +1102,13 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         launch_wgemm<Mode::Down, kInter, 32>(dn_args, (kHidden / TN) * max_tiles, stream);
     }
 
-    prefill_combine_gr_kernel<<<T, kHidden / 4, 0, stream>>>(
-        reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X);
+    if (next_gr != nullptr) {
+        prefill_combine_gr_kernel<true><<<T, kHidden / 8, 0, stream>>>(
+            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, X, *next_gr);
+    } else {
+        prefill_combine_gr_kernel<false><<<T, kHidden / 8, 0, stream>>>(
+            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, X, MoeNextGrNorm{});
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

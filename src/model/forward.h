@@ -100,7 +100,8 @@ public:
 
     void embed(const StepIo& io, cudaStream_t s);
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
-               bool capture_dflash = true);
+               bool capture_dflash = true, bool skip_attn_gr_norm = false,
+               const GrWeights* next_attn_gr = nullptr);
     // Runs all 40 decoder layers, looping [core_start, core_end) with cross-pass bridges when
     // ctx_.loop is loaded (and executing the exact linear 0..39 loop with zero overhead when off).
     void all_layers(const StepIo& io, cudaStream_t s,
@@ -139,12 +140,14 @@ private:
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s);
-    void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s);
+    void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
+                 bool skip_norm = false);
     void ple(const StepIo& io, cudaStream_t s);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
-    void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s);
+    void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
+             const GrWeights* next_attn_gr = nullptr);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);

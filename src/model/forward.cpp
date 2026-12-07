@@ -116,9 +116,14 @@ void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
     dense(ws.Xn, T, down, k::linear_silu_quarter(ws.r), s);
 }
 
-void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s) {
+void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
+                      bool skip_norm) {
     Workspace& ws = *ctx_.ws;
-    gr_front(X, T, w.hc_norm.data, w.inject.data, w.down, s);
+    if (skip_norm) {
+        dense(ws.Xn, T, w.down, k::linear_silu_quarter(ws.r), s);
+    } else {
+        gr_front(X, T, w.hc_norm.data, w.inject.data, w.down, s);
+    }
     dense(ws.r, T, w.up, k::linear_gr_mix(ws.mix, ws.Xn), s);
 }
 
@@ -279,7 +284,8 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     }
 }
 
-void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s) {
+void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
+                  const GrWeights* next_attn_gr) {
     Workspace& ws = *ctx_.ws;
     const int32_t T = io.T;
     const bool mtp = l < 0;
@@ -303,8 +309,17 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         }
         dense(ws.shared_h, T, w.shared_down,
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride), s);
+        k::MoeNextGrNorm next{};
+        const k::MoeNextGrNorm* next_ptr = nullptr;
+        if (next_attn_gr != nullptr && !ablate_mlp) {
+            next.hc_norm = next_attn_gr->hc_norm.data;
+            next.inject  = next_attn_gr->inject.data;
+            next.Xn      = ws.Xn;
+            next.inj_out = ws.inj;
+            next_ptr     = &next;
+        }
         k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj, target_X,
-                       ws.moe_prefill, s);
+                       ws.moe_prefill, s, next_ptr);
     } else {
         const cudaStream_t aux    = fork_aux(io, s);
         const cudaStream_t shared = aux ? aux : s;
@@ -329,11 +344,11 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
 }
 
 void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
-                    bool capture_dflash) {
+                    bool capture_dflash, bool skip_attn_gr_norm, const GrWeights* next_attn_gr) {
     Workspace& ws       = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
     if (l == dims::kPleLayer && loop_pass == 0) ple(io, s);
-    gr_read(L.attn_gr, ws.X, io.T, s);
+    gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm);
     if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
         const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
         if (tap_slot >= 0) {
@@ -355,7 +370,7 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
         check(cudaStreamSynchronize(s), "gr_read_hook mlp");
         gr_read_hook_(l, 1, io.T);
     }
-    moe(L.moe, l, ws.X, io, s);
+    moe(L.moe, l, ws.X, io, s, next_attn_gr);
 }
 
 void Forward::apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s) {
@@ -387,8 +402,18 @@ void Forward::apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx,
 void Forward::all_layers(const StepIo& io, cudaStream_t s,
                          const std::function<void(int32_t)>& after_layer) {
     if (!ctx_.loop || !ctx_.loop->loaded()) {
+        bool have_attn_norm = false;
         for (int32_t l = 0; l < dims::kLayers; ++l) {
-            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true);
+            const bool ablate_mlp =
+                ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
+                ((ctx_.ablation->mlp_mask >> l) & 1ull);
+            const bool fuse_next =
+                io.pass == Pass::Prefill && !after_layer && !gr_read_hook_ && !ablate_mlp &&
+                io.T > k::kGrNormDownMaxTokens && (l + 1 < dims::kLayers) &&
+                (l + 1 != dims::kPleLayer);
+            const GrWeights* next_gr = fuse_next ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
+            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr);
+            have_attn_norm = fuse_next;
             if (after_layer) after_layer(l);
         }
         return;
