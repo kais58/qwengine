@@ -547,6 +547,11 @@ Engine::Impl::~Impl() {
         if (current) current->cancelled.store(true);
     }
     cv.notify_all();
+    // On Rank > 0, the worker thread may be blocked inside recv_control() waiting for the next
+    // StepPlan from Rank 0. Shutdown the OOB socket so direct SIGTERM on Rank 1 exits cleanly.
+    if (options.tp_size > 1 && options.tp_rank > 0 && rt_ != nullptr && rt_->comm() != nullptr) {
+        rt_->comm()->abort_control();
+    }
     if (worker_.joinable()) worker_.join();
 }
 
@@ -635,7 +640,9 @@ void Engine::Impl::start_runtime() {
         } else if (large_mem) {
             std::int32_t auto_pages = 32768;
             if (options.tp_size > 1) {
-                auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 32768 : 49152;
+                // TP=2 on 2x128 GB Spark: 77,824 K8V8 pages = 4,980,736 tokens (~4.75x 1M context)
+                // while preserving ~39-40 GiB MemAvailable per Spark (>= 25 GiB safety floor).
+                auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 32768 : 77824;
             } else {
                 auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 24576 : 32768;
             }
@@ -647,7 +654,7 @@ void Engine::Impl::start_runtime() {
         if (options.gdn_checkpoint_slots > 0) {
             ro.gdn_ckpt_slots = static_cast<std::int32_t>(options.gdn_checkpoint_slots);
         } else if (options.tp_size > 1) {
-            ro.gdn_ckpt_slots = 1536;
+            ro.gdn_ckpt_slots = 2048;
         } else if (large_mem) {
             ro.gdn_ckpt_slots = 512;
         } else {

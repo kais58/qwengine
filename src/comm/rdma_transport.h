@@ -91,6 +91,9 @@ public:
     void recv_control(void* data, std::size_t bytes);
     void barrier();
 
+    // Thread-safe wakeup for a peer blocked in recv_control() during SIGTERM shutdown.
+    void abort_control() noexcept;
+
     // Idempotent shutdown (invoked automatically by destructor).
     void shutdown() noexcept;
 

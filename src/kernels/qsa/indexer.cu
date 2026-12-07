@@ -945,7 +945,7 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
             const auto* q_ptr = static_cast<const __nv_bfloat16*>(
                 q_idx + static_cast<std::int64_t>(begin) * qsa::kIdxHeads * qsa::kIdxDim);
             if (chunk <= kScoreTokensSmall) {
-                const int tiles_per_cta = 2;
+                const int tiles_per_cta = total_tiles > 2048 ? 4 : 2;
                 const dim3 grid(
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                     static_cast<unsigned>((chunk + kScoreTokensSmall - 1) / kScoreTokensSmall));
@@ -1019,7 +1019,8 @@ void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16*
             const auto* q_ptr = static_cast<const __nv_bfloat16*>(
                 q_idx + static_cast<std::int64_t>(tok_begin) * qsa::kIdxHeads * qsa::kIdxDim);
             const int sub_chunks_per_seq = (T_per_seq + kScoreTokensSmall - 1) / kScoreTokensSmall;
-            const int tiles_per_cta      = 2;
+            const int tiles_per_cta =
+                (b_chunk >= 8 && total_tiles > 1024) ? 16 : (total_tiles > 2048 ? 4 : 2);
             const dim3 grid(
                 static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                 static_cast<unsigned>(b_chunk * sub_chunks_per_seq));

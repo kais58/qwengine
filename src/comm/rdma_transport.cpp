@@ -498,6 +498,7 @@ struct RdmaTransport::Impl {
     bool is_shutdown       = false;
 
     int peer_fd = -1;
+    std::atomic<int> peer_fd_atomic{-1};
     RailContext rail_a{};
     RailContext rail_b{};
 
@@ -717,6 +718,7 @@ struct RdmaTransport::Impl {
         } else {
             peer_fd = open_oob_client(config.master_addr, config.master_port);
         }
+        peer_fd_atomic.store(peer_fd, std::memory_order_release);
 
         // 4. Exchange RDMA handshake metadata.
         HandshakeMsg local_msg{};
@@ -819,6 +821,8 @@ struct RdmaTransport::Impl {
         if (proxy_thread.joinable()) { proxy_thread.join(); }
 
         if (peer_fd >= 0) {
+            peer_fd_atomic.store(-1, std::memory_order_release);
+            ::shutdown(peer_fd, SHUT_RDWR);
             ::close(peer_fd);
             peer_fd = -1;
         }
@@ -964,6 +968,13 @@ void RdmaTransport::recv_control(void* data, std::size_t bytes) {
 }
 
 void RdmaTransport::barrier() { impl_->oob_barrier(); }
+
+void RdmaTransport::abort_control() noexcept {
+    if (!impl_) { return; }
+    impl_->stop_flag.store(true, std::memory_order_release);
+    const int fd = impl_->peer_fd_atomic.load(std::memory_order_acquire);
+    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
+}
 
 void RdmaTransport::shutdown() noexcept {
     if (impl_) { impl_->shutdown_all(); }
