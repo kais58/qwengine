@@ -793,35 +793,57 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         if (ks + kFp4Stages < KS) { stage_tile(stage, ks + kFp4Stages); }
     }
 
-    if (!m_valid) return;
-    const float f0 = __ldg(g.factors0 + e);
-    const float f1 = MODE == Mode::Up ? __ldg(g.factors1 + e) : f0;
+    // Stage bf16 outputs through dead input SMEM so Up (64 cols -> 8 uint4/row) and Down
+    // (128 cols -> 16 uint4/row) emit coalesced 16-byte cacheline stores instead of 2B/4B stores.
+    constexpr int kOutCols = (MODE == Mode::Up) ? (kFp4TN / 2) : kFp4TN;  // 64 or 128 bf16/row
+    static_assert(kFp4TM * kOutCols * sizeof(std::uint16_t) <= kFp4Smem, "epilogue fits in SMEM");
+    auto* out_smem = reinterpret_cast<std::uint16_t*>(smem);
+
+    if (m_valid) {
+        const float f0 = __ldg(g.factors0 + e);
+        const float f1 = MODE == Mode::Up ? __ldg(g.factors1 + e) : f0;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+        for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int row = wm_base + mt * 16 + mg + half * 8;
-            if (row >= n) continue;
-            const int a_idx  = (MODE == Mode::Up) ? g.w.pair_token[pb + row] : (pb + row);
-            const float s2   = __ldg(g.a_s2 + a_idx);
-            const float sc0  = f0 * s2;
-            const float sc1  = f1 * s2;
-            const int dst_dn = (MODE == Mode::Down) ? g.w.pair_dst[pb + row] : 0;
+            for (int half = 0; half < 2; ++half) {
+                const int row = wm_base + mt * 16 + mg + half * 8;
+                if (row >= n) continue;
+                const int a_idx = (MODE == Mode::Up) ? g.w.pair_token[pb + row] : (pb + row);
+                const float s2  = __ldg(g.a_s2 + a_idx);
+                const float sc0 = f0 * s2;
+                const float sc1 = f1 * s2;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int cl   = wn_base + nt * 8 + mc * 2;
-                const float c0 = acc[mt][nt][2 * half] * sc0;
-                const float c1 = acc[mt][nt][2 * half + 1] * sc1;
-                if constexpr (MODE == Mode::Up) {
-                    const float v = (c0 / (1.f + expf(-c0))) * c1;
-                    g.out[static_cast<std::size_t>(pb + row) * kInter + (n0 + cl) / 2] =
-                        f2bf_bits(v);
-                } else {
-                    *reinterpret_cast<std::uint32_t*>(
-                        g.out + static_cast<std::size_t>(dst_dn) * kHidden + n0 + cl) =
-                        pack_bf16x2(c0, c1);
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int cl   = wn_base + nt * 8 + mc * 2;
+                    const float c0 = acc[mt][nt][2 * half] * sc0;
+                    const float c1 = acc[mt][nt][2 * half + 1] * sc1;
+                    if constexpr (MODE == Mode::Up) {
+                        const float v = (c0 / (1.f + expf(-c0))) * c1;
+                        out_smem[row * kOutCols + (cl >> 1)] = f2bf_bits(v);
+                    } else {
+                        *reinterpret_cast<std::uint32_t*>(out_smem + row * kOutCols + cl) =
+                            pack_bf16x2(c0, c1);
+                    }
                 }
             }
+        }
+    }
+    __syncthreads();
+    constexpr int kVecsPerRow = kOutCols / 8;  // 8 (Up) or 16 (Down) uint4 vectors per row
+    constexpr int kTotalVecs  = kFp4TM * kVecsPerRow;
+#pragma unroll
+    for (int idx = tid; idx < kTotalVecs; idx += 256) {
+        const int row = idx / kVecsPerRow;
+        if (row >= n) continue;
+        const int vec = idx - row * kVecsPerRow;
+        const uint4 v = reinterpret_cast<const uint4*>(out_smem + row * kOutCols)[vec];
+        if constexpr (MODE == Mode::Up) {
+            *reinterpret_cast<uint4*>(
+                g.out + static_cast<std::size_t>(pb + row) * kInter + (n0 >> 1) + vec * 8) = v;
+        } else {
+            const int dst_dn = g.w.pair_dst[pb + row];
+            *reinterpret_cast<uint4*>(
+                g.out + static_cast<std::size_t>(dst_dn) * kHidden + n0 + vec * 8) = v;
         }
     }
 }
