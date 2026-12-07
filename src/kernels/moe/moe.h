@@ -76,7 +76,8 @@ struct MoePrefillWorkspace {
     std::int32_t* pair_token = nullptr;  // [T * 8]
     std::int32_t* pair_dst   = nullptr;  // [T * 8]
     __nv_bfloat16* act       = nullptr;  // [T * 8][512]
-    __nv_bfloat16* down      = nullptr;  // [T * 8][2048]
+    __nv_bfloat16* down      = nullptr;
+    std::uint8_t* fp4_buf = nullptr;  // dynamic NVFP4 activation scratch  // [T * 8][2048]
 };
 
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
