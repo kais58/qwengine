@@ -829,7 +829,7 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     const int warp    = thread >> 5;
     const int lane    = thread & 31;
     const int kv_head = static_cast<int>(blockIdx.y);
-    const int t0      = static_cast<int>(blockIdx.z) * 2;
+    const int t0      = static_cast<int>(blockIdx.x) * 2;
     const int t1      = t0 + 1;
     const bool has_t1 = t1 < tokens;
     const int g       = lane >> 2;
@@ -1300,7 +1300,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                               static_cast<const float*>(part_ml), splits, qkv, out));
     } else if constexpr (kHalfGroup && Format != QsaKvFormat::BF16) {
         if (tokens >= 2) {
-            const dim3 pair_grid(1u, qsa::kKvHeads, static_cast<unsigned>((tokens + 1) / 2));
+            const dim3 pair_grid(static_cast<unsigned>((tokens + 1) / 2), qsa::kKvHeads, 1u);
             qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
                                                 (Format == QsaKvFormat::K8V8 ? PairSharedLayout::bytes_k8v8 : PairSharedLayout::bytes), stream>>>(
                 planes, q, qkv, positions, selected, counts, tokens, out);
