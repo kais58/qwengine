@@ -432,7 +432,18 @@ __global__ void tp2_copy_rx_u64_cv_kernel(const std::uint64_t* __restrict__ rx,
 // Fused BF16 AllReduce + 4-stream GR residual write (H = 2048, 4 streams).
 // ---------------------------------------------------------------------------
 constexpr std::size_t kGrHidden      = 2048;
-constexpr std::size_t kGrVecsPerRow  = kGrHidden / 8;  // 256 uint4 (8 BF16) per token
+constexpr int kGrStreams             = 4;
+constexpr std::size_t kGrWidth       = kGrHidden * kGrStreams;  // 8192
+constexpr std::size_t kGrVecsPerRow  = kGrHidden / 8;           // 256 uint4 (8 BF16) per token
+constexpr float kGrRmsEps            = 1e-6f;
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
 
 __device__ __forceinline__ void gr_accum_vec8(const uint4& a, const uint4& b,
                                               const float* __restrict__ inj,
@@ -542,6 +553,189 @@ __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
             X[(t * 4u + static_cast<std::size_t>(s)) * kGrHidden + d] += inj[t * 4u + s] * y;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fused BF16 AllReduce sum + 4-stream GR residual write + next-layer gr_norm.
+// Grid: T CTAs (1 CTA per token), Block: 256 threads (8 warps, 8 contiguous dims/thread).
+// Matches kernels/gr/gr.cu::gr_norm_kernel math & warp-reduction order bit-for-bit.
+// Note: `inj` and `inj_out` are NOT __restrict__ because callers may alias inj_out == inj.
+// ---------------------------------------------------------------------------
+template <bool Inject, bool Tp2>
+__global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
+    const __nv_bfloat16* __restrict__ tx,
+    const __nv_bfloat16* __restrict__ rx,
+    const float* inj,
+    float* __restrict__ X,
+    const float* __restrict__ hc_norm,
+    const __nv_bfloat16* __restrict__ inject,
+    __nv_bfloat16* __restrict__ Xn,
+    float* inj_out) {
+    constexpr int kWarps = kBulkThreads / 32;  // 8
+    __shared__ float s_sq[kGrStreams][kWarps];
+    __shared__ float4 s_dot[Inject ? kWarps : 1];
+
+    const std::size_t t   = static_cast<std::size_t>(blockIdx.x);
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid & 31;
+    const int warp        = tid >> 5;
+    const std::size_t d0  = static_cast<std::size_t>(tid) * 8u;
+    const std::size_t vec = t * kGrVecsPerRow + static_cast<std::size_t>(tid);
+
+    float y[8];
+    if constexpr (Tp2) {
+        const uint4 tx4 = reinterpret_cast<const uint4*>(tx)[vec];
+        const uint4 rx4 = ld_cv_u4(reinterpret_cast<const uint4*>(rx) + vec);
+        const float2 f0 = add_bf16x2_to_f32(tx4.x, rx4.x);
+        const float2 f1 = add_bf16x2_to_f32(tx4.y, rx4.y);
+        const float2 f2 = add_bf16x2_to_f32(tx4.z, rx4.z);
+        const float2 f3 = add_bf16x2_to_f32(tx4.w, rx4.w);
+        y[0] = f0.x;
+        y[1] = f0.y;
+        y[2] = f1.x;
+        y[3] = f1.y;
+        y[4] = f2.x;
+        y[5] = f2.y;
+        y[6] = f3.x;
+        y[7] = f3.y;
+    } else {
+        (void)rx;
+        if (is_16b_aligned(tx)) {
+            const uint4 p4  = reinterpret_cast<const uint4*>(tx)[vec];
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p4.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p4.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p4.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p4.w));
+            y[0] = f0.x;
+            y[1] = f0.y;
+            y[2] = f1.x;
+            y[3] = f1.y;
+            y[4] = f2.x;
+            y[5] = f2.y;
+            y[6] = f3.x;
+            y[7] = f3.y;
+        } else {
+            const __nv_bfloat16* p = tx + t * kGrHidden + d0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) y[i] = __bfloat162float(p[i]);
+        }
+    }
+
+    const float4 inj4 = reinterpret_cast<const float4*>(inj)[t];
+    const float w[4]  = {inj4.x, inj4.y, inj4.z, inj4.w};
+
+    float* xt                        = X + t * kGrWidth;
+    __nv_bfloat16* xnt               = Xn + t * kGrWidth;
+    [[maybe_unused]] float dot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+    for (int s = 0; s < kGrStreams; ++s) {
+        const std::size_t soff = static_cast<std::size_t>(s) * kGrHidden + d0;
+        auto* x4               = reinterpret_cast<float4*>(xt + soff);
+        const float4 cur0      = x4[0];
+        const float4 cur1      = x4[1];
+        const float ws         = w[s];
+
+        float xn_v[8];
+        xn_v[0] = fmaf(ws, y[0], cur0.x);
+        xn_v[1] = fmaf(ws, y[1], cur0.y);
+        xn_v[2] = fmaf(ws, y[2], cur0.z);
+        xn_v[3] = fmaf(ws, y[3], cur0.w);
+        xn_v[4] = fmaf(ws, y[4], cur1.x);
+        xn_v[5] = fmaf(ws, y[5], cur1.y);
+        xn_v[6] = fmaf(ws, y[6], cur1.z);
+        xn_v[7] = fmaf(ws, y[7], cur1.w);
+
+        x4[0] = make_float4(xn_v[0], xn_v[1], xn_v[2], xn_v[3]);
+        x4[1] = make_float4(xn_v[4], xn_v[5], xn_v[6], xn_v[7]);
+
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sq = fmaf(xn_v[i], xn_v[i], sq);
+        sq = warp_sum_f32(sq);
+        if (lane == 0) s_sq[s][warp] = sq;
+        __syncthreads();
+
+        float total_sq = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < kWarps; ++ww) total_sq += s_sq[s][ww];
+        const float inv_rms =
+            rsqrtf(total_sq * (1.0f / static_cast<float>(kGrHidden)) + kGrRmsEps);
+
+        const auto* h4   = reinterpret_cast<const float4*>(hc_norm + soff);
+        const float4 ha  = h4[0];
+        const float4 hb  = h4[1];
+        const float h[8] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
+
+        std::uint32_t packed[4];
+        [[maybe_unused]] float rounded[8];
+#pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const __nv_bfloat16 lo = __float2bfloat16_rn(xn_v[i] * inv_rms * h[i]);
+            const __nv_bfloat16 hi = __float2bfloat16_rn(xn_v[i + 1] * inv_rms * h[i + 1]);
+            if constexpr (Inject) {
+                rounded[i]     = __bfloat162float(lo);
+                rounded[i + 1] = __bfloat162float(hi);
+            }
+            packed[i / 2] = static_cast<std::uint32_t>(__bfloat16_as_ushort(lo)) |
+                            (static_cast<std::uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+        }
+        *reinterpret_cast<uint4*>(xnt + soff) =
+            make_uint4(packed[0], packed[1], packed[2], packed[3]);
+
+        if constexpr (Inject) {
+#pragma unroll
+            for (int r = 0; r < kGrStreams; ++r) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(
+                    inject + static_cast<std::size_t>(r) * kGrWidth + soff);
+                const float2 w0 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iw.x));
+                const float2 w1 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iw.y));
+                const float2 w2 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iw.z));
+                const float2 w3 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iw.w));
+                const float wf[8] = {w0.x, w0.y, w1.x, w1.y, w2.x, w2.y, w3.x, w3.y};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dot[r] = fmaf(wf[i], rounded[i], dot[r]);
+            }
+        }
+    }
+
+    if constexpr (Inject) {
+        const float d0_w = warp_sum_f32(dot[0]);
+        const float d1_w = warp_sum_f32(dot[1]);
+        const float d2_w = warp_sum_f32(dot[2]);
+        const float d3_w = warp_sum_f32(dot[3]);
+        if (lane == 0) s_dot[warp] = make_float4(d0_w, d1_w, d2_w, d3_w);
+        __syncthreads();
+
+        if (tid == 0) {
+            float4 total = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int ww = 0; ww < kWarps; ++ww) {
+                const float4 p = s_dot[ww];
+                total.x += p.x;
+                total.y += p.y;
+                total.z += p.z;
+                total.w += p.w;
+            }
+            reinterpret_cast<float4*>(inj_out)[t] = make_float4(
+                2.0f / (1.0f + expf(-total.x * 0.25f)),
+                2.0f / (1.0f + expf(-total.y * 0.25f)),
+                2.0f / (1.0f + expf(-total.z * 0.25f)),
+                2.0f / (1.0f + expf(-total.w * 0.25f)));
+        }
+    } else {
+        (void)s_dot;
+        (void)inject;
+        (void)inj_out;
+    }
+}
+
+bool is_16b_aligned_host(const void* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u;
 }
 
 int bulk_grid_size(std::size_t work_items) {
@@ -729,6 +923,70 @@ void launch_tp2_allreduce_gr_write(cudaStream_t stream,
         tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
             handle, slot, static_cast<std::uint32_t>(bytes));
         tp2_reduce_gr_write_kernel<<<grid, kBulkThreads, 0, stream>>>(tx, rx, inj, X, T);
+    }
+}
+
+void launch_tp2_allreduce_gr_write_norm(cudaStream_t stream,
+                                        const DeviceCommHandle& handle,
+                                        std::uint32_t slot,
+                                        const __nv_bfloat16* partial_in,
+                                        const float* inj,
+                                        float* X,
+                                        std::int32_t T,
+                                        const GrNormNextParams& next_norm) {
+    if (T <= 0) { return; }
+
+    if (partial_in == nullptr || inj == nullptr || X == nullptr ||
+        next_norm.hc_norm == nullptr || next_norm.Xn == nullptr ||
+        (next_norm.inject != nullptr && next_norm.inj_out == nullptr)) {
+        throw std::invalid_argument("launch_tp2_allreduce_gr_write_norm: null pointer");
+    }
+    if (!is_16b_aligned_host(inj) || !is_16b_aligned_host(X) ||
+        !is_16b_aligned_host(next_norm.hc_norm) || !is_16b_aligned_host(next_norm.Xn) ||
+        (next_norm.inject != nullptr &&
+         (!is_16b_aligned_host(next_norm.inject) || !is_16b_aligned_host(next_norm.inj_out)))) {
+        throw std::invalid_argument(
+            "launch_tp2_allreduce_gr_write_norm: pointers must be 16-byte aligned");
+    }
+
+    const bool has_inject = (next_norm.inject != nullptr);
+
+    if (handle.world_size <= 1) {
+        if (has_inject) {
+            tp2_sum_gr_write_norm_kernel<true, false><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                partial_in, nullptr, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn,
+                next_norm.inj_out);
+        } else {
+            tp2_sum_gr_write_norm_kernel<false, false><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                partial_in, nullptr, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr);
+        }
+        return;
+    }
+
+    const std::size_t num_elems = static_cast<std::size_t>(T) * kGrHidden;
+    const std::size_t bytes     = num_elems * sizeof(__nv_bfloat16);
+    validate_launch(handle, slot, bytes, X);
+    if (static_cast<const void*>(next_norm.Xn) == handle.tx_buf(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_allreduce_gr_write_norm: Xn must not alias handle.tx_buf(slot)");
+    }
+
+    const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
+    auto* tx             = handle.tx_buf_as<__nv_bfloat16>(slot);
+    auto* rx             = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+    if (!direct_tx) {
+        const int grid = bulk_grid_size(static_cast<std::size_t>(T) * kGrVecsPerRow);
+        tp2_copy_bf16_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, tx, num_elems);
+    }
+    tp2_signal_and_wait_kernel<<<1, 32, 0, stream>>>(
+        handle, slot, static_cast<std::uint32_t>(bytes));
+    if (has_inject) {
+        tp2_sum_gr_write_norm_kernel<true, true><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+            tx, rx, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn, next_norm.inj_out);
+    } else {
+        tp2_sum_gr_write_norm_kernel<false, true><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+            tx, rx, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr);
     }
 }
 

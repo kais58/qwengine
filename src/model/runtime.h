@@ -113,6 +113,16 @@ struct EncodedVisionBatch {
     std::vector<int32_t> token_positions;   // host prompt token positions, ascending
 };
 
+struct PackedPrefillRequest {
+    int32_t active_slot = -1;
+    std::span<const int32_t> tokens;
+    int32_t start_pos = 0;
+    io::NgramHistory history{};
+    kernels::SamplingConfig sampling{};
+    uint64_t seed = 0;
+    bool enable_dflash = false;
+};
+
 struct PrefillHooks {
     std::function<void(int32_t layer, int32_t pos0, int32_t T)> after_layer;
     std::function<void(int32_t pos0, int32_t rows, const float* logits)> on_logits;
@@ -195,6 +205,13 @@ public:
                              bool compute_last_logits, const kernels::SamplingConfig* sample_cfg,
                              uint64_t seed, int32_t* first_token_out,
                              const VisionChunkInput* vision = nullptr);
+
+    // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
+    // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
+    // materializes DFlash2 context KV if loaded, advances device PLE history for every active slot,
+    // and computes last-token logits + sampled first generated token for all K requests in one shot.
+    void prefill_packed_batch(std::span<const PackedPrefillRequest> reqs,
+                              std::span<int32_t> first_tokens_out);
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();

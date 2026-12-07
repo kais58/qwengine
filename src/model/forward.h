@@ -84,6 +84,26 @@ struct BatchStepIo {
     bool capture_dflash            = false;    // capture 5 target taps for batched DFlash2
 };
 
+struct PackedPrefillSeq {
+    int32_t active_slot        = 0;
+    int32_t offset             = 0;  // start row in packed buffers [0 .. M_total)
+    int32_t length             = 0;  // T_k (>= 1)
+    int32_t start_pos          = 0;  // logical start position of token 0 in this seq
+    int32_t ple_prev1          = dims::kEosToken;
+    int32_t ple_prev2          = dims::kEosToken;
+    const int32_t* block_table = nullptr;  // device [max_pages_per_seq]
+};
+
+struct PackedPrefillIo {
+    int32_t M_total              = 0;        // sum of seqs[k].length
+    const int32_t* tokens        = nullptr;  // device [M_total]
+    const int32_t* positions     = nullptr;  // device [M_total]
+    const uint8_t* ple_rows      = nullptr;  // host-mapped [M_total][2048] if PLE not in VRAM
+    const PackedPrefillSeq* seqs = nullptr;
+    int32_t num_seqs             = 0;        // K (1..32)
+    bool capture_dflash          = false;    // capture 5 target taps when M_total <= dflash_max_ctx_rows
+};
+
 struct ForwardContext {
     const ModelWeights* weights      = nullptr;
     ModelState* state                = nullptr;
@@ -151,6 +171,13 @@ public:
     // Runs embed + all 40 layers + final_mixer + lm_head -> ws.logits [B*T][V_local].
     void batched_step(const BatchStepIo& bio, cudaStream_t s);
 
+    // Packed multi-request short prefill across K text-only sequences (M_total = sum(T_k)).
+    // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs.
+    void packed_prefill(const PackedPrefillIo& pio, cudaStream_t s);
+
+    // Packed DFlash2 context KV materialization across K variable-length sequences in pio.
+    void packed_dflash_context_materialize(const PackedPrefillIo& pio, cudaStream_t s);
+
     // Batched DFlash2 context KV materialization across B sequences (T_per_seq rows per seq).
     void batched_dflash_context_materialize(int32_t B, int32_t T_per_seq,
                                             const int32_t* active_slots, const int32_t* pos0_dev,
@@ -179,14 +206,17 @@ private:
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
                  bool skip_norm = false);
     void ple(const StepIo& io, cudaStream_t s);
-    void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
+    void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
+             const GrWeights* next_mlp_gr = nullptr);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
-             cudaStream_t s);
+             cudaStream_t s, const GrWeights* next_mlp_gr = nullptr);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
     void batched_ple(const BatchStepIo& bio, cudaStream_t s);
-    void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s);
-    void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s);
+    void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+                     const GrWeights* next_mlp_gr = nullptr);
+    void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+                     const GrWeights* next_mlp_gr = nullptr);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);

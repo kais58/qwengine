@@ -661,6 +661,18 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
                 res.first_generated_token = static_cast<TokenId>(100 + (tok_ctr++ % 10000));
             }
             sched.finish_prefill_chunk(res);
+        } else if (plan.kind == StepPlan::Kind::PrefillBatch) {
+            std::vector<PrefillChunkResult> pcrs;
+            pcrs.reserve(plan.prefill_batch.size());
+            for (const auto& pf : plan.prefill_batch) {
+                PrefillChunkResult res;
+                res.request_id = pf.request_id;
+                if (pf.is_final_chunk) {
+                    res.first_generated_token = static_cast<TokenId>(100 + (tok_ctr++ % 10000));
+                }
+                pcrs.push_back(std::move(res));
+            }
+            sched.finish_prefill_batch(pcrs);
         } else if (plan.kind == StepPlan::Kind::DecodeBatch) {
             std::vector<DecodeStepResult> dr;
             for (const auto& e : plan.decode_entries) {
@@ -746,23 +758,28 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
     }
 
     // Verify Short-Prompt Fast Admission (<= 256 tokens): while 7 decode streams are active,
-    // submit 6 short 64-token prompts -> ALL 6 must prefill IMMEDIATELY before any decode step!
+    // submit 6 short 64-token prompts -> ALL 6 must pack into ONE PrefillBatch immediately before
+    // any decode step!
     for (int i = 0; i < 6; ++i) {
         RequestSpec r;
         r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(900 + i), 64);
         r.max_new_tokens = 100;
         sched.submit_request(std::move(r));
     }
-    int fast_short_prefills = 0;
-    for (int i = 0; i < 6; ++i) {
+    {
         StepPlan plan = sched.next_step();
-        require(plan.kind == StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk,
-                "short prompt <= 256 tokens must fast-admit immediately before decode");
-        ++fast_short_prefills;
-        sched.finish_prefill_chunk(PrefillChunkResult{plan.prefill.request_id, 777});
+        require(plan.kind == StepPlan::Kind::PrefillBatch && plan.prefill_batch.size() == 6,
+                "6 short 64-token prompts must pack into ONE PrefillBatch immediately before decode");
+        std::vector<PrefillChunkResult> pcrs;
+        pcrs.reserve(plan.prefill_batch.size());
+        for (const auto& pf : plan.prefill_batch) {
+            require(pf.is_final_chunk, "packed short prompt must be final chunk");
+            pcrs.push_back(PrefillChunkResult{pf.request_id, 777});
+        }
+        sched.finish_prefill_batch(pcrs);
     }
-    require(fast_short_prefills == 6 && sched.decoding_count() == 13,
-            "all 6 short prompts joined decode batch immediately (total 13)");
+    require(sched.decoding_count() == 13,
+            "all 6 short prompts joined decode batch immediately in 1 step (total 13)");
 
     // Verify adaptive speculative width drop at high_batch_threshold (12) on the very next decode!
     bool observed_high_batch_width = false;
@@ -988,6 +1005,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         SchedulerConfig cfg;
         cfg.prefill_chunk_size = 256;
         cfg.checkpoint_interval = 256;
+        cfg.min_prompt_split_tokens = 256;
         cfg.default_spec_width = 4;
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
@@ -1205,6 +1223,145 @@ void test_7_step_plan_serialization_round_trip() {
                  "corruption guards)\n";
 }
 
+// ---- Test 8: Packed Multi-Request Short Prefill (24 short prompts -> 1 PrefillBatch + round-trip) ----
+void test_8_packed_short_prefill_batch() {
+    KvBlockAllocator kv(2048);
+    ActiveSlotPool active(32);
+    GdnCheckpointPool gdn(256);
+    DFlashTipCache tips(64);
+    RadixTree tree(kv, gdn, &tips, 1024);
+
+    SchedulerConfig cfg;
+    cfg.max_running = 32;
+    cfg.prefill_chunk_size = 2048;
+    cfg.checkpoint_interval = 1024;
+    cfg.default_spec_width = 8;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+    // 1. Submit 24 distinct short prompts (64..87 tokens, total ~1,812 <= 2048).
+    std::vector<std::uint64_t> ids;
+    ids.reserve(24);
+    for (int i = 0; i < 24; ++i) {
+        RequestSpec r;
+        r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(10000 + i),
+                                      static_cast<std::size_t>(64 + (i % 24)));
+        r.max_new_tokens = 16;
+        r.sampling = ResolvedSamplingParameters{
+            0.7F, 20, 0.95F, 0.0F, 0.0F, 0.0F, static_cast<std::uint64_t>(100 + i)};
+        ids.push_back(sched.submit_request(std::move(r)));
+    }
+
+    StepPlan batch_plan = sched.next_step();
+    require(batch_plan.kind == StepPlan::Kind::PrefillBatch,
+            "24 short prompts must pack into StepPlan::Kind::PrefillBatch");
+    require(batch_plan.prefill_batch.size() == 24,
+            "expected all 24 short prompts packed into 1 step, got " +
+                std::to_string(batch_plan.prefill_batch.size()));
+
+    // Verify bit-for-bit binary serialization round-trip of the 24-request PrefillBatch plan!
+    const auto bytes = batch_plan.serialize();
+    const StepPlan decoded = StepPlan::deserialize(bytes);
+    require(batch_plan == decoded, "PrefillBatch StepPlan mismatch after deserialize");
+    require(bytes == decoded.serialize(), "PrefillBatch re-serialized bytes not bit-identical");
+
+    std::vector<PrefillChunkResult> pcrs;
+    pcrs.reserve(24);
+    for (std::size_t i = 0; i < batch_plan.prefill_batch.size(); ++i) {
+        const auto& pf = batch_plan.prefill_batch[i];
+        require(pf.is_final_chunk && pf.reset_active_slot,
+                "each cold short prompt in PrefillBatch must be final + reset_active_slot");
+        pcrs.push_back(PrefillChunkResult{pf.request_id, static_cast<TokenId>(500 + i)});
+    }
+    sched.finish_prefill_batch(pcrs);
+    require(sched.decoding_count() == 24 && sched.prefilling_count() == 0,
+            "all 24 requests transitioned to decoding after 1 PrefillBatch step");
+
+    // Next step decodes all 24 streams together.
+    StepPlan dec_plan = sched.next_step();
+    require(dec_plan.kind == StepPlan::Kind::DecodeBatch && dec_plan.decode_entries.size() == 24,
+            "all 24 streams decode together");
+    std::vector<DecodeStepResult> dr;
+    for (const auto& e : dec_plan.decode_entries) {
+        dr.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, false});
+    }
+    (void)sched.finish_decode_step(dr);
+    require(sched.empty(), "all 24 completed on EOS");
+    (void)sched.take_completed();
+    sched.validate_invariants();
+
+    // 2. Verify multimodal and long (> 512) prompts stay on single-request PrefillChunk.
+    {
+        RequestSpec vis;
+        vis.prompt_tokens = make_tokens(20001, 64);
+        vis.page_vision_hashes = {0x123456789ABCDEF0ULL};
+        vis.has_vision = true;
+        vis.max_new_tokens = 2;
+        (void)sched.submit_request(std::move(vis));
+
+        RequestSpec short_txt;
+        short_txt.prompt_tokens = make_tokens(20002, 64);
+        short_txt.max_new_tokens = 2;
+        (void)sched.submit_request(std::move(short_txt));
+
+        StepPlan p1 = sched.next_step();
+        require(p1.kind == StepPlan::Kind::PrefillChunk,
+                "multimodal prompt must stay on PrefillChunk");
+        sched.finish_prefill_chunk(PrefillChunkResult{p1.prefill.request_id, dims::kEosToken});
+
+        StepPlan p2 = sched.next_step();
+        require(p2.kind == StepPlan::Kind::PrefillChunk,
+                "single remaining text prompt must use PrefillChunk");
+        sched.finish_prefill_chunk(PrefillChunkResult{p2.prefill.request_id, dims::kEosToken});
+        (void)sched.take_completed();
+    }
+    {
+        RequestSpec long1, long2;
+        long1.prompt_tokens = make_tokens(20003, 600);
+        long1.max_new_tokens = 2;
+        long2.prompt_tokens = make_tokens(20004, 600);
+        long2.max_new_tokens = 2;
+        (void)sched.submit_request(std::move(long1));
+        (void)sched.submit_request(std::move(long2));
+
+        StepPlan lp = sched.next_step();
+        require(lp.kind == StepPlan::Kind::PrefillChunk,
+                "prompts > 512 remaining tokens must stay on PrefillChunk");
+        sched.finish_prefill_chunk(PrefillChunkResult{
+            lp.prefill.request_id,
+            lp.prefill.is_final_chunk ? std::optional<TokenId>(dims::kEosToken) : std::nullopt});
+        while (!sched.empty()) {
+            StepPlan sp = sched.next_step();
+            if (sp.kind == StepPlan::Kind::PrefillChunk) {
+                sched.finish_prefill_chunk(PrefillChunkResult{
+                    sp.prefill.request_id,
+                    sp.prefill.is_final_chunk ? std::optional<TokenId>(dims::kEosToken)
+                                              : std::nullopt});
+            } else if (sp.kind == StepPlan::Kind::PrefillBatch) {
+                std::vector<PrefillChunkResult> r;
+                for (const auto& pf : sp.prefill_batch) {
+                    r.push_back(PrefillChunkResult{pf.request_id, dims::kEosToken});
+                }
+                sched.finish_prefill_batch(r);
+            } else if (sp.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> d;
+                for (const auto& e : sp.decode_entries) {
+                    d.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, false});
+                }
+                (void)sched.finish_decode_step(d);
+            }
+        }
+        (void)sched.take_completed();
+    }
+
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && tips.used_slots() == 0 &&
+                active.used_slots() == 0,
+            "zero leaks after PrefillBatch test");
+    std::cout << "  [PASS] Test 8: Packed short prefill batch (24 prompts -> 1 PrefillBatch, "
+                 "bit-exact round-trip, vision/long fallback, 0 leaks)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1217,6 +1374,7 @@ int main() {
     test_5_mixed_128k_prefill_and_6_decodes();
     test_6_cancellation_and_preemption_leak_check();
     test_7_step_plan_serialization_round_trip();
+    test_8_packed_short_prefill_batch();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

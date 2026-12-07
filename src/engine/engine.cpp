@@ -487,7 +487,8 @@ private:
                                 const io::NgramHistory* restore_history, cudaStream_t s);
     double execute_step_plan(const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
                              std::int32_t* first_token_out,
-                             std::vector<model::BatchDecodeOutput>* decode_outputs_out);
+                             std::vector<model::BatchDecodeOutput>* decode_outputs_out,
+                             std::vector<std::int32_t>* batch_first_tokens_out = nullptr);
     void publish_batched_stats(const cache::RadixTree& radix, const cache::Scheduler& scheduler);
     void process(RequestState& request);
     void publish_stats();
@@ -768,7 +769,8 @@ void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::Check
 double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
                                        const VisionChunkSideband* vision_sb,
                                        std::int32_t* first_token_out,
-                                       std::vector<model::BatchDecodeOutput>* decode_outputs_out) {
+                                       std::vector<model::BatchDecodeOutput>* decode_outputs_out,
+                                       std::vector<std::int32_t>* batch_first_tokens_out) {
     cudaStream_t s = rt_->stream();
     const auto t0  = Clock::now();
 
@@ -847,6 +849,68 @@ double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
             if (first_token_out != nullptr) *first_token_out = sampled_first;
         } else if (!plan.post_ops.empty()) {
             CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+    } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+        for (const auto& op : plan.pre_ops) {
+            io::NgramHistory hist = io::NgramHistory::start(eos_token_);
+            for (const auto& pf : plan.prefill_batch) {
+                if (pf.active_slot == op.active_slot) {
+                    hist = io::NgramHistory{pf.history_prev1, pf.history_prev2};
+                    break;
+                }
+            }
+            const std::array<cache::StepPlan::CheckpointOp, 1> single_op{op};
+            execute_checkpoint_ops(single_op, &hist, s);
+        }
+
+        std::vector<model::PackedPrefillRequest> preqs;
+        preqs.reserve(plan.prefill_batch.size());
+        for (const auto& pf : plan.prefill_batch) {
+            if (pf.reset_active_slot) {
+                rt_->state().clear_active_slot(pf.active_slot, s);
+                batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
+            }
+            if (!pf.block_table_delta.empty()) {
+                rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
+                                                static_cast<std::int32_t>(pf.block_table_offset),
+                                                s);
+            }
+            model::PackedPrefillRequest pr;
+            pr.active_slot   = pf.active_slot;
+            pr.tokens        = pf.tokens;
+            pr.start_pos     = static_cast<std::int32_t>(pf.start_pos);
+            pr.history       = io::NgramHistory{pf.history_prev1, pf.history_prev2};
+            pr.sampling      = to_sampling_config(pf.sampling);
+            pr.seed          = pr.sampling.seed;
+            pr.enable_dflash = pf.enable_dflash;
+            preqs.push_back(pr);
+        }
+
+        std::vector<std::int32_t> sampled_first(plan.prefill_batch.size(), 0);
+        rt_->prefill_packed_batch(preqs, sampled_first);
+        execute_checkpoint_ops(plan.post_ops, nullptr, s);
+
+        // Run immediate per-slot DFlash2 initial draft only for small batches (K <= 8); for
+        // large short-prompt batches (K > 8, e.g. c=24), skip 24 sequential draft+syncs on TTFT
+        // (B=9..24 uses spec=1 in default auto mode, and spec4_hi drafts all B in one batched
+        // launch on decode step 1!). Always note first_token when penalties are enabled.
+        const bool run_initial_draft = (plan.prefill_batch.size() <= 8u);
+        for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
+            const auto& pf = plan.prefill_batch[i];
+            const bool needs_penalty =
+                (pf.sampling.presence_penalty != 0.0f || pf.sampling.frequency_penalty != 0.0f);
+            if (pf.is_final_chunk && (run_initial_draft || needs_penalty || !rt_->has_dflash())) {
+                const kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
+                batch_runner_->draft_after_prefill(
+                    pf.active_slot, sampled_first[i],
+                    static_cast<std::int32_t>(pf.start_pos + pf.tokens.size()), sc, s);
+            }
+        }
+        if (!plan.post_ops.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        if (batch_first_tokens_out != nullptr) {
+            *batch_first_tokens_out = std::move(sampled_first);
         }
     } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
         execute_checkpoint_ops(plan.pre_ops, nullptr, s);
@@ -1132,6 +1196,7 @@ void Engine::Impl::run_batched_rank0() {
                 rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
             spec.enable_dflash = enable_spec;
             spec.rope_delta    = rq->prompt.mrope_delta;
+            spec.has_vision    = rq->prompt.has_vision();
 
             std::uint64_t req_id = 0;
             try {
@@ -1287,6 +1352,100 @@ void Engine::Impl::run_batched_rank0() {
                     }
                 }
                 scheduler.finish_prefill_chunk(pcr);
+                drain_completed();
+            } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+                for (const auto& pf : plan.prefill_batch) {
+                    auto& ctx = active_requests.at(pf.request_id);
+                    if (!ctx.started_prefill) {
+                        ctx.started_prefill             = true;
+                        ctx.t_begin                     = Clock::now();
+                        const std::uint32_t reused      = pf.start_pos;
+                        ctx.result.reused_prompt_tokens = reused;
+                        ++local_.requests;
+                        local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
+                        if (reused > 0) ++local_.snapshot_restores;
+                        if (!ctx.start_event_sent) {
+                            ctx.start_event_sent = true;
+                            if (ctx.rq->streaming()) {
+                                Event start;
+                                start.kind  = Event::Kind::Start;
+                                start.start = GenerationStart{ctx.rq->summary, reused};
+                                ctx.rq->push(std::move(start));
+                            }
+                            push_ctx_progress(ctx, reused);
+                        }
+                    }
+                }
+
+                std::vector<std::int32_t> batch_first_tokens;
+                const double secs =
+                    execute_step_plan(plan, nullptr, nullptr, nullptr, &batch_first_tokens);
+                local_.prefill_seconds += secs;
+
+                std::vector<cache::PrefillChunkResult> pcrs;
+                pcrs.reserve(plan.prefill_batch.size());
+                const auto t_first_now = Clock::now();
+
+                for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
+                    const auto& pf = plan.prefill_batch[i];
+                    auto& ctx      = active_requests.at(pf.request_id);
+                    ctx.prefill_accum_s += secs;
+                    local_.computed_prefill_tokens +=
+                        static_cast<std::uint64_t>(pf.tokens.size());
+
+                    const std::uint32_t end_pos =
+                        pf.start_pos + static_cast<std::uint32_t>(pf.tokens.size());
+                    if (end_pos <= ctx.rq->summary.prompt_tokens) {
+                        push_ctx_progress(ctx, end_pos);
+                    }
+
+                    cache::PrefillChunkResult pcr;
+                    pcr.request_id = pf.request_id;
+                    if (pf.is_final_chunk) {
+                        const std::int32_t first_token = batch_first_tokens[i];
+                        if (!ctx.first_token_sent) {
+                            ctx.t_first                            = t_first_now;
+                            ctx.first_token_sent                   = true;
+                            ctx.result.timings.prefill_seconds     = ctx.prefill_accum_s;
+                            ctx.result.timings.prompt_wall_seconds =
+                                seconds_between(ctx.t_begin, ctx.t_first);
+                            ctx.result.timings.first_token_seconds =
+                                ctx.rq->preparation.seconds +
+                                seconds_between(ctx.rq->submitted, ctx.t_first);
+                        }
+
+                        const std::uint32_t remaining =
+                            ctx.effective_max_tokens > ctx.generated.size()
+                                ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
+                                                             ctx.generated.size())
+                                : 0u;
+                        const TokenId tok_arr[1] = {first_token};
+                        const text::OutputDecision dec =
+                            ctx.session.preview_model(tok_arr, remaining, ctx.limit_reason);
+                        publish_ctx_output(ctx, ctx.session.commit_preview());
+                        if (dec.accepted_tokens > 0) {
+                            ctx.generated.push_back(first_token);
+                        }
+                        push_ctx_timing(ctx);
+
+                        if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
+                            const auto ctrl = ctx.session.pending_control_tokens();
+                            ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
+                            ctx.control_cursor = 0;
+                        }
+                        pcr.first_generated_token = first_token;
+                        pcr.finished              = dec.finished();
+                        pcr.finish_reason         = dec.finish_reason;
+                        if (dec.finished()) {
+                            ctx.decision_finished = true;
+                            ctx.final_reason      = dec.finish_reason;
+                        } else {
+                            pcr.next_max_spec_width = compute_next_spec_cap(ctx, end_pos);
+                        }
+                    }
+                    pcrs.push_back(std::move(pcr));
+                }
+                scheduler.finish_prefill_batch(pcrs);
                 drain_completed();
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 std::vector<model::BatchDecodeOutput> outputs;
@@ -1518,6 +1677,8 @@ void Engine::Impl::run_batched_rank1() {
                     vision_sb           = deserialize_vision_sideband(sb_bytes);
                 }
                 (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, nullptr, nullptr);
+            } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+                (void)execute_step_plan(plan, nullptr, nullptr, nullptr, nullptr);
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 (void)execute_step_plan(plan, nullptr, nullptr, nullptr);
                 const auto extra_bytes = recv_control_frame(comm);

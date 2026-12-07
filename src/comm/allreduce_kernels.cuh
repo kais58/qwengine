@@ -61,4 +61,25 @@ void launch_tp2_allreduce_gr_write(cudaStream_t stream,
                                    float* X,
                                    std::int32_t T);
 
+// Parameters for fusing the next layer's gr_norm into launch_tp2_allreduce_gr_write_norm.
+struct GrNormNextParams {
+    const float* hc_norm        = nullptr;  // [8192] effective (1+w)
+    const __nv_bfloat16* inject = nullptr;  // [4][8192] or null (final mixer)
+    __nv_bfloat16* Xn           = nullptr;  // [T][8192]
+    float* inj_out              = nullptr;  // [T][4] or null when inject == null (may alias inj)
+};
+
+// Fused TP=2 BF16 AllReduce + 4-stream GR residual write + next-layer gr_norm:
+// Eliminates the full DRAM re-read of FP32 X [T][4][2048] between AllReduce+GrWrite and gr_norm.
+// Bit-accurate with gr_norm (rms_eps = 1e-6f, BF16-rounded Xn used for inject dot products).
+// 100% CUDA-Graph-native. Supports both TP=2 and world_size <= 1.
+void launch_tp2_allreduce_gr_write_norm(cudaStream_t stream,
+                                        const DeviceCommHandle& handle,
+                                        std::uint32_t slot,
+                                        const __nv_bfloat16* partial_in,
+                                        const float* inj,
+                                        float* X,
+                                        std::int32_t T,
+                                        const GrNormNextParams& next_norm);
+
 } // namespace qwengine::comm

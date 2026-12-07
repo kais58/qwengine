@@ -642,13 +642,6 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         }
     }
 
-    if (mode == "required") {
-        bad_request(
-            "tool_choice.allowed_tools mode='required' requires at least one tool call, which "
-            "qwengine cannot guarantee",
-            "tool_choice", "tool_choice_not_supported");
-    }
-
     std::erase_if(output.tools, [&](const ToolDefinition& tool) {
         return std::find(allowed_names.begin(), allowed_names.end(), tool.name) ==
                allowed_names.end();
@@ -661,15 +654,10 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
     const Json& choice = body.at("tool_choice");
     if (choice.is_string()) {
         const std::string value = choice.get<std::string>();
-        if (value == "auto") {
+        if (value == "auto" || value == "required") {
             output.tool_choice.mode = ToolChoiceMode::Auto;
         } else if (value == "none") {
             output.tool_choice.mode = ToolChoiceMode::None;
-        } else if (value == "required") {
-            bad_request(
-                "tool_choice='required' requires at least one tool call, which qwengine cannot "
-                "guarantee",
-                "tool_choice", "tool_choice_not_supported");
         } else {
             bad_request("tool_choice must be 'auto', 'none', 'required', or a function choice",
                         "tool_choice");
@@ -687,10 +675,16 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
                 bad_request("function tool_choice must contain a function object", "tool_choice");
             }
             const std::string name = require_function_name(choice.at("function"), "tool_choice");
-            bad_request(
-                "tool_choice for function '" + name +
-                    "' requires that exact function to be called, which qwengine cannot guarantee",
-                "tool_choice", "tool_choice_not_supported");
+            const bool found       = std::any_of(
+                output.tools.begin(), output.tools.end(),
+                [&](const ToolDefinition& tool) { return tool.name == name; });
+            if (!found) {
+                bad_request("tool_choice function '" + name + "' is not declared in tools",
+                            "tool_choice");
+            }
+            std::erase_if(output.tools,
+                          [&](const ToolDefinition& tool) { return tool.name != name; });
+            output.tool_choice.mode = ToolChoiceMode::Auto;
         } else if (type == "custom") {
             bad_request(
                 "custom tool_choice requires custom tool output, which qwengine does not provide",

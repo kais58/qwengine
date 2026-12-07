@@ -196,8 +196,8 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
     w.shared_h = c.take<__nv_bfloat16>(T * std::size_t(dims::kSharedInter / tp));
     w.y_shared = c.take<float>(T * dims::kHidden);
     {
-        void* p = c.bytes(kernels::moe_decode_workspace_bytes());
-        if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
+        void* p = c.bytes(kernels::moe_decode_workspace_bytes(kernels::kMoeDecodeMaxTokens));
+        if (base) w.moe_decode = kernels::make_moe_decode_workspace(p, kernels::kMoeDecodeMaxTokens);
     }
     {
         void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));

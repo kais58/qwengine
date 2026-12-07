@@ -41,16 +41,21 @@ struct Nvfp4Experts {
 };
 
 // ------------------------------------------------------------------------------------- decode
-// Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
+// Decode/verify (1 <= M <= kMoeDecodeMaxTokens (24), CUDA-graph capturable, deterministic,
+// PDL-capable). M <= 8 uses the single-group fast path; 9..16 and 17..24 reuse each unique
+// expert's NVFP4 weights across 2 or 3 8-token groups without re-reading weights.
+
+inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
 
 struct MoeDecodeWorkspace {
-    std::int32_t* idx   = nullptr;  // [8][8]
-    float* wts          = nullptr;  // [8][8]
-    __nv_bfloat16* act  = nullptr;  // [8][8][512]
+    std::int32_t* idx   = nullptr;  // [max_m][8]
+    float* wts          = nullptr;  // [max_m][8]
+    __nv_bfloat16* act  = nullptr;  // [max_m][8][512]
 };
 
-std::size_t moe_decode_workspace_bytes();
-MoeDecodeWorkspace make_moe_decode_workspace(void* base);  // 256-byte aligned
+std::size_t moe_decode_workspace_bytes(std::int32_t max_m = kMoeDecodeMaxTokens);
+MoeDecodeWorkspace make_moe_decode_workspace(void* base,
+                                             std::int32_t max_m = kMoeDecodeMaxTokens);  // 256-byte aligned
 
 // Softmax + top-8 + renormalize over router_logits [M][router_ld] (router_ld = 257).
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,

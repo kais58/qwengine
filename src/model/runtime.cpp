@@ -20,13 +20,22 @@
 namespace qwengine::model {
 namespace {
 
-constexpr int32_t kDefaultDraftVocab = 32768;
+constexpr int32_t kDefaultDraftVocab    = 32768;
+constexpr int32_t kMaxPackedPrefillSeqs = 32;
 
 struct alignas(16) PrefillSampleScratch {
     kernels::SamplingConfig cfg;
     uint64_t step_counter;
     int32_t token_out;
     int32_t pad[3];
+};
+
+struct alignas(16) PrefillBatchSampleScratch {
+    kernels::SamplingConfig cfgs[kMaxPackedPrefillSeqs];
+    uint64_t seeds[kMaxPackedPrefillSeqs];
+    uint64_t step_counters[kMaxPackedPrefillSeqs];
+    int32_t last_positions[kMaxPackedPrefillSeqs];
+    int32_t tokens_out[kMaxPackedPrefillSeqs];
 };
 
 }  // namespace
@@ -257,7 +266,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
             CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
         }
-        prefill_sample_dev_ = DeviceBuffer(sizeof(PrefillSampleScratch));
+        prefill_sample_dev_ = DeviceBuffer(
+            std::max(sizeof(PrefillSampleScratch), sizeof(PrefillBatchSampleScratch)));
         prefill_sample_dev_.fill(0);
     } catch (const std::exception& e) {
         const std::string what = e.what();
@@ -744,6 +754,167 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                    cudaMemcpyDeviceToHost, stream_));
     }
 
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> reqs,
+                                        std::span<int32_t> first_tokens_out) {
+    if (reqs.empty()) return;
+    const int32_t K = static_cast<int32_t>(reqs.size());
+    if (K > kMaxPackedPrefillSeqs) {
+        throw std::invalid_argument("prefill_packed_batch: batch exceeds 32 sequences");
+    }
+    if (first_tokens_out.size() < reqs.size()) {
+        throw std::invalid_argument("prefill_packed_batch: first_tokens_out too small");
+    }
+
+    Workspace& w = ws();
+    if (K > w.options.logit_rows) {
+        throw std::invalid_argument("prefill_packed_batch: K exceeds workspace logit_rows");
+    }
+
+    int32_t M_total = 0;
+    for (int32_t i = 0; i < K; ++i) {
+        const auto& r = reqs[std::size_t(i)];
+        if (r.tokens.empty()) {
+            throw std::invalid_argument("prefill_packed_batch: empty token span");
+        }
+        const int32_t Tk = static_cast<int32_t>(r.tokens.size());
+        if (r.start_pos < 0 || r.start_pos + Tk > options_.max_context) {
+            throw std::length_error("prefill_packed_batch: sequence exceeds max_context");
+        }
+        M_total += Tk;
+    }
+    if (M_total > options_.prefill_chunk) {
+        throw std::invalid_argument("prefill_packed_batch: M_total exceeds prefill_chunk");
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    auto* stage            = static_cast<int32_t*>(input_staging_[0]->data());
+    int32_t* tok_stage     = stage;
+    int32_t* pos_stage     = tok_stage + M_total;
+    int32_t* hist_stage    = pos_stage + M_total;
+    uint8_t* ple_stage     = ple_in_vram() ? nullptr : static_cast<uint8_t*>(ple_buf_[0].data());
+    const std::size_t ple_row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
+
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+
+    std::array<PackedPrefillSeq, kMaxPackedPrefillSeqs> seqs{};
+    bool any_dflash = false;
+    int32_t offset  = 0;
+    for (int32_t i = 0; i < K; ++i) {
+        const auto& r    = reqs[std::size_t(i)];
+        const int32_t Tk = static_cast<int32_t>(r.tokens.size());
+        std::memcpy(tok_stage + offset, r.tokens.data(), sizeof(int32_t) * std::size_t(Tk));
+        for (int32_t t = 0; t < Tk; ++t) {
+            pos_stage[offset + t] = r.start_pos + t;
+        }
+        if (!ple_in_vram()) {
+            ple_store_->gather_tokens(r.tokens.data(), Tk, r.history,
+                                      ple_stage + std::size_t(offset) * ple_row_bytes);
+        }
+        const io::NgramHistory next_hist = r.history.advanced(r.tokens.data(), Tk, eos);
+        hist_stage[2 * i + 0]            = next_hist.prev1;
+        hist_stage[2 * i + 1]            = next_hist.prev2;
+
+        PackedPrefillSeq& s = seqs[std::size_t(i)];
+        s.active_slot       = r.active_slot;
+        s.offset            = offset;
+        s.length            = Tk;
+        s.start_pos         = r.start_pos;
+        s.ple_prev1         = r.history.prev1;
+        s.ple_prev2         = r.history.prev2;
+        s.block_table       = state_->block_table_slot(r.active_slot);
+        if (r.enable_dflash) any_dflash = true;
+        offset += Tk;
+    }
+
+    if (ple_in_vram()) {
+        ple_store_->note_lookups(static_cast<std::uint64_t>(M_total) * io::kNgramHeads);
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(w.tokens, tok_stage, sizeof(int32_t) * std::size_t(M_total),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(w.positions, pos_stage, sizeof(int32_t) * std::size_t(M_total),
+                               cudaMemcpyHostToDevice, stream_));
+
+    const bool do_dflash =
+        dflash_weights_.loaded() && any_dflash && (M_total <= w.dflash_max_ctx_rows);
+
+    PackedPrefillIo pio;
+    pio.M_total        = M_total;
+    pio.tokens         = w.tokens;
+    pio.positions      = w.positions;
+    pio.ple_rows       = ple_in_vram() ? nullptr : static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
+    pio.seqs           = seqs.data();
+    pio.num_seqs       = K;
+    pio.capture_dflash = do_dflash;
+
+    forward_->packed_prefill(pio, stream_);
+    if (do_dflash) {
+        forward_->packed_dflash_context_materialize(pio, stream_);
+    }
+
+    for (int32_t i = 0; i < K; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(seqs[std::size_t(i)].active_slot),
+                                   hist_stage + 2 * i, sizeof(int32_t) * 2u,
+                                   cudaMemcpyHostToDevice, stream_));
+    }
+
+    // Gather last-token residual rows for all K sequences contiguously into w.X_mtp[0..K).
+    const std::size_t row_bytes = std::size_t(dims::kStreamHidden) * sizeof(float);
+    for (int32_t i = 0; i < K; ++i) {
+        const auto& s         = seqs[std::size_t(i)];
+        const int32_t last_id = s.offset + s.length - 1;
+        CUDA_CHECK(cudaMemcpyAsync(w.X_mtp + std::size_t(i) * dims::kStreamHidden,
+                                   w.X + std::size_t(last_id) * dims::kStreamHidden, row_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    forward_->final_mixer(weights_.mixer(), w.X_mtp, K, w.mix, stream_);
+    forward_->lm_head(w.mix, K, w.logits, stream_);
+
+    PrefillBatchSampleScratch h_bs{};
+    for (int32_t i = 0; i < K; ++i) {
+        const auto& r             = reqs[std::size_t(i)];
+        const auto& s             = seqs[std::size_t(i)];
+        h_bs.cfgs[i]              = r.sampling;
+        h_bs.cfgs[i].token_counts = nullptr;
+        if (r.seed != 0) h_bs.cfgs[i].seed = r.seed;
+        h_bs.seeds[i]          = h_bs.cfgs[i].seed;
+        h_bs.step_counters[i]  = static_cast<uint64_t>(s.start_pos + s.length - 1);
+        h_bs.last_positions[i] = s.start_pos + s.length - 1;
+        h_bs.tokens_out[i]     = 0;
+    }
+
+    auto* d_bs = static_cast<PrefillBatchSampleScratch*>(prefill_sample_dev_.p);
+    CUDA_CHECK(cudaMemcpyAsync(d_bs, &h_bs, sizeof(h_bs), cudaMemcpyHostToDevice, stream_));
+
+    if (options_.tp_size > 1) {
+        const int32_t v_local = dims::kVocab / options_.tp_size;
+        const int32_t v_off   = options_.tp_rank * v_local;
+        constexpr int32_t kK  = 20;
+        kernels::head_local_topk_batched(w.logits, K, v_local, v_off, kK, d_bs->cfgs, nullptr,
+                                         w.local_topk, stream_);
+        comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
+                                       reinterpret_cast<const comm::TopKPair*>(w.local_topk),
+                                       reinterpret_cast<comm::TopKPair*>(w.peer_topk), K, kK);
+        kernels::head_sample_from_merged_topk_batched(
+            w.local_topk, w.peer_topk, K, kK, d_bs->cfgs, d_bs->seeds, d_bs->step_counters,
+            d_bs->tokens_out, nullptr, stream_);
+    } else {
+        for (int32_t i = 0; i < K; ++i) {
+            kernels::sample(w.logits + std::size_t(i) * dims::kVocab, 1, dims::kVocab,
+                            &d_bs->cfgs[i], &d_bs->last_positions[i],
+                            kernels::kSamplePurposePrefill, &d_bs->tokens_out[i], w.sample_ws,
+                            w.sample_ws_bytes, stream_);
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(first_tokens_out.data(), d_bs->tokens_out,
+                               sizeof(int32_t) * std::size_t(K), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 

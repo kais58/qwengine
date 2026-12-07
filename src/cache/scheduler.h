@@ -37,6 +37,7 @@ struct StepPlan {
         PrefillChunk = 1,
         DecodeBatch = 2,
         Shutdown = 3,
+        PrefillBatch = 4,
     };
 
     struct CheckpointOp {
@@ -100,6 +101,7 @@ struct StepPlan {
     std::vector<CheckpointOp> pre_ops;
     std::vector<CheckpointOp> post_ops;
     PrefillChunkPlan prefill;
+    std::vector<PrefillChunkPlan> prefill_batch;
     std::vector<DecodeEntry> decode_entries;
 
     [[nodiscard]] bool operator==(const StepPlan& other) const noexcept;
@@ -124,6 +126,7 @@ struct RequestSpec {
     bool allow_prefix_reuse = true;
     bool enable_dflash = true;
     std::int32_t rope_delta = 0;
+    bool has_vision = false;
 };
 
 struct PrefillChunkResult {
@@ -182,12 +185,16 @@ public:
     // the top of `next_step()` (or upon completion of its in-flight step). Returns true if found.
     bool cancel_request(std::uint64_t request_id);
 
-    // Produces the next Rank-0/Rank-1 executable StepPlan (Idle, PrefillChunk, or DecodeBatch).
+    // Produces the next Rank-0/Rank-1 executable StepPlan (Idle, PrefillChunk, PrefillBatch,
+    // or DecodeBatch).
     [[nodiscard]] StepPlan next_step();
 
     // Commits completed prefill chunk progress, aligned 64-tok Radix prefix segments + checkpoints,
     // and transitions final chunks into the decoding set.
     void finish_prefill_chunk(const PrefillChunkResult& result);
+
+    // Commits a completed packed multi-request short prefill batch (StepPlan::Kind::PrefillBatch).
+    void finish_prefill_batch(std::span<const PrefillChunkResult> results);
 
     // Commits decode step tokens, triggers stop/max_new_tokens retirement, saves aligned gen-end
     // checkpoints (returned so caller can enqueue final D2D copies on the current stream before
@@ -226,6 +233,7 @@ private:
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
         std::int32_t rope_delta = 0;
+        bool has_vision = false;
         // Preserved across preemption so metrics and completion info remain accurate.
         std::vector<TokenId> generated_tokens;
         bool resumed_from_preemption = false;
@@ -246,6 +254,7 @@ private:
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
         std::int32_t rope_delta = 0;
+        bool has_vision = false;
         int max_spec_width_override = 0;
 
         // Full token stream: prompt_tokens + generated_tokens.
@@ -291,6 +300,7 @@ private:
     void commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                  std::int32_t ckpt_slot, bool attach_dflash_tip,
                                  std::int32_t* out_tip_slot);
+    void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);
     [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
     [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
@@ -311,6 +321,7 @@ private:
     bool step_in_flight_ = false;
     StepPlan::Kind in_flight_kind_ = StepPlan::Kind::Idle;
     std::uint64_t in_flight_prefill_req_ = 0;
+    std::vector<std::uint64_t> in_flight_prefill_batch_reqs_;
     std::vector<std::uint64_t> in_flight_decode_reqs_;
 
     std::deque<PendingRequest> waiting_;

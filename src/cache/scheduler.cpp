@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace qwengine::cache {
 
@@ -12,6 +14,63 @@ namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
 constexpr std::uint32_t kStepPlanVersion = 1u;
+constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
+constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
+
+enum class BatchSpecMode : std::uint8_t {
+    Auto = 0,
+    Spec4Hi = 1,
+    Nospec24 = 2,
+    Spec2_16 = 3,
+};
+
+BatchSpecMode batch_spec_mode() noexcept {
+    static const BatchSpecMode mode = [] {
+        const char* env = std::getenv("QWENGINE_BATCH_SPEC_MODE");
+        if (env == nullptr || env[0] == '\0') return BatchSpecMode::Auto;
+        const std::string_view sv(env);
+        if (sv == "spec4_hi") return BatchSpecMode::Spec4Hi;
+        if (sv == "nospec_24") return BatchSpecMode::Nospec24;
+        if (sv == "spec2_16") return BatchSpecMode::Spec2_16;
+        return BatchSpecMode::Auto;
+    }();
+    return mode;
+}
+
+int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
+    if (default_spec_width <= 1) return 1;
+    int width = default_spec_width;
+    switch (batch_spec_mode()) {
+    case BatchSpecMode::Auto:
+        if (active_dec >= 25) width = 4;
+        else if (active_dec >= 9) width = 1;
+        else if (active_dec >= 5) width = 2;
+        else if (active_dec >= 2) width = 4;
+        else width = 8;
+        break;
+    case BatchSpecMode::Spec4Hi:
+        if (active_dec >= 9) width = 4;
+        else if (active_dec >= 5) width = 1;
+        else if (active_dec >= 3) width = 2;
+        else if (active_dec >= 2) width = 4;
+        else width = 8;
+        break;
+    case BatchSpecMode::Nospec24:
+        if (active_dec >= 5) width = 1;
+        else if (active_dec >= 3) width = 2;
+        else if (active_dec >= 2) width = 4;
+        else width = 8;
+        break;
+    case BatchSpecMode::Spec2_16:
+        if (active_dec >= 25) width = 4;
+        else if (active_dec >= 13) width = 1;
+        else if (active_dec >= 5) width = 2;
+        else if (active_dec >= 2) width = 4;
+        else width = 8;
+        break;
+    }
+    return std::clamp(width, 1, default_spec_width);
+}
 
 bool float_bits_equal(float a, float b) noexcept {
     return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
@@ -71,6 +130,23 @@ public:
             write_i32(op.ckpt_slot);
             write_i32(op.dflash_tip_slot);
         }
+    }
+
+    void write_prefill_chunk(const StepPlan::PrefillChunkPlan& pf) {
+        write_i32(pf.active_slot);
+        write_u64(pf.request_id);
+        write_u32(pf.start_pos);
+        write_i32_vec(pf.tokens);
+        write_i32_vec(pf.kv_pages_for_chunk);
+        write_u32(pf.block_table_offset);
+        write_i32_vec(pf.block_table_delta);
+        write_bool(pf.is_final_chunk);
+        write_bool(pf.reset_active_slot);
+        write_i32(pf.history_prev1);
+        write_i32(pf.history_prev2);
+        write_i32(pf.rope_delta);
+        write_bool(pf.enable_dflash);
+        write_sampling(pf.sampling);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -161,6 +237,25 @@ public:
         return ops;
     }
 
+    StepPlan::PrefillChunkPlan read_prefill_chunk() {
+        StepPlan::PrefillChunkPlan pf;
+        pf.active_slot = read_i32();
+        pf.request_id = read_u64();
+        pf.start_pos = read_u32();
+        pf.tokens = read_i32_vec();
+        pf.kv_pages_for_chunk = read_i32_vec();
+        pf.block_table_offset = read_u32();
+        pf.block_table_delta = read_i32_vec();
+        pf.is_final_chunk = read_bool();
+        pf.reset_active_slot = read_bool();
+        pf.history_prev1 = read_i32();
+        pf.history_prev2 = read_i32();
+        pf.rope_delta = read_i32();
+        pf.enable_dflash = read_bool();
+        pf.sampling = read_sampling();
+        return pf;
+    }
+
     void require_eof() const {
         if (pos_ != data_.size()) {
             throw std::runtime_error("StepPlan::deserialize: trailing bytes in buffer");
@@ -207,7 +302,7 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
     return kind == other.kind && step_id == other.step_id && pre_ops == other.pre_ops &&
            post_ops == other.post_ops && prefill == other.prefill &&
-           decode_entries == other.decode_entries;
+           prefill_batch == other.prefill_batch && decode_entries == other.decode_entries;
 }
 
 std::vector<std::uint8_t> StepPlan::serialize() const {
@@ -220,20 +315,12 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
     w.write_ckpt_ops(post_ops);
 
     if (kind == Kind::PrefillChunk) {
-        w.write_i32(prefill.active_slot);
-        w.write_u64(prefill.request_id);
-        w.write_u32(prefill.start_pos);
-        w.write_i32_vec(prefill.tokens);
-        w.write_i32_vec(prefill.kv_pages_for_chunk);
-        w.write_u32(prefill.block_table_offset);
-        w.write_i32_vec(prefill.block_table_delta);
-        w.write_bool(prefill.is_final_chunk);
-        w.write_bool(prefill.reset_active_slot);
-        w.write_i32(prefill.history_prev1);
-        w.write_i32(prefill.history_prev2);
-        w.write_i32(prefill.rope_delta);
-        w.write_bool(prefill.enable_dflash);
-        w.write_sampling(prefill.sampling);
+        w.write_prefill_chunk(prefill);
+    } else if (kind == Kind::PrefillBatch) {
+        w.write_u32(static_cast<std::uint32_t>(prefill_batch.size()));
+        for (const auto& pf : prefill_batch) {
+            w.write_prefill_chunk(pf);
+        }
     } else if (kind == Kind::DecodeBatch) {
         w.write_u32(static_cast<std::uint32_t>(decode_entries.size()));
         for (const auto& e : decode_entries) {
@@ -267,7 +354,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
 
     StepPlan plan;
     const std::uint8_t kind_raw = r.read_u8();
-    if (kind_raw > static_cast<std::uint8_t>(Kind::Shutdown)) {
+    if (kind_raw > static_cast<std::uint8_t>(Kind::PrefillBatch)) {
         throw std::runtime_error("StepPlan::deserialize: invalid StepPlan::Kind");
     }
     plan.kind = static_cast<Kind>(kind_raw);
@@ -276,20 +363,13 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
     plan.post_ops = r.read_ckpt_ops();
 
     if (plan.kind == Kind::PrefillChunk) {
-        plan.prefill.active_slot = r.read_i32();
-        plan.prefill.request_id = r.read_u64();
-        plan.prefill.start_pos = r.read_u32();
-        plan.prefill.tokens = r.read_i32_vec();
-        plan.prefill.kv_pages_for_chunk = r.read_i32_vec();
-        plan.prefill.block_table_offset = r.read_u32();
-        plan.prefill.block_table_delta = r.read_i32_vec();
-        plan.prefill.is_final_chunk = r.read_bool();
-        plan.prefill.reset_active_slot = r.read_bool();
-        plan.prefill.history_prev1 = r.read_i32();
-        plan.prefill.history_prev2 = r.read_i32();
-        plan.prefill.rope_delta = r.read_i32();
-        plan.prefill.enable_dflash = r.read_bool();
-        plan.prefill.sampling = r.read_sampling();
+        plan.prefill = r.read_prefill_chunk();
+    } else if (plan.kind == Kind::PrefillBatch) {
+        const std::uint32_t n = r.read_u32();
+        plan.prefill_batch.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            plan.prefill_batch.push_back(r.read_prefill_chunk());
+        }
     } else if (plan.kind == Kind::DecodeBatch) {
         const std::uint32_t n = r.read_u32();
         plan.decode_entries.reserve(n);
@@ -398,6 +478,7 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     pending.allow_prefix_reuse = spec.allow_prefix_reuse;
     pending.enable_dflash = spec.enable_dflash;
     pending.rope_delta = spec.rope_delta;
+    pending.has_vision = spec.has_vision || !pending.page_vision_hashes.empty();
 
     waiting_.push_back(std::move(pending));
     ++metrics_.submitted_requests;
@@ -559,6 +640,7 @@ void Scheduler::admit_waiting() {
         req.allow_prefix_reuse = pending.allow_prefix_reuse;
         req.enable_dflash = pending.enable_dflash;
         req.rope_delta = pending.rope_delta;
+        req.has_vision = pending.has_vision;
         req.prompt_tokens = std::move(pending.prompt_tokens);
         req.page_vision_hashes = std::move(pending.page_vision_hashes);
         req.all_tokens = req.prompt_tokens;
@@ -709,6 +791,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.allow_prefix_reuse = req.allow_prefix_reuse;
     resumed.enable_dflash = req.enable_dflash;
     resumed.rope_delta = req.rope_delta;
+    resumed.has_vision = req.has_vision;
     resumed.generated_tokens = std::move(req.generated_tokens);
     resumed.resumed_from_preemption = true;
     resumed.initial_matched_tokens = req.initial_matched_tokens;
@@ -768,89 +851,82 @@ bool Scheduler::ensure_kv_pages_for_request(RunningRequest& requester, std::size
 }
 
 StepPlan Scheduler::build_prefill_step() {
-    while (!prefilling_.empty()) {
-        const std::uint64_t req_id = prefilling_.front();
-        auto it = running_.find(req_id);
-        if (it == running_.end()) {
-            prefilling_.pop_front();
-            continue;
-        }
-        RunningRequest& req = it->second;
+    while (!prefilling_.empty() && running_.find(prefilling_.front()) == running_.end()) {
+        prefilling_.pop_front();
+    }
+    if (prefilling_.empty()) {
+        StepPlan idle;
+        idle.kind = StepPlan::Kind::Idle;
+        idle.step_id = ++step_id_;
+        ++metrics_.idle_steps;
+        return idle;
+    }
 
+    const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
+    struct ChunkBounds {
+        std::uint32_t start_pos = 0;
+        std::uint32_t remaining = 0;
+        std::uint32_t chunk_len = 0;
+        std::uint32_t end_pos = 0;
+        std::uint32_t aligned_prompt_end = 0;
+        std::uint32_t pre_prompt_end_ckpt = 0;
+        bool is_final = false;
+        std::size_t current_pages = 0;
+        std::size_t target_pages = 0;
+        std::size_t needed_pages = 0;
+    };
+    auto compute_bounds = [&](const RunningRequest& req) -> ChunkBounds {
+        ChunkBounds b;
         const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
-        const std::uint32_t start_pos = req.prefill_pos;
-        const std::uint32_t remaining = prompt_len - start_pos;
-        const std::uint32_t aligned_prompt_end =
-            (prompt_len / static_cast<std::uint32_t>(kPageSize)) *
-            static_cast<std::uint32_t>(kPageSize);
+        b.start_pos = req.prefill_pos;
+        b.remaining = prompt_len - b.start_pos;
+        b.aligned_prompt_end = (prompt_len / static_cast<std::uint32_t>(kPageSize)) *
+                               static_cast<std::uint32_t>(kPageSize);
         const bool allow_prompt_split =
             req.allow_prefix_reuse &&
             prompt_len >= static_cast<std::uint32_t>(config_.min_prompt_split_tokens);
-        // Prompt-end -64 checkpoint: when prompt_len >= min_prompt_split_tokens and A - 64 > matched,
-        // also checkpoint at A - 64 so Turn-2 / warm probes that replace the final 15..50 tokens hit
-        // 99.6%-99.95% on try #1 without splitting tiny <512-token prompts into multiple prefills.
-        const std::uint32_t pre_prompt_end_ckpt =
+        b.pre_prompt_end_ckpt =
             (allow_prompt_split &&
-             aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
-             (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
-                ? (aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
+             b.aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
+             (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
+                ? (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
                 : 0u;
 
-        std::uint32_t chunk_len =
-            std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(config_.prefill_chunk_size));
-
-        // Clamp chunk to the next checkpoint_interval boundary so Level-3 checkpoints land cleanly
-        // at exact multiples of checkpoint_interval regardless of chunk size.
-        const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
-        const std::uint32_t next_ckpt_boundary = ((start_pos / interval) + 1u) * interval;
-        if (start_pos + chunk_len > next_ckpt_boundary) {
-            chunk_len = next_ckpt_boundary - start_pos;
+        b.chunk_len = std::min<std::uint32_t>(
+            b.remaining, static_cast<std::uint32_t>(config_.prefill_chunk_size));
+        const std::uint32_t next_ckpt_boundary = ((b.start_pos / interval) + 1u) * interval;
+        if (b.start_pos + b.chunk_len > next_ckpt_boundary) {
+            b.chunk_len = next_ckpt_boundary - b.start_pos;
         }
-
-        // Split at aligned_prompt_end - 64 when applicable.
-        if (pre_prompt_end_ckpt > 0 && start_pos < pre_prompt_end_ckpt &&
-            start_pos + chunk_len > pre_prompt_end_ckpt) {
-            chunk_len = pre_prompt_end_ckpt - start_pos;
+        if (b.pre_prompt_end_ckpt > 0 && b.start_pos < b.pre_prompt_end_ckpt &&
+            b.start_pos + b.chunk_len > b.pre_prompt_end_ckpt) {
+            b.chunk_len = b.pre_prompt_end_ckpt - b.start_pos;
         }
-
-        // Prompt-end alignment split: if this chunk would cross `aligned_prompt_end` into an
-        // unaligned tail (< 64 tokens), stop at `aligned_prompt_end` first so we save a GDN
-        // checkpoint at exact prompt-end aligned to 64 tokens (giving 99.7% hit on 1st branch!).
-        if (allow_prompt_split && start_pos < aligned_prompt_end &&
-            start_pos + chunk_len > aligned_prompt_end && aligned_prompt_end < prompt_len) {
-            chunk_len = aligned_prompt_end - start_pos;
+        if (allow_prompt_split && b.start_pos < b.aligned_prompt_end &&
+            b.start_pos + b.chunk_len > b.aligned_prompt_end &&
+            b.aligned_prompt_end < prompt_len) {
+            b.chunk_len = b.aligned_prompt_end - b.start_pos;
         }
-
-        const std::uint32_t end_pos = start_pos + chunk_len;
-        const bool is_final = (end_pos == prompt_len);
-
-        const std::size_t current_pages = req.block_table.size();
-        const std::size_t target_pages =
-            (static_cast<std::size_t>(end_pos) + static_cast<std::size_t>(kPageSize) - 1u) /
+        b.end_pos = b.start_pos + b.chunk_len;
+        b.is_final = (b.end_pos == prompt_len);
+        b.current_pages = req.block_table.size();
+        b.target_pages =
+            (static_cast<std::size_t>(b.end_pos) + static_cast<std::size_t>(kPageSize) - 1u) /
             static_cast<std::size_t>(kPageSize);
-        const std::size_t needed_pages =
-            (target_pages > current_pages) ? (target_pages - current_pages) : 0u;
+        b.needed_pages =
+            (b.target_pages > b.current_pages) ? (b.target_pages - b.current_pages) : 0u;
+        return b;
+    };
 
-        if (!ensure_kv_pages_for_request(req, needed_pages, nullptr)) {
-            // Single request exceeded physical KV pool capacity.
-            release_running_request(req_id, FinishReason::ContextCapacity);
-            continue;
-        }
+    auto is_short_packable = [&](const RunningRequest& req, const ChunkBounds& b) -> bool {
+        return !req.has_vision && req.page_vision_hashes.empty() && req.rope_delta == 0 &&
+               b.remaining > 0u && b.remaining <= kPackedShortPrefillMaxTokens && b.is_final;
+    };
 
-        std::vector<std::int32_t> delta_pages;
-        if (needed_pages > 0) {
-            if (!kv_alloc_.alloc_n(needed_pages, delta_pages)) {
-                throw std::logic_error("Scheduler::build_prefill_step: alloc_n failed unexpectedly");
-            }
-            req.block_table.insert(req.block_table.end(), delta_pages.begin(), delta_pages.end());
-            req.allocated_pages.insert(req.allocated_pages.end(), delta_pages.begin(),
-                                       delta_pages.end());
-        }
-
-        StepPlan plan;
-        plan.kind = StepPlan::Kind::PrefillChunk;
-        plan.step_id = ++step_id_;
-
+    auto populate_chunk_plan = [&](RunningRequest& req, const ChunkBounds& b,
+                                   std::vector<std::int32_t> delta_pages,
+                                   StepPlan& plan) -> StepPlan::PrefillChunkPlan {
+        StepPlan::PrefillChunkPlan cp;
         if (req.pending_restore_ckpt >= 0) {
             plan.pre_ops.push_back(StepPlan::CheckpointOp{
                 StepPlan::CheckpointOp::Restore,
@@ -860,17 +936,16 @@ StepPlan Scheduler::build_prefill_step() {
             });
             req.pending_restore_ckpt = -1;
             req.pending_restore_dflash_tip = -1;
-        } else if (start_pos == 0 && !req.has_run_any_step) {
-            plan.prefill.reset_active_slot = true;
+        } else if (b.start_pos == 0 && !req.has_run_any_step) {
+            cp.reset_active_slot = true;
         }
 
-        // Schedule a Level-3 GDN checkpoint at every checkpoint_interval boundary, at
-        // aligned_prompt_end - 64, AND at aligned_prompt_end.
-        const bool at_aligned_boundary = (end_pos % static_cast<std::uint32_t>(kPageSize)) == 0;
-        const bool reached_interval = (end_pos - req.last_ckpt_pos) >= interval;
-        const bool at_pre_prompt_end = (pre_prompt_end_ckpt > 0 && end_pos == pre_prompt_end_ckpt);
-        const bool at_aligned_prompt_end = (end_pos == aligned_prompt_end && end_pos > 0);
-        if (req.allow_prefix_reuse && at_aligned_boundary && end_pos > req.last_ckpt_pos &&
+        const bool at_aligned_boundary = (b.end_pos % static_cast<std::uint32_t>(kPageSize)) == 0;
+        const bool reached_interval = (b.end_pos - req.last_ckpt_pos) >= interval;
+        const bool at_pre_prompt_end =
+            (b.pre_prompt_end_ckpt > 0 && b.end_pos == b.pre_prompt_end_ckpt);
+        const bool at_aligned_prompt_end = (b.end_pos == b.aligned_prompt_end && b.end_pos > 0);
+        if (req.allow_prefix_reuse && at_aligned_boundary && b.end_pos > req.last_ckpt_pos &&
             (reached_interval || at_pre_prompt_end || at_aligned_prompt_end)) {
             const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
             if (ckpt_slot >= 0) {
@@ -881,42 +956,154 @@ StepPlan Scheduler::build_prefill_step() {
                     -1,
                 });
                 req.in_flight_save_ckpt = ckpt_slot;
-                req.in_flight_save_pos = end_pos;
+                req.in_flight_save_pos = b.end_pos;
             }
         }
 
-        plan.prefill.active_slot = req.active_slot;
-        plan.prefill.request_id = req.request_id;
-        plan.prefill.start_pos = start_pos;
-        plan.prefill.tokens.assign(
-            req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(start_pos),
-            req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(end_pos));
+        cp.active_slot = req.active_slot;
+        cp.request_id = req.request_id;
+        cp.start_pos = b.start_pos;
+        cp.tokens.assign(
+            req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(b.start_pos),
+            req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(b.end_pos));
 
-        const std::size_t chunk_first_page = start_pos / static_cast<std::size_t>(kPageSize);
-        const std::size_t chunk_end_page = target_pages;
-        plan.prefill.kv_pages_for_chunk.assign(
+        const std::size_t chunk_first_page = b.start_pos / static_cast<std::size_t>(kPageSize);
+        cp.kv_pages_for_chunk.assign(
             req.block_table.begin() + static_cast<std::ptrdiff_t>(chunk_first_page),
-            req.block_table.begin() + static_cast<std::ptrdiff_t>(chunk_end_page));
+            req.block_table.begin() + static_cast<std::ptrdiff_t>(b.target_pages));
 
         if (req.needs_full_block_table_sync) {
-            plan.prefill.block_table_offset = 0;
-            plan.prefill.block_table_delta = req.block_table;
+            cp.block_table_offset = 0;
+            cp.block_table_delta = req.block_table;
         } else {
-            plan.prefill.block_table_offset = static_cast<std::uint32_t>(current_pages);
-            plan.prefill.block_table_delta = std::move(delta_pages);
+            cp.block_table_offset = static_cast<std::uint32_t>(b.current_pages);
+            cp.block_table_delta = std::move(delta_pages);
         }
 
-        plan.prefill.is_final_chunk = is_final;
-        plan.prefill.history_prev1 =
-            (start_pos >= 1u) ? req.prompt_tokens[start_pos - 1u] : dims::kEosToken;
-        plan.prefill.history_prev2 =
-            (start_pos >= 2u) ? req.prompt_tokens[start_pos - 2u] : dims::kEosToken;
-        plan.prefill.rope_delta = req.rope_delta;
-        plan.prefill.enable_dflash = req.enable_dflash;
-        plan.prefill.sampling = req.sampling;
+        cp.is_final_chunk = b.is_final;
+        cp.history_prev1 =
+            (b.start_pos >= 1u) ? req.prompt_tokens[b.start_pos - 1u] : dims::kEosToken;
+        cp.history_prev2 =
+            (b.start_pos >= 2u) ? req.prompt_tokens[b.start_pos - 2u] : dims::kEosToken;
+        cp.rope_delta = req.rope_delta;
+        cp.enable_dflash = req.enable_dflash;
+        cp.sampling = req.sampling;
 
-        req.in_flight_end_pos = end_pos;
-        req.in_flight_final_chunk = is_final;
+        req.in_flight_end_pos = b.end_pos;
+        req.in_flight_final_chunk = b.is_final;
+        return cp;
+    };
+
+    // Packed Multi-Request Short Prefill: when >= 2 text-only short prefilling requests are ready
+    // (each remaining <= 512, finishing in one chunk, cumulative tokens <= prefill_chunk_size,
+    // max 32 requests), pack all of them into one StepPlan::Kind::PrefillBatch!
+    {
+        const auto front_it = running_.find(prefilling_.front());
+        if (front_it != running_.end()) {
+            const ChunkBounds front_b = compute_bounds(front_it->second);
+            if (is_short_packable(front_it->second, front_b)) {
+                struct BatchCandidate {
+                    std::uint64_t req_id = 0;
+                    ChunkBounds bounds{};
+                };
+                std::vector<BatchCandidate> candidates;
+                candidates.reserve(kPackedShortPrefillMaxReqs);
+                std::uint32_t total_tokens = 0;
+                std::size_t total_needed_pages = 0;
+                for (std::uint64_t cid : prefilling_) {
+                    auto cit = running_.find(cid);
+                    if (cit == running_.end()) continue;
+                    const ChunkBounds cb = compute_bounds(cit->second);
+                    if (!is_short_packable(cit->second, cb)) continue;
+                    if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
+                    if (total_tokens + cb.chunk_len >
+                        static_cast<std::uint32_t>(config_.prefill_chunk_size)) {
+                        continue;
+                    }
+                    total_tokens += cb.chunk_len;
+                    total_needed_pages += cb.needed_pages;
+                    candidates.push_back(BatchCandidate{cid, cb});
+                }
+                if (candidates.size() >= 2u) {
+                    if (kv_alloc_.free_pages() < total_needed_pages) {
+                        radix_.evict_kv_pages(total_needed_pages);
+                    }
+                    const std::size_t avail_pages = kv_alloc_.free_pages();
+                    std::size_t fit_count = 0;
+                    std::size_t used_pages = 0;
+                    for (const auto& c : candidates) {
+                        if (used_pages + c.bounds.needed_pages > avail_pages) break;
+                        used_pages += c.bounds.needed_pages;
+                        ++fit_count;
+                    }
+                    if (fit_count >= 2u) {
+                        candidates.resize(fit_count);
+                        StepPlan plan;
+                        plan.kind = StepPlan::Kind::PrefillBatch;
+                        plan.step_id = ++step_id_;
+                        plan.prefill_batch.reserve(candidates.size());
+                        in_flight_prefill_batch_reqs_.clear();
+                        in_flight_prefill_batch_reqs_.reserve(candidates.size());
+
+                        for (const auto& c : candidates) {
+                            RunningRequest& req = running_.at(c.req_id);
+                            std::vector<std::int32_t> delta_pages;
+                            if (c.bounds.needed_pages > 0) {
+                                if (!kv_alloc_.alloc_n(c.bounds.needed_pages, delta_pages)) {
+                                    throw std::logic_error(
+                                        "Scheduler::build_prefill_step: batch alloc_n failed");
+                                }
+                                req.block_table.insert(req.block_table.end(), delta_pages.begin(),
+                                                       delta_pages.end());
+                                req.allocated_pages.insert(req.allocated_pages.end(),
+                                                           delta_pages.begin(), delta_pages.end());
+                            }
+                            plan.prefill_batch.push_back(
+                                populate_chunk_plan(req, c.bounds, std::move(delta_pages), plan));
+                            in_flight_prefill_batch_reqs_.push_back(req.request_id);
+                        }
+
+                        step_in_flight_ = true;
+                        in_flight_kind_ = StepPlan::Kind::PrefillBatch;
+                        in_flight_prefill_req_ = 0;
+                        ++metrics_.prefill_steps;
+                        return plan;
+                    }
+                }
+            }
+        }
+    }
+
+    while (!prefilling_.empty()) {
+        const std::uint64_t req_id = prefilling_.front();
+        auto it = running_.find(req_id);
+        if (it == running_.end()) {
+            prefilling_.pop_front();
+            continue;
+        }
+        RunningRequest& req = it->second;
+        const ChunkBounds b = compute_bounds(req);
+
+        if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) {
+            // Single request exceeded physical KV pool capacity.
+            release_running_request(req_id, FinishReason::ContextCapacity);
+            continue;
+        }
+
+        std::vector<std::int32_t> delta_pages;
+        if (b.needed_pages > 0) {
+            if (!kv_alloc_.alloc_n(b.needed_pages, delta_pages)) {
+                throw std::logic_error("Scheduler::build_prefill_step: alloc_n failed unexpectedly");
+            }
+            req.block_table.insert(req.block_table.end(), delta_pages.begin(), delta_pages.end());
+            req.allocated_pages.insert(req.allocated_pages.end(), delta_pages.begin(),
+                                       delta_pages.end());
+        }
+
+        StepPlan plan;
+        plan.kind = StepPlan::Kind::PrefillChunk;
+        plan.step_id = ++step_id_;
+        plan.prefill = populate_chunk_plan(req, b, std::move(delta_pages), plan);
 
         step_in_flight_ = true;
         in_flight_kind_ = StepPlan::Kind::PrefillChunk;
@@ -938,21 +1125,7 @@ StepPlan Scheduler::build_decode_step() {
     plan.step_id = ++step_id_;
 
     const int active_dec = static_cast<int>(decoding_.size());
-    int batch_spec_width = config_.default_spec_width;
-    if (active_dec >= 9) {
-        // B >= 9: MoE is already on moe_prefill (all 256 experts read), so spec_width=4 amortizes
-        // the full expert weight read across ~2.3x more accepted tokens/step (-> 532-625+ tok/s!).
-        batch_spec_width = 4;
-    } else if (active_dec >= 5) {
-        // B = 5..8: disable speculation (ZERO DFlash2 overhead; B=8 stays on moe_decode M=8 -> 400 tok/s!).
-        batch_spec_width = 1;
-    } else if (active_dec >= 3) {
-        // B = 3..4: spec_width=2 keeps M = 6..8 on ultra-fast moe_decode (-> 311 tok/s!).
-        batch_spec_width = 2;
-    } else if (active_dec >= config_.high_batch_threshold) {
-        // B = 2: spec_width=4 keeps M = 8 on ultra-fast moe_decode (-> 186 tok/s!).
-        batch_spec_width = config_.high_batch_spec_width;
-    }
+    const int batch_spec_width = select_batch_spec_width(active_dec, config_.default_spec_width);
     const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
 
     // Snapshot candidate IDs because preemption may remove another request from decoding_.
@@ -1171,18 +1344,7 @@ bool Scheduler::is_stop_token(const RunningRequest& req, TokenId tok) const noex
     return std::find(req.stop_tokens.begin(), req.stop_tokens.end(), tok) != req.stop_tokens.end();
 }
 
-void Scheduler::finish_prefill_chunk(const PrefillChunkResult& result) {
-    if (!step_in_flight_ || in_flight_kind_ != StepPlan::Kind::PrefillChunk) {
-        throw std::logic_error("Scheduler::finish_prefill_chunk: no PrefillChunk step in flight");
-    }
-    if (result.request_id != in_flight_prefill_req_) {
-        throw std::logic_error("Scheduler::finish_prefill_chunk: request_id mismatch");
-    }
-
-    step_in_flight_ = false;
-    in_flight_kind_ = StepPlan::Kind::Idle;
-    in_flight_prefill_req_ = 0;
-
+void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
     auto it = running_.find(result.request_id);
     if (it == running_.end()) {
         return;
@@ -1255,6 +1417,43 @@ void Scheduler::finish_prefill_chunk(const PrefillChunkResult& result) {
     req.max_spec_width_override = result.next_max_spec_width;
     req.is_decoding = true;
     decoding_.push_back(req.request_id);
+}
+
+void Scheduler::finish_prefill_chunk(const PrefillChunkResult& result) {
+    if (!step_in_flight_ || in_flight_kind_ != StepPlan::Kind::PrefillChunk) {
+        throw std::logic_error("Scheduler::finish_prefill_chunk: no PrefillChunk step in flight");
+    }
+    if (result.request_id != in_flight_prefill_req_) {
+        throw std::logic_error("Scheduler::finish_prefill_chunk: request_id mismatch");
+    }
+
+    step_in_flight_ = false;
+    in_flight_kind_ = StepPlan::Kind::Idle;
+    in_flight_prefill_req_ = 0;
+
+    commit_single_prefill_result(result);
+}
+
+void Scheduler::finish_prefill_batch(std::span<const PrefillChunkResult> results) {
+    if (!step_in_flight_ || in_flight_kind_ != StepPlan::Kind::PrefillBatch) {
+        throw std::logic_error("Scheduler::finish_prefill_batch: no PrefillBatch step in flight");
+    }
+    if (results.size() != in_flight_prefill_batch_reqs_.size()) {
+        throw std::logic_error("Scheduler::finish_prefill_batch: result count mismatch");
+    }
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (results[i].request_id != in_flight_prefill_batch_reqs_[i]) {
+            throw std::logic_error("Scheduler::finish_prefill_batch: request_id mismatch");
+        }
+    }
+
+    step_in_flight_ = false;
+    in_flight_kind_ = StepPlan::Kind::Idle;
+    in_flight_prefill_batch_reqs_.clear();
+
+    for (const auto& res : results) {
+        commit_single_prefill_result(res);
+    }
 }
 
 std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
