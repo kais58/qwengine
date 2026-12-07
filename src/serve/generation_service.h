@@ -47,6 +47,7 @@ struct GenerationOutcome {
     std::vector<qwengine::GeneratedToolCall> tool_calls;
     qwengine::ToolCallParseDiagnostics tool_call_parse;
     int prompt_tokens     = 0;
+    int image_tokens      = 0;
     int completion_tokens = 0;
     int reasoning_tokens  = 0;
     qwengine::ThinkingBudgetStats thinking;
@@ -84,6 +85,7 @@ struct PreparedRequest {
     double prepare_seconds = 0.0;
     PromptPreparationStats preparation;
     int prompt_tokens    = 0;
+    int image_tokens     = 0;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<qwengine::ReasoningEffort> reasoning_effort;
@@ -105,13 +107,16 @@ public:
         return engine_->sampling_defaults();
     }
 
-    // Admission: at most 1 active + engine max_pending_requests queued; beyond that 429.
+    // Admission: up to max_running_requests + max_pending_requests; beyond that 429.
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
                                           GenerationConsumerMode consumer_mode,
                                           qwengine::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
+    [[nodiscard]] std::vector<qwengine::TokenId> tokenize_text(std::string_view text) const {
+        return engine_->tokenize_text(text);
+    }
 
     // Consumes prepared.generation. A PreparedRequest is single-use.
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,

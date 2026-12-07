@@ -36,7 +36,7 @@ namespace qwengine::kernels {
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream);
+                      __nv_bfloat16* k_out, cudaStream_t stream, int32_t kv_heads = 2);
 
 // ---------------------------------------------------------------------------------------------
 // 2. Paged KV cache (one per QSA layer). Single sequence with an identity page table: token
@@ -62,36 +62,55 @@ struct QsaKvCache {
     void* v = nullptr;
     void* k_scale = nullptr;
     void* v_scale = nullptr;
+    int32_t kv_heads = 2;
+    int32_t num_pages = 0;
 };
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
 
-// Bytes per token per layer (both KV heads): K8V4 804, K8V8 1032, BF16 2048.
-size_t qsa_kv_bytes_per_token(QsaKvFormat format);
-// Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
-size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);
-// Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity) bytes
+// Bytes per token per layer (all local KV heads): kv_heads=2 -> K8V4 804, K8V8 1032, BF16 2048.
+size_t qsa_kv_bytes_per_token(QsaKvFormat format, int32_t kv_heads = 2);
+// Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages, every
+// plane offset and total size 256-byte aligned).
+size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens, int32_t kv_heads = 2);
+// Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity, kv_heads) bytes
 // (base 256-byte aligned). capacity_tokens is rounded up to a page multiple.
-QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens);
+QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens,
+                             int32_t kv_heads = 2);
 // Byte extents of those planes in address order: k, k_scale, v, v_scale (BF16: k, v; then two
-// empty planes). Each is position-major: tokens < n use its first pages(n) * 64 * bytes / tokens.
+// empty planes). Every plane offset is 256-byte aligned.
 struct QsaKvPlane {
     std::size_t offset = 0;
     std::size_t bytes = 0;
 };
-std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens);
+std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens,
+                                        int32_t kv_heads = 2);
 
-// Writes token t's K/V at positions[t]. k: bf16 [T][2][256] (ld 512); v: bf16 rows with
-// v + t * v_ld + head * 256 (v_ld = 13312 to read in place from qkv).
+// Writes token t's K/V at positions[t] (identity-mapped when block_table == nullptr).
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream);
+                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                   const int32_t* block_table = nullptr);
 
-// Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one 20-CTA/token launch without
-// materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
+// Batched KV append across B sequences, each T_per_seq tokens, using block_tables[B][max_pages].
+void qsa_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                           int64_t v_ld, const int32_t* positions, const int32_t* block_tables,
+                           int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                           cudaStream_t stream);
+
+// Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one launch without materializing
+// k_scratch; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream);
+                                cudaStream_t stream, const int32_t* block_table = nullptr);
+
+// Batched fused Q/K RMSNorm + RoPE + paged KV append across B sequences, each T_per_seq tokens.
+void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                        const float* q_norm, const float* k_norm,
+                                        const int32_t* positions, const int32_t* block_tables,
+                                        int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                                        __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                        cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -120,7 +139,18 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 // plan's bound of 12 holds. Prefill batches (any T) are always fully committed.
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream);
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     const int32_t* block_table = nullptr);
+
+// Batched indexer prepare across B sequences (each T_per_seq tokens). `indexer_rings` is
+// `[max_slots][16][128]` indexed by `active_slots[b]` (or `b` if `active_slots == nullptr`).
+// Completed block `blk` of sequence `b` writes `block_keys[(block_tables[b][blk>>4]<<4)|(blk&15)]`.
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
+                             const int32_t* active_slots, const int32_t* block_tables,
+                             int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                             const float* q_norm, const float* k_norm,
+                             __nv_bfloat16* indexer_rings, __nv_bfloat16* block_keys,
+                             __nv_bfloat16* q_idx, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
@@ -140,28 +170,41 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream);
+                        int32_t* counts, cudaStream_t stream,
+                        const int32_t* block_table = nullptr);
+
+// Batched indexer score + top-k across B sequences (each T_per_seq tokens), reading paged
+// `block_keys` through `block_tables[B][max_pages_per_seq]`.
+void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                                const int32_t* positions, const int32_t* block_tables,
+                                int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                                int32_t max_blocks, void* workspace, size_t workspace_bytes,
+                                int32_t* selected, int32_t* counts, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
 // ---------------------------------------------------------------------------------------------
 // Query t at position p attends to the keys of its selected blocks (4 tokens each) plus the tail
 // [4*nb, p] (dense: all of 0..p when nb <= 512), at most 2051 keys. One CTA per (token, KV head,
-// split) covers that KV head's 12 query heads (padded to 16 MMA rows); keys/values are gathered
-// from the paged cache into shared memory, 32 keys per step, with FP32 online softmax
-// (scale 1/16); probabilities enter the P.V MMA as hi + lo halves (~2^-17 relative or better).
-// BF16 cache: bf16 MMA. K8V4: the query is Hadamard-rotated and held as FP16 hi + lo, K enters
-// the f16 MMA as its exact E4M3 codes with the per-key FP16 scale applied to the FP32 score, V as
-// exact FP16 (E2M1 code * E4M3 group scale); the output is inverse-rotated. Results match an FP64
-// oracle over the stored (dequantized) cache to ~1e-5 of rms beyond the final bf16 rounding.
-// Output: out[t][h*256+d] = bf16(attn * sigmoid(gate)), gate = qkv cols h*512+256+d (ld 13312).
-// For small T the key range is split across `qsa_attention_splits(T)` CTAs with an FP32 merge.
-// qsa_attention_workspace_bytes(max_tokens) covers every call with 1..max_tokens tokens.
-int32_t qsa_attention_splits(int32_t tokens);
-size_t qsa_attention_workspace_bytes(int32_t max_tokens);
+// split) covers that KV head's 8 query heads; keys/values are gathered from the paged cache into
+// shared memory, 32 keys per step, with FP32 online softmax (scale 1/16).
+// Output: out[t][h*256+d] = bf16(attn * sigmoid(gate)), gate = qkv cols h*512+256+d.
+// For small T the key range is split across `qsa_attention_splits(T, kv_heads)` CTAs with an FP32
+// merge. `qsa_attention_workspace_bytes(max_tokens, kv_heads)` covers 1..max_tokens tokens.
+int32_t qsa_attention_splits(int32_t tokens, int32_t kv_heads = 2);
+size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t kv_heads = 2);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, const int32_t* block_table = nullptr);
+
+// Batched sparse attention across B sequences (each T_per_seq tokens) in one CUDA-graph-capturable
+// attention (+ split-merge) launch using `block_tables[B][max_pages_per_seq]`.
+void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
+                           const __nv_bfloat16* qkv, const int32_t* positions,
+                           const int32_t* selected, const int32_t* counts,
+                           const int32_t* block_tables, int32_t max_pages_per_seq,
+                           int32_t B, int32_t T_per_seq, void* workspace, size_t workspace_bytes,
+                           __nv_bfloat16* out, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

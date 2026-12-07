@@ -25,6 +25,7 @@ struct ChatRenderOptions {
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     std::vector<std::string> tool_jsons;
+    bool compat_medium_effort = false;
 };
 
 struct RenderedChat {

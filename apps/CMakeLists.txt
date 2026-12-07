@@ -36,3 +36,7 @@ if(TARGET qwengine_engine)
   qwengine_internal_includes(qwengine-profile)
   target_link_libraries(qwengine-profile PRIVATE qwengine_model spdlog::spdlog CUDA::cudart)
 endif()
+
+if(TARGET qwengine_comm)
+  add_subdirectory(rdma_bench)
+endif()

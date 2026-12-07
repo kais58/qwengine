@@ -17,21 +17,46 @@ using namespace gdn_dims;
 
 constexpr std::size_t kAlign = 256;
 
+void require_tp_size(std::int32_t tp_size) {
+    if (tp_size != 1 && tp_size != 2) {
+        throw std::invalid_argument("GDN storage: tp_size must be 1 or 2");
+    }
+}
+
 struct PoolLayout {
     gdn::LayoutRegion recurrent;
     gdn::LayoutRegion conv;
     std::size_t total = 0;
 };
 
-PoolLayout plan_pool(std::int32_t slots) {
+PoolLayout plan_pool(std::int32_t slots, std::int32_t tp_size) {
+    require_tp_size(tp_size);
     if (slots <= 0) { throw std::invalid_argument("GDN state pool: slot count must be positive"); }
     gdn::LayoutBuilder builder;
     PoolLayout layout;
-    layout.recurrent = builder.add(static_cast<std::size_t>(slots) * gdn_state_slot_recurrent_bytes(),
-                                   kAlign, "GDN recurrent state");
-    layout.conv  = builder.add(static_cast<std::size_t>(slots) * gdn_state_slot_conv_bytes(), kAlign,
-                               "GDN conv state");
+    layout.recurrent =
+        builder.add(static_cast<std::size_t>(slots) * gdn_state_slot_recurrent_bytes(tp_size),
+                    kAlign, "GDN recurrent state");
+    layout.conv = builder.add(static_cast<std::size_t>(slots) * gdn_state_slot_conv_bytes(tp_size),
+                              kAlign, "GDN conv state");
     layout.total = builder.finish(kAlign, "GDN state pool");
+    return layout;
+}
+
+PoolLayout plan_checkpoint_pool(std::int32_t num_slots, std::int32_t tp_size) {
+    require_tp_size(tp_size);
+    if (num_slots <= 0) {
+        throw std::invalid_argument("GDN checkpoint pool: slot count must be positive");
+    }
+    gdn::LayoutBuilder builder;
+    PoolLayout layout;
+    layout.recurrent = builder.add(
+        static_cast<std::size_t>(num_slots) * gdn_checkpoint_slot_recurrent_bytes(tp_size), kAlign,
+        "GDN checkpoint recurrent BF16");
+    layout.conv = builder.add(
+        static_cast<std::size_t>(num_slots) * gdn_checkpoint_slot_conv_bytes(tp_size), kAlign,
+        "GDN checkpoint conv BF16");
+    layout.total = builder.finish(kAlign, "GDN checkpoint pool");
     return layout;
 }
 
@@ -43,43 +68,61 @@ struct RecordLayout {
     std::size_t total = 0;
 };
 
-RecordLayout plan_records() {
-    constexpr std::size_t columns = static_cast<std::size_t>(kLayers) * kMaxRecordWidth;
+RecordLayout plan_records(std::int32_t tp_size, std::int32_t batch_size) {
+    require_tp_size(tp_size);
+    if (batch_size <= 0) {
+        throw std::invalid_argument("GDN records: batch_size must be positive");
+    }
+    const std::size_t columns =
+        static_cast<std::size_t>(batch_size) * kLayers * kMaxRecordWidth;
     gdn::LayoutBuilder builder;
     RecordLayout layout;
-    layout.conv  = builder.add(columns * kConvChannels * sizeof(__nv_bfloat16), kAlign,
-                               "GDN conv records");
-    layout.key   = builder.add(columns * kKeyDim * sizeof(__nv_bfloat16), kAlign, "GDN key records");
-    layout.value = builder.add(columns * kValueDim * sizeof(__nv_bfloat16), kAlign,
-                               "GDN value records");
-    layout.gate  = builder.add(columns * kValueHeads * 2 * sizeof(float), kAlign, "GDN gate records");
+    layout.conv = builder.add(columns * static_cast<std::size_t>(conv_channels(tp_size)) *
+                                  sizeof(__nv_bfloat16),
+                              kAlign, "GDN conv records");
+    layout.key = builder.add(columns * static_cast<std::size_t>(key_dim(tp_size)) *
+                                 sizeof(__nv_bfloat16),
+                             kAlign, "GDN key records");
+    layout.value = builder.add(columns * static_cast<std::size_t>(value_dim(tp_size)) *
+                                   sizeof(__nv_bfloat16),
+                               kAlign, "GDN value records");
+    layout.gate = builder.add(columns * static_cast<std::size_t>(value_heads(tp_size)) * 2 *
+                                  sizeof(float),
+                              kAlign, "GDN gate records");
     layout.total = builder.finish(kAlign, "GDN records");
     return layout;
 }
 
 void require_slot_layer(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer) {
+    require_tp_size(pool.tp_size);
     if (slot < 0 || slot >= pool.slots) { throw std::out_of_range("GDN state slot out of range"); }
     if (layer < 0 || layer >= kLayers) { throw std::out_of_range("GDN layer out of range"); }
 }
 
 } // namespace
 
-std::size_t gdn_state_slot_recurrent_bytes() {
-    return static_cast<std::size_t>(kLayers) * kRecurrentLayerElems * sizeof(float);
+std::size_t gdn_state_slot_recurrent_bytes(std::int32_t tp_size) {
+    require_tp_size(tp_size);
+    return static_cast<std::size_t>(kLayers) * recurrent_layer_elems(tp_size) * sizeof(float);
 }
 
-std::size_t gdn_state_slot_conv_bytes() {
-    return static_cast<std::size_t>(kLayers) * kConvLayerElems * sizeof(__nv_bfloat16);
+std::size_t gdn_state_slot_conv_bytes(std::int32_t tp_size) {
+    require_tp_size(tp_size);
+    return static_cast<std::size_t>(kLayers) * conv_layer_elems(tp_size) * sizeof(__nv_bfloat16);
 }
 
-std::size_t gdn_state_pool_bytes(std::int32_t slots) { return plan_pool(slots).total; }
+std::size_t gdn_state_pool_bytes(std::int32_t slots, std::int32_t tp_size) {
+    return plan_pool(slots, tp_size).total;
+}
 
-GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots) {
-    const PoolLayout layout = plan_pool(slots);
+GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots,
+                                 std::int32_t tp_size) {
+    const PoolLayout layout = plan_pool(slots, tp_size);
     GdnStatePool pool;
     pool.recurrent = static_cast<float*>(layout.recurrent.bind(backing, backing_bytes));
     pool.conv      = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
     pool.slots     = slots;
+    pool.tp_size   = tp_size;
     return pool;
 }
 
@@ -87,25 +130,57 @@ float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int
     require_slot_layer(pool, slot, layer);
     return pool.recurrent +
            (static_cast<std::size_t>(slot) * kLayers + static_cast<std::size_t>(layer)) *
-               kRecurrentLayerElems;
+               recurrent_layer_elems(pool.tp_size);
 }
 
 __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer) {
     require_slot_layer(pool, slot, layer);
     return pool.conv +
            (static_cast<std::size_t>(slot) * kLayers + static_cast<std::size_t>(layer)) *
-               kConvLayerElems;
+               conv_layer_elems(pool.tp_size);
 }
 
-std::size_t gdn_records_bytes() { return plan_records().total; }
+std::size_t gdn_checkpoint_slot_recurrent_bytes(std::int32_t tp_size) {
+    require_tp_size(tp_size);
+    return static_cast<std::size_t>(kLayers) * recurrent_layer_elems(tp_size) *
+           sizeof(__nv_bfloat16);
+}
 
-GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes) {
-    const RecordLayout layout = plan_records();
+std::size_t gdn_checkpoint_slot_conv_bytes(std::int32_t tp_size) {
+    require_tp_size(tp_size);
+    return static_cast<std::size_t>(kLayers) * conv_layer_elems(tp_size) * sizeof(__nv_bfloat16);
+}
+
+std::size_t gdn_checkpoint_pool_bytes(std::int32_t num_slots, std::int32_t tp_size) {
+    return plan_checkpoint_pool(num_slots, tp_size).total;
+}
+
+GdnCheckpointPool gdn_checkpoint_pool_bind(void* backing, std::size_t backing_bytes,
+                                           std::int32_t num_slots, std::int32_t tp_size) {
+    const PoolLayout layout = plan_checkpoint_pool(num_slots, tp_size);
+    GdnCheckpointPool pool;
+    pool.recurrent_bf16 = static_cast<__nv_bfloat16*>(layout.recurrent.bind(backing, backing_bytes));
+    pool.conv_bf16      = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
+    pool.num_slots      = num_slots;
+    pool.v_heads        = value_heads(tp_size);
+    pool.conv_channels  = conv_channels(tp_size);
+    return pool;
+}
+
+std::size_t gdn_records_bytes(std::int32_t tp_size, std::int32_t batch_size) {
+    return plan_records(tp_size, batch_size).total;
+}
+
+GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t tp_size,
+                            std::int32_t batch_size) {
+    const RecordLayout layout = plan_records(tp_size, batch_size);
     GdnRecords records;
-    records.conv  = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
-    records.key   = static_cast<__nv_bfloat16*>(layout.key.bind(backing, backing_bytes));
-    records.value = static_cast<__nv_bfloat16*>(layout.value.bind(backing, backing_bytes));
-    records.gate  = static_cast<float*>(layout.gate.bind(backing, backing_bytes));
+    records.conv       = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
+    records.key        = static_cast<__nv_bfloat16*>(layout.key.bind(backing, backing_bytes));
+    records.value      = static_cast<__nv_bfloat16*>(layout.value.bind(backing, backing_bytes));
+    records.gate       = static_cast<float*>(layout.gate.bind(backing, backing_bytes));
+    records.tp_size    = tp_size;
+    records.batch_size = batch_size;
     return records;
 }
 

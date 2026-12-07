@@ -8,6 +8,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/qsa/paged_kv_address.cuh"
 #include "kernels/qsa/qsa_common.cuh"
 
 #include <cuda_bf16.h>
@@ -64,7 +65,9 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
                                             const float2* __restrict__ k_norm,
                                             const __nv_bfloat16* __restrict__ ring,
                                             __nv_bfloat16* __restrict__ block_keys,
-                                            __nv_bfloat16* __restrict__ q_idx, int lane) {
+                                            __nv_bfloat16* __restrict__ q_idx,
+                                            const std::int32_t* __restrict__ block_table,
+                                            int lane) {
     const int query_rows = tokens * qsa::kIdxHeads;
     if (row < query_rows) {
         const int token = row / qsa::kIdxHeads;
@@ -80,8 +83,8 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         dst[lane + 32] = out[1];
         return;
     }
-    const int block       = p0 / qsa::kBlock + (row - query_rows);
-    const int block_end   = (p0 + tokens) / qsa::kBlock;
+    const int block     = p0 / qsa::kBlock + (row - query_rows);
+    const int block_end = (p0 + tokens) / qsa::kBlock;
     if (block >= block_end) return;
     float2 sum[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
 #pragma unroll
@@ -107,8 +110,9 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
     }
     __nv_bfloat162 out[2];
     idx_norm_rope_row(x, k_norm, block * qsa::kBlock, lane, out);
+    const std::int32_t phys_block = paged_indexer_physical_block(block, block_table);
     auto* dst = reinterpret_cast<__nv_bfloat162*>(block_keys +
-                                                  static_cast<std::int64_t>(block) * qsa::kIdxDim);
+                                                  static_cast<std::int64_t>(phys_block) * qsa::kIdxDim);
     dst[lane]      = out[0];
     dst[lane + 32] = out[1];
 }
@@ -138,24 +142,27 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
     std::int32_t tokens, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
     __nv_bfloat16* __restrict__ ring, __nv_bfloat16* __restrict__ block_keys,
-    __nv_bfloat16* __restrict__ q_idx) {
+    __nv_bfloat16* __restrict__ q_idx, const std::int32_t* __restrict__ block_table) {
     pdl_trigger();
     pdl_wait();
-    idx                 = pdl_coherent(idx);
-    const int warp      = static_cast<int>(threadIdx.x) >> 5;
-    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    idx                   = pdl_coherent(idx);
+    const int warp        = static_cast<int>(threadIdx.x) >> 5;
+    const int lane        = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t p0 = positions[0];
-    const int rows      = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
+    if (p0 < 0) return;
+    const int rows = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, lane);
+            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, block_table,
+                        lane);
         }
         __syncthreads();
         ring_update(idx, p0, tokens, ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
     } else {
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, lane);
+            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, block_table,
+                        lane);
         }
     }
 }
@@ -165,7 +172,74 @@ __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
     std::int32_t tokens, __nv_bfloat16* __restrict__ ring) {
     pdl_trigger();
     pdl_wait();
-    ring_update(pdl_coherent(idx), positions[0], tokens, ring, static_cast<int>(threadIdx.x), 256);
+    const std::int32_t p0 = positions[0];
+    if (p0 < 0) return;
+    ring_update(pdl_coherent(idx), p0, tokens, ring, static_cast<int>(threadIdx.x), 256);
+}
+
+// Batched prepare: blockIdx.y = sequence b.
+template <bool SingleCta>
+__global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_batched_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ active_slots, const std::int32_t* __restrict__ block_tables,
+    std::int32_t max_pages_per_seq, std::int32_t T_per_seq, const float2* __restrict__ q_norm,
+    const float2* __restrict__ k_norm, __nv_bfloat16* __restrict__ indexer_rings,
+    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx) {
+    pdl_trigger();
+    pdl_wait();
+    idx                 = pdl_coherent(idx);
+    const int b         = static_cast<int>(blockIdx.y);
+    const int slot      = active_slots != nullptr ? active_slots[b] : b;
+    if (slot < 0) return;
+    const std::int32_t p0 = positions[static_cast<std::int64_t>(b) * T_per_seq];
+    if (p0 < 0) return;
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const __nv_bfloat16* seq_idx = idx + static_cast<std::int64_t>(b) * T_per_seq * qsa::kIdxLd;
+    __nv_bfloat16* seq_q_idx =
+        q_idx + static_cast<std::int64_t>(b) * T_per_seq * qsa::kIdxHeads * qsa::kIdxDim;
+    __nv_bfloat16* seq_ring =
+        indexer_rings + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+    const std::int32_t* seq_bt =
+        (block_tables != nullptr && max_pages_per_seq > 0)
+            ? (block_tables + static_cast<std::int64_t>(b) * max_pages_per_seq)
+            : block_tables;
+    const int rows = T_per_seq * qsa::kIdxHeads + (p0 + T_per_seq) / qsa::kBlock - p0 / qsa::kBlock;
+
+    if constexpr (SingleCta) {
+        for (int row = warp; row < rows; row += kPrepareWarps) {
+            prepare_row(row, seq_idx, p0, T_per_seq, q_norm, k_norm, seq_ring, block_keys,
+                        seq_q_idx, seq_bt, lane);
+        }
+        __syncthreads();
+        ring_update(seq_idx, p0, T_per_seq, seq_ring, static_cast<int>(threadIdx.x),
+                    kPrepareWarps * 32);
+    } else {
+        const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
+        if (row < rows) {
+            prepare_row(row, seq_idx, p0, T_per_seq, q_norm, k_norm, seq_ring, block_keys,
+                        seq_q_idx, seq_bt, lane);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void indexer_ring_update_batched_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ active_slots, std::int32_t T_per_seq,
+    __nv_bfloat16* __restrict__ indexer_rings) {
+    pdl_trigger();
+    pdl_wait();
+    const int b    = static_cast<int>(blockIdx.x);
+    const int slot = active_slots != nullptr ? active_slots[b] : b;
+    if (slot < 0) return;
+    const std::int32_t p0 = positions[static_cast<std::int64_t>(b) * T_per_seq];
+    if (p0 < 0) return;
+    const __nv_bfloat16* seq_idx =
+        pdl_coherent(idx) + static_cast<std::int64_t>(b) * T_per_seq * qsa::kIdxLd;
+    __nv_bfloat16* seq_ring =
+        indexer_rings + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+    ring_update(seq_idx, p0, T_per_seq, seq_ring, static_cast<int>(threadIdx.x), 256);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -187,6 +261,7 @@ constexpr int score_ld(int max_blocks) { return (max_blocks + 3) & ~3; }
 template <int ScoreWarps>
 __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
                                                 const __nv_bfloat16* __restrict__ block_keys,
+                                                const std::int32_t* __restrict__ block_table,
                                                 int tile_begin, int valid_blocks, int thread) {
     constexpr int kChunks = kScoreTileBlocks * qsa::kIdxDim / 8;  // 16-byte chunks
 #pragma unroll
@@ -196,8 +271,9 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
         const int col   = (chunk % (qsa::kIdxDim / 8)) * 8;
         const int block = tile_begin + row;
         const bool ok   = block < valid_blocks;
+        const int phys_block = ok ? paged_indexer_physical_block(block, block_table) : 0;
         const __nv_bfloat16* src =
-            block_keys + static_cast<std::int64_t>(ok ? block : 0) * qsa::kIdxDim + col;
+            block_keys + static_cast<std::int64_t>(phys_block) * qsa::kIdxDim + col;
         cp_async_zfill<16, Cache::cg>(tile + row * kScoreStride + col, src, ok ? 16 : 0);
     }
 }
@@ -205,8 +281,9 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
 template <int ScoreWarps>
 __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
-    const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
-    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ block_table,
+    std::int32_t tokens, std::int32_t max_blocks, std::int32_t tiles_per_cta,
+    float* __restrict__ scores, std::int32_t ld) {
     constexpr int kScoreTokens = ScoreWarps * 4;
     __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
     pdl_trigger();
@@ -220,7 +297,9 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
 
     // Highest block count among this CTA's queries; all-dense CTAs have nothing to score.
     const int last_token = min(tokens, token_base + kScoreTokens) - 1;
-    const int nb_max     = min(max_blocks, (positions[last_token] + 1) / qsa::kBlock);
+    const int last_pos   = positions[last_token];
+    if (last_pos < 0) return;
+    const int nb_max     = min(max_blocks, (last_pos + 1) / qsa::kBlock);
     if (nb_max <= qsa::kTopBlocks) return;
     const int tile_first = static_cast<int>(blockIdx.x) * tiles_per_cta;
     const int tile_last  = min(tile_first + tiles_per_cta, (nb_max + kScoreTileBlocks - 1) /
@@ -228,7 +307,7 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
     if (tile_first >= tile_last) return;
 
     // A fragments (16 rows x 128) straight from global: rows token*4 + head are contiguous.
-    const int warp_token = token_base + warp * 4;
+    const int warp_token   = token_base + warp * 4;
     const bool warp_active = warp_token < tokens;
     const int g = lane >> 2;
     const int c = lane & 3;
@@ -250,13 +329,14 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
         }
     }
 
-    score_load_tile<ScoreWarps>(tiles[0], block_keys, tile_first * kScoreTileBlocks, nb_max, thread);
+    score_load_tile<ScoreWarps>(tiles[0], block_keys, block_table, tile_first * kScoreTileBlocks,
+                                nb_max, thread);
     cp_commit();
     for (int tile = tile_first; tile < tile_last; ++tile) {
         const int stage = (tile - tile_first) & 1;
         if (tile + 1 < tile_last) {
-            score_load_tile<ScoreWarps>(tiles[stage ^ 1], block_keys, (tile + 1) * kScoreTileBlocks, nb_max,
-                            thread);
+            score_load_tile<ScoreWarps>(tiles[stage ^ 1], block_keys, block_table,
+                                        (tile + 1) * kScoreTileBlocks, nb_max, thread);
         }
         cp_commit();
         cp_wait<1>();
@@ -292,9 +372,6 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
                         const int t1    = t0 + 2;
                         if (block < nb_max) {  // nb_max is even-safe: guard each column
                             const bool two = block + 1 < nb_max;
-                            // Scores are non-negative and consumed only by top-k ordering, so the
-                            // constant positive 1/sqrt(128) factor preserves rank and is omitted.
-                            // `block` is even and `ld` is 4-aligned, so `dst` is 8-byte aligned.
                             if (t0 < tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t0) * ld + block;
                                 if (two) *reinterpret_cast<float2*>(dst) = make_float2(v[0], v[1]);
@@ -302,6 +379,133 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
                             }
                             if (t1 < tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t1) * ld + block;
+                                if (two) *reinterpret_cast<float2*>(dst) = make_float2(v[2], v[3]);
+                                else dst[0] = v[2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Batched score kernel: each CTA owns one (sequence, sub-chunk of <= kScoreTokens) and reads
+// block_keys through that sequence's block_table so all T_per_seq queries share SMEM tiles.
+template <int ScoreWarps>
+__global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_batched_kernel(
+    const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ block_tables,
+    std::int32_t max_pages_per_seq, std::int32_t T_per_seq, std::int32_t max_blocks,
+    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
+    constexpr int kScoreTokens = ScoreWarps * 4;
+    __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
+    pdl_trigger();
+    pdl_wait();
+    q_idx                        = pdl_coherent(q_idx);
+    block_keys                   = pdl_coherent(block_keys);
+    const int thread             = static_cast<int>(threadIdx.x);
+    const int warp               = thread >> 5;
+    const int lane               = thread & 31;
+    const int sub_chunks_per_seq = (T_per_seq + kScoreTokens - 1) / kScoreTokens;
+    const int seq                = static_cast<int>(blockIdx.y) / sub_chunks_per_seq;
+    const int sub                = static_cast<int>(blockIdx.y) - seq * sub_chunks_per_seq;
+    const int token_base         = sub * kScoreTokens;
+
+    const std::int32_t* seq_pos = positions + static_cast<std::int64_t>(seq) * T_per_seq;
+    const int last_token        = min(T_per_seq, token_base + kScoreTokens) - 1;
+    const int last_pos          = seq_pos[last_token];
+    if (last_pos < 0) return;
+    const int nb_max     = min(max_blocks, (last_pos + 1) / qsa::kBlock);
+    if (nb_max <= qsa::kTopBlocks) return;
+    const int tile_first = static_cast<int>(blockIdx.x) * tiles_per_cta;
+    const int tile_last  = min(tile_first + tiles_per_cta, (nb_max + kScoreTileBlocks - 1) /
+                                                                kScoreTileBlocks);
+    if (tile_first >= tile_last) return;
+
+    const std::int32_t* seq_bt =
+        (block_tables != nullptr && max_pages_per_seq > 0)
+            ? (block_tables + static_cast<std::int64_t>(seq) * max_pages_per_seq)
+            : block_tables;
+    const __nv_bfloat16* q_seq =
+        q_idx + static_cast<std::int64_t>(seq) * T_per_seq * qsa::kIdxHeads * qsa::kIdxDim;
+    float* scores_seq = scores + static_cast<std::int64_t>(seq) * T_per_seq * ld;
+
+    const int warp_token   = token_base + warp * 4;
+    const bool warp_active = warp_token < T_per_seq;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    unsigned a[8][4];
+    {
+        const int row0 = warp_token * qsa::kIdxHeads + g;
+        const int row1 = row0 + 8;
+        const bool ok0 = row0 < T_per_seq * qsa::kIdxHeads;
+        const bool ok1 = row1 < T_per_seq * qsa::kIdxHeads;
+        const auto* q0 =
+            reinterpret_cast<const unsigned*>(q_seq + static_cast<std::int64_t>(row0) * qsa::kIdxDim);
+        const auto* q1 =
+            reinterpret_cast<const unsigned*>(q_seq + static_cast<std::int64_t>(row1) * qsa::kIdxDim);
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int col = ks * 8 + c;
+            a[ks][0] = ok0 ? q0[col] : 0u;
+            a[ks][1] = ok1 ? q1[col] : 0u;
+            a[ks][2] = ok0 ? q0[col + 4] : 0u;
+            a[ks][3] = ok1 ? q1[col + 4] : 0u;
+        }
+    }
+
+    score_load_tile<ScoreWarps>(tiles[0], block_keys, seq_bt, tile_first * kScoreTileBlocks, nb_max,
+                                thread);
+    cp_commit();
+    for (int tile = tile_first; tile < tile_last; ++tile) {
+        const int stage = (tile - tile_first) & 1;
+        if (tile + 1 < tile_last) {
+            score_load_tile<ScoreWarps>(tiles[stage ^ 1], block_keys, seq_bt,
+                                        (tile + 1) * kScoreTileBlocks, nb_max, thread);
+        }
+        cp_commit();
+        cp_wait<1>();
+        __syncthreads();
+        if (warp_active) {
+            const __nv_bfloat16* t = tiles[stage];
+#pragma unroll
+            for (int np = 0; np < kScoreTileBlocks / 16; ++np) {
+                float acc[2][4] = {};
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const int key = np * 16 + (lane & 7) + ((lane >> 4) << 3);
+                    const int col = ks * 16 + ((lane >> 3) & 1) * 8;
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(t + key * kScoreStride + col));
+                    mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[ks][0], a[ks][1],
+                             a[ks][2], a[ks][3], b0, b1);
+                    mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[ks][0], a[ks][1],
+                             a[ks][2], a[ks][3], b2, b3);
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        v[i] = fmaxf(acc[h][i], 0.0f);
+                        v[i] += __shfl_xor_sync(kFullWarpMask, v[i], 4);
+                        v[i] += __shfl_xor_sync(kFullWarpMask, v[i], 8);
+                    }
+                    if ((lane & 12) == 0) {
+                        const int block = tile * kScoreTileBlocks + np * 16 + h * 8 + 2 * c;
+                        const int t0    = warp_token + (lane >> 4);
+                        const int t1    = t0 + 2;
+                        if (block < nb_max) {
+                            const bool two = block + 1 < nb_max;
+                            if (t0 < T_per_seq) {
+                                float* dst = scores_seq + static_cast<std::int64_t>(t0) * ld + block;
+                                if (two) *reinterpret_cast<float2*>(dst) = make_float2(v[0], v[1]);
+                                else dst[0] = v[0];
+                            }
+                            if (t1 < T_per_seq) {
+                                float* dst = scores_seq + static_cast<std::int64_t>(t1) * ld + block;
                                 if (two) *reinterpret_cast<float2*>(dst) = make_float2(v[2], v[3]);
                                 else dst[0] = v[2];
                             }
@@ -431,8 +635,13 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     const int thread = static_cast<int>(threadIdx.x);
     const int lane   = thread & 31;
     const int warp   = thread >> 5;
-    const int token  = static_cast<int>(blockIdx.x);
-    const int nb     = min(max_blocks, (positions[token] + 1) / qsa::kBlock);
+    const int token = static_cast<int>(blockIdx.x);
+    const int pos   = positions[token];
+    if (pos < 0) {
+        if (thread == 0) counts[token] = 0;
+        return;
+    }
+    const int nb      = min(max_blocks, (pos + 1) / qsa::kBlock);
     std::int32_t* out = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
     if (nb <= qsa::kTopBlocks) {
         for (int i = thread; i < nb; i += kSelectThreads) out[i] = i;
@@ -643,20 +852,52 @@ size_t indexer_state_bytes(int32_t capacity_tokens) {
 
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream) {
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     const int32_t* block_table) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
-        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0, stream,
-                              idx, positions, tokens, qn, kn, ring, block_keys, q_idx));
+        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0,
+                              stream, idx, positions, tokens, qn, kn, ring, block_keys, q_idx,
+                              block_table));
     } else {
         const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
         const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
-        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(grid), dim3(kPrepareWarps * 32), 0,
-                              stream, idx, positions, tokens, qn, kn, ring, block_keys, q_idx));
+        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(static_cast<unsigned>(grid)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, tokens, qn, kn,
+                              ring, block_keys, q_idx, block_table));
         CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx,
                               positions, tokens, ring));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
+                             const int32_t* active_slots, const int32_t* block_tables,
+                             int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                             const float* q_norm, const float* k_norm,
+                             __nv_bfloat16* indexer_rings, __nv_bfloat16* block_keys,
+                             __nv_bfloat16* q_idx, cudaStream_t stream) {
+    if (B <= 0 || T_per_seq <= 0) return;
+    const auto* qn = reinterpret_cast<const float2*>(q_norm);
+    const auto* kn = reinterpret_cast<const float2*>(k_norm);
+    if (T_per_seq <= kSingleCtaMaxTokens) {
+        CUDA_CHECK(pdl_launch(indexer_prepare_batched_kernel<true>,
+                              dim3(1u, static_cast<unsigned>(B)), dim3(kPrepareWarps * 32), 0,
+                              stream, idx, positions, active_slots, block_tables, max_pages_per_seq,
+                              T_per_seq, qn, kn, indexer_rings, block_keys, q_idx));
+    } else {
+        const int max_rows = T_per_seq * qsa::kIdxHeads + T_per_seq / qsa::kBlock + 1;
+        const int grid_x   = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
+        CUDA_CHECK(pdl_launch(indexer_prepare_batched_kernel<false>,
+                              dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(B)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, active_slots,
+                              block_tables, max_pages_per_seq, T_per_seq, qn, kn, indexer_rings,
+                              block_keys, q_idx));
+        CUDA_CHECK(pdl_launch(indexer_ring_update_batched_kernel, dim3(static_cast<unsigned>(B)),
+                              dim3(256), 0, stream, idx, positions, active_slots, T_per_seq,
+                              indexer_rings));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -669,7 +910,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks) {
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream) {
+                        int32_t* counts, cudaStream_t stream, const int32_t* block_table) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > qsa::kTopBlocks;
@@ -690,26 +931,90 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                     static_cast<unsigned>((chunk + kScoreTokensSmall - 1) / kScoreTokensSmall));
                 CUDA_CHECK(pdl_launch(indexer_score_kernel<kScoreWarpsSmall>, grid,
-                                      dim3(kScoreWarpsSmall * 32), 0, stream, q_ptr,
-                                      static_cast<const __nv_bfloat16*>(block_keys),
-                                      positions + begin, chunk, max_blocks, tiles_per_cta, scores,
-                                      ld));
+                                      dim3(kScoreWarpsSmall * 32), 0, stream, q_ptr, block_keys,
+                                      positions + begin, block_table, chunk, max_blocks,
+                                      tiles_per_cta, scores, ld));
             } else {
                 const int tiles_per_cta = total_tiles <= 128 ? 2 : (total_tiles <= 256 ? 4 : 8);
                 const dim3 grid(
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                     static_cast<unsigned>((chunk + kScoreTokensLarge - 1) / kScoreTokensLarge));
                 CUDA_CHECK(pdl_launch(indexer_score_kernel<kScoreWarpsLarge>, grid,
-                                      dim3(kScoreWarpsLarge * 32), 0, stream, q_ptr,
-                                      static_cast<const __nv_bfloat16*>(block_keys),
-                                      positions + begin, chunk, max_blocks, tiles_per_cta, scores,
-                                      ld));
+                                      dim3(kScoreWarpsLarge * 32), 0, stream, q_ptr, block_keys,
+                                      positions + begin, block_table, chunk, max_blocks,
+                                      tiles_per_cta, scores, ld));
             }
             CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(chunk), dim3(kSelectThreads), 0, stream,
-                              static_cast<const float*>(scores), max_blocks, ld, positions + begin,
-                              selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks, counts + begin));
+        CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(static_cast<unsigned>(chunk)),
+                              dim3(kSelectThreads), 0, stream, static_cast<const float*>(scores),
+                              max_blocks, ld, positions + begin,
+                              selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks,
+                              counts + begin));
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                                const int32_t* positions, const int32_t* block_tables,
+                                int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
+                                int32_t max_blocks, void* workspace, size_t workspace_bytes,
+                                int32_t* selected, int32_t* counts, cudaStream_t stream) {
+    if (B <= 0 || T_per_seq <= 0) return;
+    if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk_batched: negative max_blocks");
+    const int32_t total_tokens = B * T_per_seq;
+    const bool need_scores     = max_blocks > qsa::kTopBlocks;
+    if (need_scores && workspace_bytes < indexer_score_workspace_bytes(total_tokens, max_blocks)) {
+        throw std::invalid_argument("indexer_score_topk_batched: workspace too small");
+    }
+    if (T_per_seq > kQueryChunk) {
+        for (int32_t b = 0; b < B; ++b) {
+            const int32_t tok_off = b * T_per_seq;
+            const int32_t* seq_bt =
+                (block_tables != nullptr && max_pages_per_seq > 0)
+                    ? (block_tables + static_cast<std::int64_t>(b) * max_pages_per_seq)
+                    : block_tables;
+            indexer_score_topk(
+                q_idx + static_cast<std::int64_t>(tok_off) * qsa::kIdxHeads * qsa::kIdxDim,
+                block_keys, positions + tok_off, T_per_seq, max_blocks, workspace, workspace_bytes,
+                selected + static_cast<std::int64_t>(tok_off) * qsa::kTopBlocks, counts + tok_off,
+                stream, seq_bt);
+        }
+        return;
+    }
+
+    auto* scores             = static_cast<float*>(workspace);
+    const int ld             = score_ld(max_blocks);
+    const int total_tiles    = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
+    const int seqs_per_chunk = std::max(1, kQueryChunk / T_per_seq);
+
+    for (int seq_begin = 0; seq_begin < B; seq_begin += seqs_per_chunk) {
+        const int b_chunk   = std::min(seqs_per_chunk, B - seq_begin);
+        const int tok_begin = seq_begin * T_per_seq;
+        const int tok_chunk = b_chunk * T_per_seq;
+        const int32_t* chunk_bt =
+            (block_tables != nullptr && max_pages_per_seq > 0)
+                ? (block_tables + static_cast<std::int64_t>(seq_begin) * max_pages_per_seq)
+                : block_tables;
+        if (need_scores) {
+            const auto* q_ptr = static_cast<const __nv_bfloat16*>(
+                q_idx + static_cast<std::int64_t>(tok_begin) * qsa::kIdxHeads * qsa::kIdxDim);
+            const int sub_chunks_per_seq = (T_per_seq + kScoreTokensSmall - 1) / kScoreTokensSmall;
+            const int tiles_per_cta      = 2;
+            const dim3 grid(
+                static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
+                static_cast<unsigned>(b_chunk * sub_chunks_per_seq));
+            CUDA_CHECK(pdl_launch(indexer_score_batched_kernel<kScoreWarpsSmall>, grid,
+                                  dim3(kScoreWarpsSmall * 32), 0, stream, q_ptr, block_keys,
+                                  positions + tok_begin, chunk_bt, max_pages_per_seq, T_per_seq,
+                                  max_blocks, tiles_per_cta, scores, ld));
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(static_cast<unsigned>(tok_chunk)),
+                              dim3(kSelectThreads), 0, stream, static_cast<const float*>(scores),
+                              max_blocks, ld, positions + tok_begin,
+                              selected + static_cast<std::int64_t>(tok_begin) * qsa::kTopBlocks,
+                              counts + tok_begin));
         CUDA_CHECK(cudaGetLastError());
     }
 }

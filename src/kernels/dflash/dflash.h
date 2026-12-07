@@ -49,10 +49,24 @@ inline constexpr std::int32_t kDflashMaxSupplement   = 512;
            kDflashAttnSplitStride * sizeof(float);
 }
 
+// Workspace bytes for batched split-K SWA partials across `num_seqs` sequences.
+[[nodiscard]] constexpr std::size_t dflash_attn_workspace_bytes_batched(
+    std::int32_t num_seqs, std::int32_t block_size = kDflashBlockSize) noexcept {
+    return std::size_t(num_seqs) * std::size_t(block_size) * kDflashQHeads * kDflashAttnSplits *
+           kDflashAttnSplitStride * sizeof(float);
+}
+
 // Workspace bytes for 2-stage top-16 extraction (uint64_t [7][64][16]).
 [[nodiscard]] constexpr std::size_t dflash_topk_workspace_bytes() noexcept {
     return std::size_t(kDflashDraftSlots) * kDflashTopkTiles * kDflashSelectorTopK *
            sizeof(unsigned long long);
+}
+
+// Workspace bytes for batched 2-stage top-16 extraction across `num_seqs` sequences.
+[[nodiscard]] constexpr std::size_t dflash_topk_workspace_bytes_batched(
+    std::int32_t num_seqs, std::int32_t draft_slots = kDflashDraftSlots) noexcept {
+    return std::size_t(num_seqs) * std::size_t(draft_slots) * kDflashTopkTiles *
+           kDflashSelectorTopK * sizeof(unsigned long long);
 }
 
 // Copies target `mix` BF16 [T][2048] into slice `slot` (0..4) of `feat_out` BF16 [T][10240].
@@ -154,5 +168,67 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
                               cudaStream_t stream, std::int32_t slot_base = 0);
+
+// ---------------------------------------------------------------------------------------------
+// Batched Multi-Sequence DFlash2 Kernels (num_seqs >= 1 sequences, each block_size = 8):
+// All kernels run all `num_seqs` sequences in ONE CUDA-graph-capturable launch.
+
+// Batched context KV ring write: writes `valid_count_dev[b]` rows (or all T_per_seq when null)
+// from `kv_raw` BF16 [num_seqs * T_per_seq][512] into per-slot `k_ring_pool[active_slots[b]]` /
+// `v_ring_pool[active_slots[b]]` BF16 [max_slots][ring_cap][256] at positions `pos0_dev[b] + t`.
+void dflash_context_kv_write_batched(
+    const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+    const std::int32_t* active_slots, const std::int32_t* pos0_dev,
+    const std::int32_t* valid_count_dev, std::int32_t num_seqs, std::int32_t T_per_seq,
+    std::int32_t ring_cap, float eps, __nv_bfloat16* k_ring_pool, __nv_bfloat16* v_ring_pool,
+    cudaStream_t stream);
+
+// Batched block embed + layer-0 RMSNorm + per-sequence frontier update across `num_seqs` sequences.
+void dflash_embed_block_batched(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
+                                std::int32_t mask_token_id, const __nv_bfloat16* ln0_w,
+                                std::int32_t num_seqs, std::int32_t block_size, float eps,
+                                __nv_bfloat16* x_out, __nv_bfloat16* norm0_out,
+                                const std::int32_t* pos0_dev, const std::int32_t* add_count_dev,
+                                std::int32_t* frontier_out, cudaStream_t stream);
+
+// Batched side-0 dynamic grouped 2-tap convolution (zero-padded at t == 0 of each sequence).
+void dflash_conv_prepare_batched(const __nv_bfloat16* x, const __nv_bfloat16* proj_out,
+                                 const __nv_bfloat16* base_kernel, std::int32_t num_seqs,
+                                 std::int32_t block_size, __nv_bfloat16* y_out,
+                                 cudaStream_t stream);
+
+// Batched side-1 dynamic grouped 2-tap convolution + residual add + plain RMSNorm.
+// Writes `norm_out` BF16 [num_seqs * (block_size - norm_start_row)][2048].
+void dflash_conv_finish_add_rmsnorm_batched(
+    const __nv_bfloat16* sub_out, const __nv_bfloat16* proj_out,
+    const __nv_bfloat16* base_kernel, __nv_bfloat16* residual_inout, const __nv_bfloat16* norm_w,
+    std::int32_t num_seqs, std::int32_t block_size, std::int32_t norm_start_row, float eps,
+    __nv_bfloat16* norm_out, cudaStream_t stream);
+
+// Batched block Q/K per-head plain RMSNorm + RoPE (at `frontier_dev[b] + t`) + V split.
+void dflash_qk_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
+                                 const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
+                                 std::int32_t num_seqs, std::int32_t block_size, float eps,
+                                 __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+                                 cudaStream_t stream);
+
+// Batched Tensor-Core split-K sliding-window GQA attention across `num_seqs` sequences.
+// `k_ring_pool`/`v_ring_pool` are BF16 [max_slots][ring_cap][256] indexed by `active_slots[b]`.
+void dflash_swa_attention_batched(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_block, const __nv_bfloat16* v_block,
+    const __nv_bfloat16* k_ring_pool, const __nv_bfloat16* v_ring_pool,
+    const std::int32_t* active_slots, const std::int32_t* frontier_dev, std::int32_t num_seqs,
+    std::int32_t block_size, std::int32_t sliding_window, std::int32_t ring_cap, bool is_causal,
+    __nv_bfloat16* attn_out, float* split_ws, cudaStream_t stream);
+
+// Batched lazy sequential DFlash2 candidate-selector walk (1 CTA per sequence, 256 threads).
+// When `per_seq_config == true`, `configs` is `[num_seqs]`; otherwise all sequences share `configs[0]`.
+void dflash_select_candidates_batched(
+    const float* topk_vals, const std::int32_t* topk_ids, const float* g_proj,
+    const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb, const std::int32_t* anchor_dev,
+    const std::int32_t* frontier_dev, const std::uint32_t* seq_dev, const SamplingConfig* configs,
+    std::int32_t num_seqs, std::int32_t slots, std::int32_t* drafts_out,
+    DraftDistribution* dists_out, cudaStream_t stream, std::int32_t slot_base = 0,
+    bool per_seq_config = true);
 
 }  // namespace qwengine::kernels

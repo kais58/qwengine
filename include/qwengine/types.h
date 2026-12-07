@@ -96,6 +96,25 @@ struct EngineOptions {
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
     std::uint32_t snapshots  = 6;
+    // Tensor-parallel (TP=2) dual-Spark configuration.
+    int tp_size                = 1;  // 1 or 2
+    int tp_rank                = 0;  // 0 or 1
+    std::string tp_master_addr = "192.168.100.10";
+    int tp_master_port         = 29550;
+    std::string tp_rail_a      = "rocep1s0f0";
+    std::string tp_rail_b      = "roceP2p1s0f0";
+    int tp_gid_index           = 3;
+    // Continuous batching, paged KV cache, and GDN state checkpointing.
+    std::uint32_t max_running_requests = 32;
+    std::uint32_t checkpoint_interval  = 1024;
+    // 0 = auto-size from free memory leaving >= 18 GiB headroom.
+    std::uint32_t kv_cache_pages       = 0;
+    // 0 = auto-size.
+    std::uint32_t gdn_checkpoint_slots = 0;
+    bool enable_vision                 = true;  // load model.visual.* ViT encoder when present
+    // When true, maps reasoning_effort "medium" -> "high" for unpatched benchmark scripts;
+    // when false, preserves the strict Gateway contract.
+    bool compat_medium_effort          = false;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;
@@ -262,9 +281,21 @@ enum class ChatRole : std::uint8_t {
     Tool,
 };
 
+struct MessagePart {
+    enum class Kind : std::uint8_t {
+        Text,
+        ImageUrl,
+    };
+    Kind kind = Kind::Text;
+    std::string text;       // Kind::Text
+    std::string image_url;  // Kind::ImageUrl ("data:image/...;base64,...")
+};
+
 struct ChatMessage {
     ChatRole role = ChatRole::User;
     std::string content;
+    // Optional multimodal content parts. When non-empty, parts take precedence over `content`.
+    std::vector<MessagePart> parts;
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
@@ -354,6 +385,7 @@ private:
 struct PromptSummary {
     bool starts_in_reasoning    = false;
     std::uint32_t prompt_tokens = 0;
+    std::uint32_t image_tokens  = 0;
 };
 
 struct PromptPreparationStats {
@@ -521,8 +553,19 @@ struct RuntimeStats {
     // PLE n-gram table lookups served from host RAM/mmap.
     std::uint64_t ple_lookups       = 0;
     std::uint64_t snapshot_restores = 0;
-    std::uint32_t waiting_requests  = 0;
-    bool active_request             = false;
+    std::uint32_t waiting_requests     = 0;
+    bool active_request                = false;
+    std::uint32_t running_requests     = 0;
+    std::uint32_t max_running_requests = 1;
+    std::uint64_t used_kv_tokens       = 0;
+    std::uint64_t max_kv_tokens        = 0;
+    std::uint64_t evicted_tokens_total = 0;
+    std::uint64_t used_gdn_slots       = 0;
+    std::uint64_t max_gdn_slots        = 0;
+    double kv_cache_memory_gb          = 0.0;
+    double cache_hit_rate              = 0.0;
+    std::uint64_t preemptions_total    = 0;
+    std::uint64_t total_prompt_tokens  = 0;
 };
 
 // Engine construction failure caused by machine resources (VRAM, pinned/host RAM, files).

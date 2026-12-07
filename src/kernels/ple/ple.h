@@ -44,6 +44,15 @@ void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
                         const std::int32_t* history_dev, std::int32_t prev1_host,
                         std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
 
+// Batched n-gram hash + gather + BF16 dequant across B sequences, each T_per_seq tokens, in one
+// launch. `history_dev` holds per-sequence {prev1, prev2} pairs: indexed by `active_slots[b]` when
+// `active_slots != nullptr` (`[max_slots][2]`) or by `b` when `active_slots == nullptr` (`[B][2]`).
+void ple_gather_dequant_batched(const PleDeviceTable& table, const std::int32_t* tokens,
+                                std::int32_t B, std::int32_t T_per_seq,
+                                const std::int32_t* history_dev, __nv_bfloat16* E,
+                                cudaStream_t stream,
+                                const std::int32_t* active_slots = nullptr);
+
 struct PleMixWeights {
     const float* norm_key    = nullptr; // [8192] (1+w)
     const float* norm_query  = nullptr; // [8192] (1+w)
@@ -68,9 +77,61 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
              bool commit_state, void* workspace, std::size_t workspace_bytes,
              cudaStream_t stream);
 
+// Batched PLE mix across B sequences (each T_per_seq tokens) in one launch per phase.
+// `conv_state_pool` is BF16 [max_slots][9][8192] indexed by `active_slots[b]` (or `b` if null).
+// `c_record` is BF16 [B][T_per_seq][8192]; `workspace` must hold ple_mix_workspace_bytes(B*T_per_seq).
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_state_pool,
+                     __nv_bfloat16* c_record, const std::int32_t* active_slots, std::int32_t B,
+                     std::int32_t T_per_seq, bool commit_state, void* workspace,
+                     std::size_t workspace_bytes, cudaStream_t stream);
+
 // conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
               const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream);
+
+// Batched PLE conv-state fold across B sequences in one launch: for each sequence b, commits
+// clamp(n_commits[b], 0, max_commit > 0 ? max_commit : T_per_seq) rows from c_record[b] into
+// conv_state_pool[active_slots[b]].
+void ple_fold_batched(__nv_bfloat16* conv_state_pool, const __nv_bfloat16* c_record,
+                      const std::int32_t* active_slots, const std::int32_t* n_commits,
+                      std::int32_t B, std::int32_t T_per_seq, cudaStream_t stream,
+                      std::int32_t max_commit = 0);
+
+// ---------------------------------------------------------------------------------------------
+// PLE + QSA Indexer Ring Radix Checkpoint Pool:
+//   ple_conv_bf16      BF16 [num_slots][9][8192]              (144 KiB / slot)
+//   indexer_rings_bf16 BF16 [num_slots][qsa_layers][16][128]  ( 40 KiB / slot for 10 QSA layers)
+inline constexpr std::int32_t kPleCheckpointQsaLayers  = 10;
+inline constexpr std::size_t kPleConvStateElems        = static_cast<std::size_t>(9) * 8192;
+inline constexpr std::size_t kPleIndexerRingElemsLayer = static_cast<std::size_t>(16) * 128;
+
+struct PleCheckpointPool {
+    __nv_bfloat16* ple_conv_bf16      = nullptr;
+    __nv_bfloat16* indexer_rings_bf16 = nullptr;
+    std::int32_t num_slots            = 0;
+    std::int32_t qsa_layers           = kPleCheckpointQsaLayers;
+};
+
+[[nodiscard]] std::size_t ple_checkpoint_pool_bytes(
+    std::int32_t num_slots, std::int32_t qsa_layers = kPleCheckpointQsaLayers);
+[[nodiscard]] PleCheckpointPool ple_checkpoint_pool_bind(
+    void* backing, std::size_t backing_bytes, std::int32_t num_slots,
+    std::int32_t qsa_layers = kPleCheckpointQsaLayers);
+
+// Single vectorized GPU kernel copying active_slot's PLE conv state [9][8192] and optional QSA
+// indexer rings [qsa_layers][16][128] to/from ckpt_pool[ckpt_slot].
+// When `active_ring_max_slots == 0`, `active_indexer_rings` is slot-major
+// `[max_slots][qsa_layers][16][128]`; when `> 0`, it is layer-major
+// `[qsa_layers][active_ring_max_slots][16][128]`. Pass `nullptr` to copy only PLE conv state.
+void ple_checkpoint_save(const __nv_bfloat16* active_ple_conv_pool,
+                         const __nv_bfloat16* active_indexer_rings, std::int32_t active_slot,
+                         const PleCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
+                         cudaStream_t stream, std::int32_t active_ring_max_slots = 0);
+void ple_checkpoint_restore(const PleCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
+                            __nv_bfloat16* active_ple_conv_pool,
+                            __nv_bfloat16* active_indexer_rings, std::int32_t active_slot,
+                            cudaStream_t stream, std::int32_t active_ring_max_slots = 0);
 
 } // namespace qwengine::kernels

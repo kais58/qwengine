@@ -10,6 +10,7 @@
 
 #include "kernels/common/math.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/gdn/common.cuh"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
@@ -35,9 +36,10 @@ __device__ __forceinline__ float4 conv_weight(const float* weight, std::int64_t 
     return load_vec<float4>(weight + c * 4);
 }
 
+template <int TpSize = 1>
 __device__ __forceinline__ std::int64_t conv_history_offset(std::int32_t slot, std::int32_t layer) {
     return (static_cast<std::int64_t>(slot) * gdn_dims::kLayers + layer) *
-           static_cast<std::int64_t>(gdn_dims::kConvLayerElems);
+           static_cast<std::int64_t>(TpGeometry<TpSize>::kConvLayerElems);
 }
 
 __device__ __forceinline__ __nv_bfloat16 ld_bf16_cg(const __nv_bfloat16* p) {
@@ -48,83 +50,187 @@ __device__ __forceinline__ __nv_bfloat16 ld_bf16_cg(const __nv_bfloat16* p) {
 
 // T = 1 decode, in place on the selected slot's history. Programmatic dependent (pdl.cuh): weights
 // and conv history (untouched by gdn.qkvz) load before pdl_wait(); qkvz loads after it.
+template <int TpSize = 1>
 __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
                                    const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ out) {
+    using G = TpGeometry<TpSize>;
     pdl_trigger();
     const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    if (c >= kConvC) { return; }
+    if (c >= G::kConvC) { return; }
     const float4 w          = conv_weight(weight, c);
-    __nv_bfloat16* history  = conv_states + conv_history_offset(pdl_load_settled(&control->source_slot), layer);
+    __nv_bfloat16* history  = conv_states + conv_history_offset<TpSize>(
+                                               pdl_load_settled(&control->source_slot), layer);
     const __nv_bfloat16 s0  = ld_bf16_cg(history + c);
-    const __nv_bfloat16 s1  = ld_bf16_cg(history + kConvC + c);
-    const __nv_bfloat16 s2  = ld_bf16_cg(history + 2 * kConvC + c);
+    const __nv_bfloat16 s1  = ld_bf16_cg(history + G::kConvC + c);
+    const __nv_bfloat16 s2  = ld_bf16_cg(history + 2 * G::kConvC + c);
     pdl_wait();
     const __nv_bfloat16 x0  = pdl_coherent(x)[c];
     out[c]                  = __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
     history[c]              = s1;
-    history[kConvC + c]     = s2;
-    history[2 * kConvC + c] = x0;
+    history[G::kConvC + c]     = s2;
+    history[2 * G::kConvC + c] = x0;
+}
+
+// Batched T = 1 decode across B sequences (blockIdx.y = sequence b), in place on active_slots[b].
+template <int TpSize = 1>
+__global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ weight,
+                                           __nv_bfloat16* __restrict__ conv_states,
+                                           std::int32_t layer,
+                                           const std::int32_t* __restrict__ active_slots,
+                                           __nv_bfloat16* __restrict__ out) {
+    using G = TpGeometry<TpSize>;
+    pdl_trigger();
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int32_t b = static_cast<std::int32_t>(blockIdx.y);
+    if (c >= G::kConvC) { return; }
+    const std::int32_t slot = pdl_load_settled(&active_slots[b]);
+    if (slot < 0) {
+        pdl_wait();
+        return;
+    }
+    const float4 w         = conv_weight(weight, c);
+    __nv_bfloat16* history = conv_states + conv_history_offset<TpSize>(slot, layer);
+    const __nv_bfloat16 s0 = ld_bf16_cg(history + c);
+    const __nv_bfloat16 s1 = ld_bf16_cg(history + G::kConvC + c);
+    const __nv_bfloat16 s2 = ld_bf16_cg(history + 2 * G::kConvC + c);
+    pdl_wait();
+    const __nv_bfloat16 x0 = pdl_coherent(x)[static_cast<std::int64_t>(b) * G::kQkvzLd + c];
+    out[static_cast<std::int64_t>(b) * G::kConvC + c] =
+        __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
+    history[c]                 = s1;
+    history[G::kConvC + c]     = s2;
+    history[2 * G::kConvC + c] = x0;
 }
 
 // T <= 16 verify columns from the selected slot's history; no state write. Zero-smem, zero-barrier
 // 1-thread-per-channel form: loads conv weight and 3 history taps once before pdl_wait(), then
 // streams T tokens through registers (4x less weight traffic, 2.5x fewer x loads vs 2D CTA).
-template <int ExactT = 0>
+template <int TpSize = 1, int ExactT = 0>
 __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    const __nv_bfloat16* __restrict__ conv_states,
                                    std::int32_t layer, const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ conv_record,
                                    __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
+    using G = TpGeometry<TpSize>;
     pdl_trigger();
     const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    if (c >= kConvC) { return; }
+    if (c >= G::kConvC) { return; }
     const float4 w            = conv_weight(weight, c);
     const __nv_bfloat16* init = conv_states +
-                                conv_history_offset(pdl_load_settled(&control->source_slot), layer);
+                                conv_history_offset<TpSize>(
+                                    pdl_load_settled(&control->source_slot), layer);
     __nv_bfloat16 s0 = ld_bf16_cg(init + c);
-    __nv_bfloat16 s1 = ld_bf16_cg(init + kConvC + c);
-    __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * kConvC + c);
+    __nv_bfloat16 s1 = ld_bf16_cg(init + G::kConvC + c);
+    __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * G::kConvC + c);
     pdl_wait();
     const __nv_bfloat16* xs = pdl_coherent(x);
     __nv_bfloat16* rec_base =
-        conv_record + static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * kConvC + c;
+        conv_record + static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * G::kConvC + c;
     if constexpr (ExactT > 0) {
         __nv_bfloat16 xv[ExactT];
 #pragma unroll
-        for (int t = 0; t < ExactT; ++t) { xv[t] = xs[static_cast<std::int64_t>(t) * kXLd + c]; }
+        for (int t = 0; t < ExactT; ++t) {
+            xv[t] = xs[static_cast<std::int64_t>(t) * G::kQkvzLd + c];
+        }
 #pragma unroll
         for (int t = 0; t < ExactT; ++t) {
             const __nv_bfloat16 x3 = xv[t];
-            out[static_cast<std::int64_t>(t) * kConvC + c] =
+            out[static_cast<std::int64_t>(t) * G::kConvC + c] =
                 __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
-            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
-            s0                                              = s1;
-            s1                                              = s2;
-            s2                                              = x3;
+            rec_base[static_cast<std::int64_t>(t) * G::kConvC] = x3;
+            s0                                                 = s1;
+            s1                                                 = s2;
+            s2                                                 = x3;
         }
     } else {
         for (std::int32_t t = 0; t < tokens; ++t) {
-            const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * kXLd + c];
-            out[static_cast<std::int64_t>(t) * kConvC + c] =
+            const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * G::kQkvzLd + c];
+            out[static_cast<std::int64_t>(t) * G::kConvC + c] =
                 __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
-            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
-            s0                                              = s1;
-            s1                                              = s2;
-            s2                                              = x3;
+            rec_base[static_cast<std::int64_t>(t) * G::kConvC] = x3;
+            s0                                                 = s1;
+            s1                                                 = s2;
+            s2                                                 = x3;
+        }
+    }
+}
+
+// Batched T_per_seq <= 16 verify columns across B sequences (blockIdx.y = sequence b); no state
+// write. Writes conv_out [B * T_per_seq][G::kConvC] and records[b][layer][0..T_per_seq-1].
+template <int TpSize = 1, int ExactT = 0>
+__global__ void conv_record_batched_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ weight,
+                                           const __nv_bfloat16* __restrict__ conv_states,
+                                           std::int32_t layer,
+                                           const std::int32_t* __restrict__ active_slots,
+                                           __nv_bfloat16* __restrict__ conv_record,
+                                           __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
+    using G = TpGeometry<TpSize>;
+    pdl_trigger();
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int32_t b = static_cast<std::int32_t>(blockIdx.y);
+    if (c >= G::kConvC) { return; }
+    const std::int32_t slot = pdl_load_settled(&active_slots[b]);
+    if (slot < 0) {
+        pdl_wait();
+        return;
+    }
+    const float4 w            = conv_weight(weight, c);
+    const __nv_bfloat16* init = conv_states + conv_history_offset<TpSize>(slot, layer);
+    __nv_bfloat16 s0          = ld_bf16_cg(init + c);
+    __nv_bfloat16 s1          = ld_bf16_cg(init + G::kConvC + c);
+    __nv_bfloat16 s2          = ld_bf16_cg(init + 2 * G::kConvC + c);
+    pdl_wait();
+    const std::int64_t tok0 = static_cast<std::int64_t>(b) * tokens;
+    const __nv_bfloat16* xs = pdl_coherent(x) + tok0 * G::kQkvzLd;
+    __nv_bfloat16* out_seq  = out + tok0 * G::kConvC;
+    __nv_bfloat16* rec_base =
+        conv_record +
+        (static_cast<std::int64_t>(b) * gdn_dims::kLayers + layer) * gdn_dims::kMaxRecordWidth *
+            G::kConvC +
+        c;
+    if constexpr (ExactT > 0) {
+        __nv_bfloat16 xv[ExactT];
+#pragma unroll
+        for (int t = 0; t < ExactT; ++t) {
+            xv[t] = xs[static_cast<std::int64_t>(t) * G::kQkvzLd + c];
+        }
+#pragma unroll
+        for (int t = 0; t < ExactT; ++t) {
+            const __nv_bfloat16 x3 = xv[t];
+            out_seq[static_cast<std::int64_t>(t) * G::kConvC + c] =
+                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
+            rec_base[static_cast<std::int64_t>(t) * G::kConvC] = x3;
+            s0                                                 = s1;
+            s1                                                 = s2;
+            s2                                                 = x3;
+        }
+    } else {
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * G::kQkvzLd + c];
+            out_seq[static_cast<std::int64_t>(t) * G::kConvC + c] =
+                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
+            rec_base[static_cast<std::int64_t>(t) * G::kConvC] = x3;
+            s0                                                 = s1;
+            s1                                                 = s2;
+            s2                                                 = x3;
         }
     }
 }
 
 // Prefill: one thread per (token, channel pair).
+template <int TpSize = 1>
 __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
                                     const float* __restrict__ weight,
                                     const __nv_bfloat16* __restrict__ state_in,
                                     __nv_bfloat16* __restrict__ out, std::int32_t T) {
-    constexpr std::int64_t kPairs = kConvC / 2;
+    using G = TpGeometry<TpSize>;
+    constexpr std::int64_t kPairs = G::kConvC / 2;
     const std::int64_t pair_blocks = div_up(kPairs, static_cast<std::int64_t>(blockDim.x));
     const std::int64_t block       = blockIdx.x;
     const std::int32_t t           = static_cast<std::int32_t>(block / pair_blocks);
@@ -133,8 +239,10 @@ __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
     if (t >= T || p >= kPairs) { return; }
 
     const auto tap = [&](std::int32_t pos) {
-        return pos < 0 ? load_vec<__nv_bfloat162>(state_in + (pos + 3) * kConvC + 2 * p)
-                       : load_vec<__nv_bfloat162>(x + static_cast<std::int64_t>(pos) * kXLd + 2 * p);
+        return pos < 0
+                   ? load_vec<__nv_bfloat162>(state_in + (pos + 3) * G::kConvC + 2 * p)
+                   : load_vec<__nv_bfloat162>(x + static_cast<std::int64_t>(pos) * G::kQkvzLd +
+                                              2 * p);
     };
     const __nv_bfloat162 x0 = tap(t - 3);
     const __nv_bfloat162 x1 = tap(t - 2);
@@ -145,20 +253,22 @@ __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
     const float hi =
         conv4_silu(conv_weight(weight, 2 * p + 1), __high2bfloat16(x0), __high2bfloat16(x1),
                    __high2bfloat16(x2), __high2bfloat16(x3));
-    store_vec(out + static_cast<std::int64_t>(t) * kConvC + 2 * p, __floats2bfloat162_rn(lo, hi));
+    store_vec(out + static_cast<std::int64_t>(t) * G::kConvC + 2 * p,
+              __floats2bfloat162_rn(lo, hi));
 }
 
 // Vectorized shift-register prefill: each thread owns 4 contiguous channels (8B aligned) across
 // up to TokTile consecutive tokens, loading conv weights once and each input element ~1x.
-template <int TokTile>
+template <int TpSize, int TokTile>
 __global__ void __launch_bounds__(256)
     conv_prefill_vec4_kernel(const __nv_bfloat16* __restrict__ x,
                              const float* __restrict__ weight,
                              const __nv_bfloat16* __restrict__ state_in,
                              __nv_bfloat16* __restrict__ out, std::int32_t T) {
+    using G = TpGeometry<TpSize>;
     const std::int64_t c0 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
     const std::int32_t t0 = static_cast<std::int32_t>(blockIdx.y) * TokTile;
-    if (c0 >= kConvC || t0 >= T) { return; }
+    if (c0 >= G::kConvC || t0 >= T) { return; }
     const std::int32_t t_end = t0 + TokTile < T ? t0 + TokTile : T;
     const float4 w0 = conv_weight(weight, c0 + 0);
     const float4 w1 = conv_weight(weight, c0 + 1);
@@ -166,8 +276,8 @@ __global__ void __launch_bounds__(256)
     const float4 w3 = conv_weight(weight, c0 + 3);
     auto load4 = [&](std::int32_t pos) {
         const __nv_bfloat16* src = pos < 0
-            ? (state_in + (pos + 3) * kConvC + c0)
-            : (x + static_cast<std::int64_t>(pos) * kXLd + c0);
+            ? (state_in + (pos + 3) * G::kConvC + c0)
+            : (x + static_cast<std::int64_t>(pos) * G::kQkvzLd + c0);
         return load_vec<uint2>(src);
     };
     auto lo_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u)); };
@@ -176,7 +286,7 @@ __global__ void __launch_bounds__(256)
     uint2 s1 = load4(t0 - 2);
     uint2 s2 = load4(t0 - 1);
     for (std::int32_t t = t0; t < t_end; ++t) {
-        const uint2 x3 = load_vec<uint2>(x + static_cast<std::int64_t>(t) * kXLd + c0);
+        const uint2 x3 = load_vec<uint2>(x + static_cast<std::int64_t>(t) * G::kQkvzLd + c0);
         const float r0 = conv4_silu(w0, lo_bf(s0.x), lo_bf(s1.x), lo_bf(s2.x), lo_bf(x3.x));
         const float r1 = conv4_silu(w1, hi_bf(s0.x), hi_bf(s1.x), hi_bf(s2.x), hi_bf(x3.x));
         const float r2 = conv4_silu(w2, lo_bf(s0.y), lo_bf(s1.y), lo_bf(s2.y), lo_bf(x3.y));
@@ -186,22 +296,25 @@ __global__ void __launch_bounds__(256)
         const __nv_bfloat162 p23 = __floats2bfloat162_rn(r2, r3);
         packed.x = *reinterpret_cast<const std::uint32_t*>(&p01);
         packed.y = *reinterpret_cast<const std::uint32_t*>(&p23);
-        store_vec(out + static_cast<std::int64_t>(t) * kConvC + c0, packed);
+        store_vec(out + static_cast<std::int64_t>(t) * G::kConvC + c0, packed);
         s0 = s1; s1 = s2; s2 = x3;
     }
 }
 
 // Trailing history after T prefill tokens. Runs after conv_prefill_kernel (stream order), and the
 // initial values are loaded before any store, so state_out may alias state_in.
+template <int TpSize = 1>
 __global__ void conv_prefill_state_kernel(const __nv_bfloat16* x, const __nv_bfloat16* state_in,
                                           __nv_bfloat16* state_out, std::int32_t T) {
+    using G = TpGeometry<TpSize>;
     const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    if (c >= kConvC) { return; }
-    const __nv_bfloat16 old[3] = {state_in[c], state_in[kConvC + c], state_in[2 * kConvC + c]};
+    if (c >= G::kConvC) { return; }
+    const __nv_bfloat16 old[3] = {state_in[c], state_in[G::kConvC + c],
+                                  state_in[2 * G::kConvC + c]};
     for (std::int32_t s = 0; s < 3; ++s) {
         const std::int32_t pos = T - 3 + s;
-        state_out[s * kConvC + c] =
-            pos < 0 ? old[pos + 3] : x[static_cast<std::int64_t>(pos) * kXLd + c];
+        state_out[s * G::kConvC + c] =
+            pos < 0 ? old[pos + 3] : x[static_cast<std::int64_t>(pos) * G::kQkvzLd + c];
     }
 }
 

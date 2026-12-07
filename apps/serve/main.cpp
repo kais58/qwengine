@@ -1,5 +1,6 @@
 // Modified for qwengine from cinference:apps/serve/main.cpp @ 383e5db. See NOTICE.
 // qwengine changes: spdlog lines instead of the operational log; StartupError → exit code 2.
+#include "qwengine/engine.h"
 #include "serve/app_support.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
@@ -15,12 +16,15 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 
 std::atomic<qwengine::serve::HttpServer*> g_server{nullptr};
+volatile std::sig_atomic_t g_stop_requested{0};
 
 void handle_signal(int) {
+    g_stop_requested = 1;
     qwengine::serve::HttpServer* server = g_server.load();
     if (server != nullptr) { server->stop(); }
 }
@@ -43,6 +47,28 @@ int main(int argc, char** argv) {
     const auto logger = qwengine::serve::make_logger("qwengine-serve", options.log_level);
 
     try {
+        constexpr double kGiB = double(1ull << 30);
+        if (options.engine.tp_size > 1 && options.engine.tp_rank > 0) {
+            std::signal(SIGINT, handle_signal);
+            std::signal(SIGTERM, handle_signal);
+            logger->info("starting TP={} rank {} worker (master {}:{})", options.engine.tp_size,
+                         options.engine.tp_rank, options.engine.tp_master_addr,
+                         options.engine.tp_master_port);
+            qwengine::Engine engine(options.engine);
+            const qwengine::LoadSummary load     = engine.load_summary();
+            const qwengine::MemorySummary memory = engine.memory_summary();
+            logger->info(
+                "worker rank {} ready: {} ({:.1f} s), VRAM {:.2f} GiB weights + {:.2f} GiB state/ws",
+                options.engine.tp_rank, load.model_name, load.load_seconds,
+                double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,
+                double(memory.state_bytes + memory.workspace_bytes) / kGiB);
+            while (g_stop_requested == 0 && engine.is_available()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            logger->info("worker rank {} stopped", options.engine.tp_rank);
+            return 0;
+        }
+
         qwengine::serve::HttpServer server(options, logger);
         if (!server.bind()) {
             logger->error("cannot bind {}:{}", options.host, options.port);
@@ -50,9 +76,8 @@ int main(int argc, char** argv) {
         }
 
         qwengine::serve::GenerationService service(options);
-        const qwengine::LoadSummary load       = service.load_summary();
-        const qwengine::MemorySummary memory   = service.memory_summary();
-        constexpr double kGiB = double(1ull << 30);
+        const qwengine::LoadSummary load     = service.load_summary();
+        const qwengine::MemorySummary memory = service.memory_summary();
         logger->info("engine ready: {} ({:.1f} s), VRAM {:.2f} GiB weights + {:.2f} GiB state/ws",
                      load.model_name, load.load_seconds,
                      double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,

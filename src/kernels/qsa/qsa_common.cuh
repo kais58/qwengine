@@ -34,6 +34,19 @@ struct KvGeometry {
     static constexpr int KVHeads = kKvHeads;
 };
 
+// Compile-time TP-sharded QSA geometry (KvHeads in {1, 2}; kGroup = 8 stays identical).
+template <int KvHeads>
+struct TpGeometry {
+    static_assert(KvHeads == 1 || KvHeads == 2, "QSA TpGeometry supports KvHeads in {1, 2}");
+    static constexpr int KVHeads   = KvHeads;
+    static constexpr int kKvHeads  = KvHeads;
+    static constexpr int kHeads    = KvHeads * kGroup;                      // 16 or 8
+    static constexpr int kKeyCol   = kHeads * 2 * kHeadDim;                 // 8192 or 4096
+    static constexpr int kValueCol = kKeyCol + kKvHeads * kHeadDim;         // 8704 or 4352
+    static constexpr int kQkvLd    = kValueCol + kKvHeads * kHeadDim;       // 9216 or 4608
+    static constexpr int kOutLd    = kHeads * kHeadDim;                     // 4096 or 2048
+};
+
 }  // namespace qsa
 
 static __device__ __constant__ std::uint32_t kQsaRopeInvFreqDevice[kQsaRopePairs] = {

@@ -30,13 +30,14 @@
 namespace qwengine::kernels {
 
 struct Nvfp4Experts {
-    const std::uint8_t* w13           = nullptr;  // [256][1024][1024]
-    const std::uint8_t* w13_scale     = nullptr;  // [256][1024][128]
+    const std::uint8_t* w13           = nullptr;  // [256][2*inter_dim][1024]
+    const std::uint8_t* w13_scale     = nullptr;  // [256][2*inter_dim][128]
     const float* w13_gate_factor      = nullptr;  // [256]
     const float* w13_up_factor        = nullptr;  // [256]
-    const std::uint8_t* w2            = nullptr;  // [256][2048][256]
-    const std::uint8_t* w2_scale      = nullptr;  // [256][2048][32]
+    const std::uint8_t* w2            = nullptr;  // [256][2048][inter_dim/2]
+    const std::uint8_t* w2_scale      = nullptr;  // [256][2048][inter_dim/16]
     const float* w2_factor            = nullptr;  // [256]
+    std::int32_t inter_dim            = dims::kExpertInter;  // 512 (TP=1) or 256 (TP=2)
 };
 
 // ------------------------------------------------------------------------------------- decode
@@ -63,6 +64,13 @@ void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* i
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream);
+
+// TP=2 partial output mode: sums routed_partial + y_shared in FP32 and writes BF16 [M][2048]
+// directly to `y_partial_out` without touching X or inj (pdl is forced false before AllReduce).
+void moe_down_combine_decode_partial(const __nv_bfloat16* act, std::int32_t M,
+                                     const std::int32_t* idx, const float* wts,
+                                     const Nvfp4Experts& experts, const float* y_shared,
+                                     __nv_bfloat16* y_partial_out, bool pdl, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------- prefill
 // Prefill (eager, any T >= 1): expert-grouped BF16 tensor-core GEMMs over on-the-fly decoded NVFP4.
@@ -92,9 +100,12 @@ struct MoeNextGrNorm {
     float* inj_out              = nullptr;  // FP32 [T][4] (may alias `inj`)
 };
 
+// When `y_partial_out != nullptr` (requires `X == nullptr` and `next_gr == nullptr`), writes
+// BF16 [T][2048] (`routed_partial + y_shared`) directly to `y_partial_out` for TP=2 AllReduce.
+// Zero host syncs; CUDA-graph capturable (used for batched decode M = 9..256 as well as prefill).
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 const MoeNextGrNorm* next_gr = nullptr);
+                 const MoeNextGrNorm* next_gr = nullptr, __nv_bfloat16* y_partial_out = nullptr);
 
 }  // namespace qwengine::kernels

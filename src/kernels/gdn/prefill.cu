@@ -56,12 +56,14 @@ __device__ __forceinline__ void load_normalized_lane(float (&key)[kQkPerLane],
     for (int c = 0; c < kQkPerLane; ++c) { key[c] = raw.value[c] * scale; }
 }
 
+template <int TpSize = 1>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     gdn_direct_kernel(const __grid_constant__ DirectParams p) {
+    using G                        = TpGeometry<TpSize>;
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
     const std::uint32_t value_head = blockIdx.x;
-    const std::uint32_t qk_head    = value_head / kGroup;
+    const std::uint32_t qk_head    = value_head / G::kGroup;
     const std::uint32_t dv_base =
         static_cast<std::uint32_t>(blockIdx.z * kBlockDv + warp * kDvPerWarp);
     const std::uint32_t dqk_base = static_cast<std::uint32_t>(lane * kQkPerLane);
@@ -74,7 +76,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     for (std::int32_t token = 0; token < p.width; ++token) {
         float key[kQkPerLane];
         load_normalized_lane(key, p.k + token * p.qk_ld + qk_head * kStateDim, dqk_base, lane);
-        const std::int64_t gate = static_cast<std::int64_t>(token) * kValueHeadCount + value_head;
+        const std::int64_t gate = static_cast<std::int64_t>(token) * G::kVHeads + value_head;
         const float alpha       = expf(p.g[gate]);
         const float beta        = p.beta[gate];
         const float v_r = __bfloat162float(p.v[token * p.v_ld + value_head * kStateDim + dv_base +
@@ -97,7 +99,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         row_partials(state, query, partial);
         const float attn_val = gdn_row_sums(partial, lane);
         if ((lane & 7) == 0) {
-            p.out[static_cast<std::int64_t>(token) * gdn_dims::kValueDim +
+            p.out[static_cast<std::int64_t>(token) * G::kValueDim +
                   static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
                 __float2bfloat16(attn_val * kOutputScale);
         }
@@ -118,7 +120,6 @@ constexpr int kPadA         = kBT + 8;  // 72 bf16 = 144 B
 constexpr int kVTile        = 32;       // value rows per scan CTA -> 32*4 = 128 CTAs (1 wave on 170 SMs)
 constexpr int kPadV         = kVTile + 8;  // 40 bf16 = 80 B
 constexpr int kThreads      = 256;
-constexpr int kQkGroup      = kValueHeads / kQkHeads;  // 2 value heads per Q/K head
 // 16 chunks = 1024 tokens -> ~28.3 MiB workspace, fitting inside L2 cache between prepare & scan.
 constexpr int kStripeChunks = 16;
 constexpr int kStripeTokens = kStripeChunks * kBT;
@@ -162,20 +163,23 @@ struct PrefillLayout {
     std::size_t total = 0;
 };
 
-PrefillLayout plan_prefill(std::int32_t tokens) {
+PrefillLayout plan_prefill(std::int32_t tokens, std::int32_t tp_size) {
+    require(tp_size == 1 || tp_size == 2, "tp_size must be 1 or 2");
     PrefillLayout layout{};
     const std::int32_t full = std::min(tokens / kChunk * kChunk, kStripeTokens);
     if (full == 0) { return layout; }
     const std::size_t chunks = static_cast<std::size_t>(full / kChunk);
+    const std::size_t qkh    = static_cast<std::size_t>(qk_heads(tp_size));
+    const std::size_t vh     = static_cast<std::size_t>(value_heads(tp_size));
     gdn::LayoutBuilder b;
-    layout.qn    = b.add(chunks * kQkHeads * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN qn");
-    layout.kn    = b.add(chunks * kQkHeads * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN kn");
-    layout.U     = b.add(chunks * kValueHeads * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN U");
-    layout.W     = b.add(chunks * kValueHeads * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN W");
-    layout.aqk   = b.add(chunks * kValueHeads * kBT * kBT * sizeof(__nv_bfloat16), kAlign, "GDN Aqk");
-    layout.eg    = b.add(chunks * kValueHeads * kBT * sizeof(float), kAlign, "GDN e^G");
-    layout.ekd   = b.add(chunks * kValueHeads * kBT * sizeof(float), kAlign, "GDN key decay");
-    layout.dlast = b.add(chunks * kValueHeads * sizeof(float), kAlign, "GDN chunk decay");
+    layout.qn    = b.add(chunks * qkh * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN qn");
+    layout.kn    = b.add(chunks * qkh * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN kn");
+    layout.U     = b.add(chunks * vh * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN U");
+    layout.W     = b.add(chunks * vh * kBT * kD * sizeof(__nv_bfloat16), kAlign, "GDN W");
+    layout.aqk   = b.add(chunks * vh * kBT * kBT * sizeof(__nv_bfloat16), kAlign, "GDN Aqk");
+    layout.eg    = b.add(chunks * vh * kBT * sizeof(float), kAlign, "GDN e^G");
+    layout.ekd   = b.add(chunks * vh * kBT * sizeof(float), kAlign, "GDN key decay");
+    layout.dlast = b.add(chunks * vh * sizeof(float), kAlign, "GDN chunk decay");
     layout.total = b.finish(kAlign, "GDN prefill workspace");
     return layout;
 }
@@ -195,14 +199,16 @@ struct PrepareSmem {
 };
 static_assert(PrepareSmem::kQsBytes >= kBT * kBT * static_cast<int>(sizeof(float)));
 
+template <int TpSize>
 __global__ void __launch_bounds__(kThreads, 2)
     chunk_prepare_kernel(const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
                          const float* __restrict__ beta, ChunkBuffers ws) {
+    using G = gdn::TpGeometry<TpSize>;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* const Ks   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffKs);
     auto* const Qs   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffQs);
     auto* const L    = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffQs);
-    auto* const G    = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffG);
+    auto* const Gp   = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffG);
     auto* const Bt   = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBt);
     auto* const BtEg = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBtEg);
 
@@ -214,16 +220,16 @@ __global__ void __launch_bounds__(kThreads, 2)
     const std::int64_t t0 = static_cast<std::int64_t>(chunk) * kBT;
 
     __nv_bfloat16* const kn_dst =
-        ws.kn + (static_cast<std::int64_t>(chunk) * kQkHeads + qh) * (kBT * kD);
+        ws.kn + (static_cast<std::int64_t>(chunk) * G::kQkHeads + qh) * (kBT * kD);
     __nv_bfloat16* const qn_dst =
-        ws.qn + (static_cast<std::int64_t>(chunk) * kQkHeads + qh) * (kBT * kD);
+        ws.qn + (static_cast<std::int64_t>(chunk) * G::kQkHeads + qh) * (kBT * kD);
 
     // Fused L2-normalization of k (rows 0..63) and q (rows 64..127) -> SMEM + contiguous ws.
     const std::uint32_t d = static_cast<std::uint32_t>(lane * 4);
     for (int row = warp; row < 2 * kBT; row += 8) {
         const bool is_q          = row >= kBT;
         const int r              = is_q ? row - kBT : row;
-        const std::int64_t off   = (t0 + r) * kConvChannels + (is_q ? 0 : kKeyDim) + qh * kD;
+        const std::int64_t off   = (t0 + r) * G::kConvC + (is_q ? 0 : G::kKeyDim) + qh * kD;
         const gdn::RawQkLane raw = gdn::load_raw_qk_lane(conv_out + off, d);
         const float scale        = gdn::head_l2_scale(gdn::lane_sumsq(raw.value), lane);
         const uint2 packed       = make_uint2(pack_bf2(raw.value[0] * scale, raw.value[1] * scale),
@@ -266,33 +272,33 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     __syncthreads();  // Qs is now free and aliased by L.
 
-    const __nv_bfloat16* const v_base = conv_out + 2 * kKeyDim;
+    const __nv_bfloat16* const v_base = conv_out + 2 * G::kKeyDim;
     const bool is_u                   = tid < kD;
     const int col                     = tid & (kD - 1);
 
-    for (int gh = 0; gh < kQkGroup; ++gh) {
-        const int h = qh * kQkGroup + gh;
-        const std::int64_t ch = static_cast<std::int64_t>(chunk) * kValueHeads + h;
+    for (int gh = 0; gh < G::kGroup; ++gh) {
+        const int h = qh * G::kGroup + gh;
+        const std::int64_t ch = static_cast<std::int64_t>(chunk) * G::kVHeads + h;
 
-        // Load beta & g and run 2-warp inclusive prefix sum over G[0..63].
+        // Load beta & g and run 2-warp inclusive prefix sum over Gp[0..63].
         if (tid < kBT) {
-            Bt[tid] = beta[(t0 + tid) * kValueHeads + h];
-            float gv = g[(t0 + tid) * kValueHeads + h];
+            Bt[tid] = beta[(t0 + tid) * G::kVHeads + h];
+            float gv = g[(t0 + tid) * G::kVHeads + h];
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const float prev = __shfl_up_sync(0xffffffffu, gv, off);
                 if (lane >= off) { gv += prev; }
             }
-            G[tid] = gv;
+            Gp[tid] = gv;
         }
         __syncthreads();
         if (tid < kBT && warp == 1) {
-            G[tid] += G[31];
+            Gp[tid] += Gp[31];
         }
         __syncthreads();
         if (tid < kBT) {
-            const float gv    = G[tid];
-            const float glast = G[kBT - 1];
+            const float gv    = Gp[tid];
+            const float glast = Gp[kBT - 1];
             const float eg    = expf(gv);
             BtEg[tid]         = Bt[tid] * eg;
             ws.eg[ch * kBT + tid]  = eg;
@@ -304,13 +310,13 @@ __global__ void __launch_bounds__(kThreads, 2)
         __nv_bfloat16* const aqk_dst = ws.aqk + ch * (kBT * kBT);
         const int r0 = wt * 16 + mg;
         const int r1 = r0 + 8;
-        const float gr0 = G[r0], gr1 = G[r1];
+        const float gr0 = Gp[r0], gr1 = Gp[r1];
         const float br0 = Bt[r0], br1 = Bt[r1];
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int j0    = wc * 32 + nt * 8 + 2 * mc;
             const int j1    = j0 + 1;
-            const float gj0 = G[j0], gj1 = G[j1];
+            const float gj0 = Gp[j0], gj1 = Gp[j1];
             const float d00 = r0 >= j0 ? expf(gr0 - gj0) : 0.0f;
             const float d01 = r0 >= j1 ? expf(gr0 - gj1) : 0.0f;
             const float d10 = r1 >= j0 ? expf(gr1 - gj0) : 0.0f;
@@ -332,12 +338,12 @@ __global__ void __launch_bounds__(kThreads, 2)
 
         // Exact FP32 forward substitution: columns 0..127 solve U, 128..255 solve W.
         const __nv_bfloat16* const vcol =
-            v_base + t0 * kConvChannels + static_cast<std::int64_t>(h) * kD + col;
+            v_base + t0 * G::kConvC + static_cast<std::int64_t>(h) * kD + col;
         float x[kBT];
 #pragma unroll
         for (int i = 0; i < kBT; ++i) {
             float rhs = is_u
-                ? Bt[i] * __bfloat162float(vcol[static_cast<std::int64_t>(i) * kConvChannels])
+                ? Bt[i] * __bfloat162float(vcol[static_cast<std::int64_t>(i) * G::kConvC])
                 : BtEg[i] * __bfloat162float(Ks[i * kPadD + col]);
 #pragma unroll
             for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
@@ -346,7 +352,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         __nv_bfloat16* const dst = (is_u ? ws.U : ws.W) + ch * (kBT * kD) + col;
 #pragma unroll
         for (int i = 0; i < kBT; ++i) { dst[i * kD] = __float2bfloat16_rn(x[i]); }
-        if (gh + 1 < kQkGroup) { __syncthreads(); }
+        if (gh + 1 < G::kGroup) { __syncthreads(); }
     }
 }
 
@@ -393,9 +399,11 @@ __device__ __forceinline__ void cp_tile_64x64(__nv_bfloat16* dst,
     }
 }
 
+template <int TpSize>
 __global__ void __launch_bounds__(kThreads, 1)
     chunk_scan_kernel(const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
                       ChunkBuffers ws, int chunks) {
+    using G = gdn::TpGeometry<TpSize>;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* const S_bf16 = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffS);
     auto* const buf0   = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffBuf0);
@@ -412,7 +420,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int mg   = lane >> 2;
     const int mc   = lane & 3;
     const int h    = static_cast<int>(blockIdx.x);
-    const int qh   = h / kQkGroup;
+    const int qh   = h / G::kGroup;
     const int v0   = static_cast<int>(blockIdx.y) * kVTile;
     const std::int64_t state_base = (static_cast<std::int64_t>(h) * kD + v0) * kD;
 
@@ -445,8 +453,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int tr1 = tr0 + 8;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        const std::int64_t ch  = static_cast<std::int64_t>(chunk) * kValueHeads + h;
-        const std::int64_t cqh = static_cast<std::int64_t>(chunk) * kQkHeads + qh;
+        const std::int64_t ch  = static_cast<std::int64_t>(chunk) * G::kVHeads + h;
+        const std::int64_t cqh = static_cast<std::int64_t>(chunk) * G::kQkHeads + qh;
         const std::int64_t t0  = static_cast<std::int64_t>(chunk) * kBT;
 
         // Overlap S FP32->BF16 packing and eg/ekd loads with W[chunk] copy.
@@ -550,9 +558,9 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int vc = wvp * 16 + nt * 8 + 2 * mc;
-                store_vec(out + (t0 + tr0) * kValueDim + h_col + vc,
+                store_vec(out + (t0 + tr0) * G::kValueDim + h_col + vc,
                           pack_bf2(o[nt][0] * gdn::kOutputScale, o[nt][1] * gdn::kOutputScale));
-                store_vec(out + (t0 + tr1) * kValueDim + h_col + vc,
+                store_vec(out + (t0 + tr1) * G::kValueDim + h_col + vc,
                           pack_bf2(o[nt][2] * gdn::kOutputScale, o[nt][3] * gdn::kOutputScale));
             }
         }
@@ -590,7 +598,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
         __syncthreads();  // Done reading buf0 (K).
         if (chunk + 1 < chunks) {
-            const std::int64_t next_ch = static_cast<std::int64_t>(chunk + 1) * kValueHeads + h;
+            const std::int64_t next_ch = static_cast<std::int64_t>(chunk + 1) * G::kVHeads + h;
             cp_tile_64x128(buf0, ws.W + next_ch * (kBT * kD), tid);
             cp_commit();
         }
@@ -608,26 +616,17 @@ __global__ void __launch_bounds__(kThreads, 1)
 
 std::once_flag g_scan_attr_once;
 
-} // namespace
-
-std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens) {
-    require(tokens >= 1, "tokens must be positive");
-    return plan_prefill(tokens).total;
-}
-
-void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
-                 const float* state_in, float* state_out, __nv_bfloat16* core,
-                 std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
-                 cudaStream_t stream) {
-    require(tokens >= 1, "tokens must be positive");
-    require(aligned(conv_out, 16) && aligned(g, 4) && aligned(beta, 4) && aligned(state_in, 16) &&
-                aligned(state_out, 16) && aligned(core, 16),
-            "invalid tensor pointer");
+template <int TpSize>
+void launch_gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                        const float* state_in, float* state_out, __nv_bfloat16* core,
+                        std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
+                        cudaStream_t stream) {
+    using G = gdn::TpGeometry<TpSize>;
     const std::int32_t full = tokens / kChunk * kChunk;
     const std::int32_t tail = tokens - full;
 
     if (full > 0) {
-        const PrefillLayout layout = plan_prefill(full);
+        const PrefillLayout layout = plan_prefill(full, TpSize);
         require(workspace_bytes >= layout.total, "workspace too small");
         ChunkBuffers ws{};
         ws.qn    = static_cast<__nv_bfloat16*>(layout.qn.bind(workspace, workspace_bytes));
@@ -641,7 +640,10 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
 
         std::call_once(g_scan_attr_once, [] {
             if constexpr (ScanSmem::kTotalBytes > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel,
+                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel<1>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                ScanSmem::kTotalBytes));
+                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel<2>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 ScanSmem::kTotalBytes));
             }
@@ -651,16 +653,16 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
         for (std::int32_t off = 0; off < full; off += kStripeTokens) {
             const std::int32_t stripe = std::min(kStripeTokens, full - off);
             const int chunks          = stripe / kChunk;
-            chunk_prepare_kernel<<<dim3(static_cast<unsigned>(chunks), kQkHeads), kThreads,
-                                   PrepareSmem::kTotalBytes, stream>>>(
-                conv_out + static_cast<std::int64_t>(off) * kConvChannels,
-                g + static_cast<std::int64_t>(off) * kValueHeads,
-                beta + static_cast<std::int64_t>(off) * kValueHeads, ws);
+            chunk_prepare_kernel<TpSize><<<dim3(static_cast<unsigned>(chunks), G::kQkHeads),
+                                           kThreads, PrepareSmem::kTotalBytes, stream>>>(
+                conv_out + static_cast<std::int64_t>(off) * G::kConvC,
+                g + static_cast<std::int64_t>(off) * G::kVHeads,
+                beta + static_cast<std::int64_t>(off) * G::kVHeads, ws);
             CUDA_CHECK(cudaGetLastError());
 
-            chunk_scan_kernel<<<dim3(kValueHeads, kD / kVTile), kThreads, ScanSmem::kTotalBytes,
-                                stream>>>(
-                cur_state, state_out, core + static_cast<std::int64_t>(off) * kValueDim, ws,
+            chunk_scan_kernel<TpSize><<<dim3(G::kVHeads, kD / kVTile), kThreads,
+                                        ScanSmem::kTotalBytes, stream>>>(
+                cur_state, state_out, core + static_cast<std::int64_t>(off) * G::kValueDim, ws,
                 chunks);
             CUDA_CHECK(cudaGetLastError());
             cur_state = state_out;
@@ -670,20 +672,45 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
     if (tail > 0) {
         const std::int64_t off = full;
         gdn::DirectParams p{};
-        p.q           = conv_out + off * kConvChannels;
-        p.k           = p.q + kKeyDim;
-        p.qk_ld       = kConvChannels;
-        p.v           = p.k + kKeyDim;
-        p.v_ld        = kConvChannels;
-        p.g           = g + off * kValueHeads;
-        p.beta        = beta + off * kValueHeads;
+        p.q           = conv_out + off * G::kConvC;
+        p.k           = p.q + G::kKeyDim;
+        p.qk_ld       = G::kConvC;
+        p.v           = p.k + G::kKeyDim;
+        p.v_ld        = G::kConvC;
+        p.g           = g + off * G::kVHeads;
+        p.beta        = beta + off * G::kVHeads;
         p.state_read  = full > 0 ? state_out : state_in;
         p.state_write = state_out;
-        p.out         = core + off * kValueDim;
+        p.out         = core + off * G::kValueDim;
         p.width       = tail;
-        gdn::gdn_direct_kernel<<<dim3(kValueHeads, 1, kHeadDim / gdn::kBlockDv),
-                                 dim3(kWarpSize, gdn::kNumWarps), 0, stream>>>(p);
+        gdn::gdn_direct_kernel<TpSize><<<dim3(G::kVHeads, 1, kHeadDim / gdn::kBlockDv),
+                                         dim3(kWarpSize, gdn::kNumWarps), 0, stream>>>(p);
         CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+} // namespace
+
+std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens, std::int32_t tp_size) {
+    require(tokens >= 1, "tokens must be positive");
+    return plan_prefill(tokens, tp_size).total;
+}
+
+void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                 const float* state_in, float* state_out, __nv_bfloat16* core,
+                 std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
+                 cudaStream_t stream, std::int32_t tp_size) {
+    require(tokens >= 1, "tokens must be positive");
+    require(tp_size == 1 || tp_size == 2, "tp_size must be 1 or 2");
+    require(aligned(conv_out, 16) && aligned(g, 4) && aligned(beta, 4) && aligned(state_in, 16) &&
+                aligned(state_out, 16) && aligned(core, 16),
+            "invalid tensor pointer");
+    if (tp_size == 1) {
+        launch_gdn_prefill<1>(conv_out, g, beta, state_in, state_out, core, tokens, workspace,
+                              workspace_bytes, stream);
+    } else {
+        launch_gdn_prefill<2>(conv_out, g, beta, state_in, state_out, core, tokens, workspace,
+                              workspace_bytes, stream);
     }
 }
 

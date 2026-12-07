@@ -22,6 +22,7 @@ struct CompletionUsage {
     int prompt_tokens     = 0;
     int completion_tokens = 0;
     int cached_tokens     = 0;
+    int image_tokens      = 0;
     int reasoning_tokens  = 0;
 };
 
@@ -157,8 +158,12 @@ Json tool_calls_json(const std::vector<ToolCall>& calls, bool include_index) {
 
 Json usage_json(const CompletionUsage& usage) {
     const int cached_tokens = std::clamp(usage.cached_tokens, 0, usage.prompt_tokens);
+    Json prompt_details{{"cached_tokens", cached_tokens}};
+    if (usage.image_tokens > 0) {
+        prompt_details["image_tokens"] = usage.image_tokens;
+    }
     return Json{{"prompt_tokens", usage.prompt_tokens},
-                {"prompt_tokens_details", Json{{"cached_tokens", cached_tokens}}},
+                {"prompt_tokens_details", std::move(prompt_details)},
                 {"completion_tokens", usage.completion_tokens},
                 {"completion_tokens_details",
                  Json{{"reasoning_tokens", std::max(0, usage.reasoning_tokens)}}},
@@ -170,6 +175,7 @@ CompletionUsage usage_from(const GenerationOutcome& outcome) {
         .prompt_tokens     = outcome.prompt_tokens,
         .completion_tokens = outcome.completion_tokens,
         .cached_tokens     = static_cast<int>(outcome.metrics.reused_prompt_tokens),
+        .image_tokens      = outcome.image_tokens,
         .reasoning_tokens  = outcome.reasoning_tokens,
     };
 }

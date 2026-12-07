@@ -154,6 +154,10 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .preserve_thinking         = preserve ? preserve : server.preserve_thinking,
         .chat_template_kwargs_json = kwargs.dump(),
     };
+    if (effort && server.engine.compat_medium_effort &&
+        *effort == qwengine::ReasoningEffort::Medium) {
+        effort = qwengine::ReasoningEffort::High;
+    }
     if (effort) {
         const bool enables = *effort != qwengine::ReasoningEffort::None;
         if (thinking && *thinking != enables)
@@ -181,8 +185,32 @@ qwengine::PromptInput to_prompt_input(const GenerationRequest& request,
             message.tool_calls.push_back(qwengine::ToolCall{call.id, call.name, call.arguments_json});
         }
 
-        // Text parts concatenate in order (OpenAI content arrays carry no separators).
-        for (const ContentPart& part : turn.content) message.content += part.text;
+        bool has_images = false;
+        for (const ContentPart& part : turn.content) {
+            if (part.is_image) {
+                has_images = true;
+                break;
+            }
+        }
+        if (has_images) {
+            message.parts.reserve(turn.content.size());
+            for (const ContentPart& part : turn.content) {
+                if (part.is_image) {
+                    message.parts.push_back(qwengine::MessagePart{
+                        .kind      = qwengine::MessagePart::Kind::ImageUrl,
+                        .image_url = part.image_url,
+                    });
+                } else {
+                    message.parts.push_back(qwengine::MessagePart{
+                        .kind = qwengine::MessagePart::Kind::Text,
+                        .text = part.text,
+                    });
+                }
+            }
+        } else {
+            // Text parts concatenate in order (OpenAI content arrays carry no separators).
+            for (const ContentPart& part : turn.content) message.content += part.text;
+        }
         input.messages.push_back(std::move(message));
     }
 

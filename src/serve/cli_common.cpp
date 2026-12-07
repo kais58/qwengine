@@ -121,6 +121,33 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
     } else if (arg == "--no-cuda-graph") {
         options.use_cuda_graph = false;
+    } else if (arg == "--no-vision") {
+        options.enable_vision = false;
+    } else if (arg == "--compat-medium-effort") {
+        options.compat_medium_effort = true;
+    } else if (arg == "--tp-size") {
+        options.tp_size = parse_nonnegative_int(value("--tp-size"), "tp-size");
+    } else if (arg == "--tp-rank") {
+        options.tp_rank = parse_nonnegative_int(value("--tp-rank"), "tp-rank");
+    } else if (arg == "--tp-master") {
+        options.tp_master_addr = value("--tp-master");
+    } else if (arg == "--tp-port") {
+        options.tp_master_port = parse_nonnegative_int(value("--tp-port"), "tp-port");
+    } else if (arg == "--tp-rail-a") {
+        options.tp_rail_a = value("--tp-rail-a");
+    } else if (arg == "--tp-rail-b") {
+        options.tp_rail_b = value("--tp-rail-b");
+    } else if (arg == "--tp-gid") {
+        options.tp_gid_index = parse_nonnegative_int(value("--tp-gid"), "tp-gid");
+    } else if (arg == "--max-running") {
+        options.max_running_requests = parse_u32(value("--max-running"), "max-running");
+    } else if (arg == "--checkpoint-interval") {
+        options.checkpoint_interval =
+            parse_u32(value("--checkpoint-interval"), "checkpoint-interval");
+    } else if (arg == "--kv-pages") {
+        options.kv_cache_pages = parse_u32(value("--kv-pages"), "kv-pages");
+    } else if (arg == "--gdn-checkpoints") {
+        options.gdn_checkpoint_slots = parse_u32(value("--gdn-checkpoints"), "gdn-checkpoints");
     } else if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
@@ -171,6 +198,24 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.tp_size != 1 && options.tp_size != 2) {
+        throw std::invalid_argument("--tp-size must be 1 or 2");
+    }
+    if (options.tp_rank < 0 || options.tp_rank >= options.tp_size) {
+        throw std::invalid_argument("--tp-rank must be in [0, tp-size - 1]");
+    }
+    if (options.tp_master_port <= 0 || options.tp_master_port > 65535) {
+        throw std::invalid_argument("--tp-port must be in [1,65535]");
+    }
+    if (options.tp_gid_index < 0) {
+        throw std::invalid_argument("--tp-gid must be non-negative");
+    }
+    if (options.max_running_requests == 0) {
+        throw std::invalid_argument("--max-running must be positive");
+    }
+    if (options.checkpoint_interval == 0) {
+        throw std::invalid_argument("--checkpoint-interval must be positive");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -187,6 +232,19 @@ std::string engine_flags_usage() {
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"
+           "  --no-vision               disable Qwen4-VL vision encoder (saves ~852 MiB VRAM)\n"
+           "  --compat-medium-effort    map reasoning_effort=medium to high (for unpatched benchmarks)\n"
+           "  --tp-size N               tensor-parallel world size: 1 or 2 (default 1)\n"
+           "  --tp-rank N               tensor-parallel rank: 0 or 1 (default 0)\n"
+           "  --tp-master HOST          TP rendezvous master address (default 192.168.100.10)\n"
+           "  --tp-port PORT            TP rendezvous port (default 29550)\n"
+           "  --tp-rail-a DEV           RDMA rail A device (default rocep1s0f0)\n"
+           "  --tp-rail-b DEV           RDMA rail B device (default roceP2p1s0f0)\n"
+           "  --tp-gid N                RDMA RoCEv2 GID index (default 3)\n"
+           "  --max-running N           max concurrent running requests (default 32)\n"
+           "  --checkpoint-interval N   GDN state checkpoint interval in tokens (default 1024)\n"
+           "  --kv-pages N              paged KV cache pages (0 = auto-size with >=18 GiB headroom)\n"
+           "  --gdn-checkpoints N       GDN checkpoint slots (0 = auto-size)\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
            "  --device N                CUDA device (default 0)\n"

@@ -155,6 +155,7 @@ const std::array kEntries{
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{260, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
+    Bf16Entry{32, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},  // TP=2 gdn.ab
     Bf16Entry{640, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
     // DFlash2 projections (selector hidden_projection + BF16 validation copies).
     Bf16Entry{256, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},

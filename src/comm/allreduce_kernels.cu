@@ -1,0 +1,575 @@
+#include "comm/allreduce_kernels.cuh"
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace qwengine::comm {
+namespace {
+
+constexpr int kFusedThreads  = 512;
+constexpr int kBulkThreads   = 256;
+constexpr int kMaxBulkBlocks = 512;
+
+__device__ __forceinline__ void st_release_sys_u64(std::uint64_t* ptr, std::uint64_t val) {
+    const unsigned long long v = static_cast<unsigned long long>(val);
+    asm volatile("st.release.sys.global.u64 [%0], %1;" : : "l"(ptr), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ std::uint64_t ld_acquire_sys_u64(const std::uint64_t* ptr) {
+    unsigned long long v = 0;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return static_cast<std::uint64_t>(v);
+}
+
+__device__ __forceinline__ uint4 ld_cv_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ std::uint64_t ld_cv_u64(const void* ptr) {
+    unsigned long long v = 0;
+    asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return static_cast<std::uint64_t>(v);
+}
+
+__device__ __forceinline__ std::uint16_t ld_cv_u16(const void* ptr) {
+    unsigned short v = 0;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
+    return static_cast<std::uint16_t>(v);
+}
+
+__device__ __forceinline__ std::uint32_t add_bf16x2_bits(std::uint32_t a, std::uint32_t b) {
+    const __nv_bfloat162 va = *reinterpret_cast<const __nv_bfloat162*>(&a);
+    const __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(&b);
+    const __nv_bfloat162 vr = __hadd2(va, vb);
+    return *reinterpret_cast<const std::uint32_t*>(&vr);
+}
+
+__device__ __forceinline__ __nv_bfloat16 add_bf16_scalar(__nv_bfloat16 a, std::uint16_t b_bits) {
+    const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(&b_bits);
+    return __hadd(a, b);
+}
+
+__device__ __forceinline__ std::uint32_t add_scale_bf16x2_bits(std::uint32_t a,
+                                                               std::uint32_t b,
+                                                               std::uint32_t res,
+                                                               bool has_res,
+                                                               float scale) {
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    float2 out;
+    if (has_res) {
+        const float2 fr = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&res));
+        out.x           = fmaf(scale, fa.x + fb.x, fr.x);
+        out.y           = fmaf(scale, fa.y + fb.y, fr.y);
+    } else {
+        out.x = scale * (fa.x + fb.x);
+        out.y = scale * (fa.y + fb.y);
+    }
+    const __nv_bfloat162 vr = __float22bfloat162_rn(out);
+    return *reinterpret_cast<const std::uint32_t*>(&vr);
+}
+
+__device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
+                                                       std::uint32_t slot,
+                                                       std::uint32_t bytes) {
+    const std::uint64_t seq = (*handle.d_ar_seq) + 1ull;
+    *handle.d_ar_seq        = seq;
+
+    const DualRailSplit split = compute_dual_rail_split(
+        bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+
+    RingCmd* cmd = &handle.d_ring[ring_index(seq)];
+    cmd->slot    = slot;
+    cmd->bytes   = bytes;
+    cmd->flags   = split.use_dual_rail ? kRingFlagDualRail : 0u;
+
+    __threadfence_system();
+    st_release_sys_u64(&cmd->seq, seq);
+
+    const std::uint64_t* trailer_a = &handle.d_rx_trailer_a[slot].seq;
+    while (ld_acquire_sys_u64(trailer_a) != seq) {
+        __nanosleep(32);
+    }
+
+    if (split.use_dual_rail) {
+        const std::uint64_t* trailer_b = &handle.d_rx_trailer_b[slot].seq;
+        while (ld_acquire_sys_u64(trailer_b) != seq) {
+            __nanosleep(32);
+        }
+    }
+}
+
+__device__ __forceinline__ bool is_16b_aligned(const void* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Single-CTA fused BF16 AllReduce (bytes <= 64 KiB, T <= 16 @ H=2048).
+// ---------------------------------------------------------------------------
+__global__ void tp2_allreduce_bf16_fused_cta_kernel(DeviceCommHandle handle,
+                                                    std::uint32_t slot,
+                                                    const __nv_bfloat16* __restrict__ partial_in,
+                                                    __nv_bfloat16* __restrict__ reduced_out,
+                                                    std::size_t num_elems,
+                                                    bool direct_tx) {
+    const int tid      = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+    if (!direct_tx) {
+        if (is_16b_aligned(partial_in)) {
+            const std::size_t vec_n = num_elems >> 3;
+            const auto* src4        = reinterpret_cast<const uint4*>(partial_in);
+            auto* dst4              = reinterpret_cast<uint4*>(tx);
+            for (std::size_t i = tid; i < vec_n; i += nthreads) { dst4[i] = src4[i]; }
+            for (std::size_t i = (vec_n << 3) + tid; i < num_elems; i += nthreads) {
+                tx[i] = partial_in[i];
+            }
+        } else {
+            for (std::size_t i = tid; i < num_elems; i += nthreads) { tx[i] = partial_in[i]; }
+        }
+        // Flush every thread's global writes to system coherence domain before thread 0 rings proxy.
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        signal_and_wait_device(handle, slot,
+                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+    }
+    __syncthreads();
+
+    if (is_16b_aligned(reduced_out)) {
+        const std::size_t vec_n = num_elems >> 3;
+        const auto* tx4         = reinterpret_cast<const uint4*>(tx);
+        const auto* rx4         = reinterpret_cast<const uint4*>(rx);
+        auto* out4              = reinterpret_cast<uint4*>(reduced_out);
+        for (std::size_t i = tid; i < vec_n; i += nthreads) {
+            const uint4 a = tx4[i];
+            const uint4 b = ld_cv_u4(rx4 + i);
+            uint4 r;
+            r.x     = add_bf16x2_bits(a.x, b.x);
+            r.y     = add_bf16x2_bits(a.y, b.y);
+            r.z     = add_bf16x2_bits(a.z, b.z);
+            r.w     = add_bf16x2_bits(a.w, b.w);
+            out4[i] = r;
+        }
+        for (std::size_t i = (vec_n << 3) + tid; i < num_elems; i += nthreads) {
+            reduced_out[i] = add_bf16_scalar(tx[i], ld_cv_u16(rx + i));
+        }
+    } else {
+        for (std::size_t i = tid; i < num_elems; i += nthreads) {
+            reduced_out[i] = add_bf16_scalar(tx[i], ld_cv_u16(rx + i));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-CTA pipeline kernels for large prefill payloads (bytes > 64 KiB).
+// ---------------------------------------------------------------------------
+__global__ void tp2_copy_bf16_to_tx_kernel(const __nv_bfloat16* __restrict__ src,
+                                           __nv_bfloat16* __restrict__ tx_dst,
+                                           std::size_t num_elems) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+    if (is_16b_aligned(src)) {
+        const std::size_t vec_n = num_elems >> 3;
+        const auto* src4        = reinterpret_cast<const uint4*>(src);
+        auto* dst4              = reinterpret_cast<uint4*>(tx_dst);
+        for (std::size_t i = idx; i < vec_n; i += stride) { dst4[i] = src4[i]; }
+        for (std::size_t i = (vec_n << 3) + idx; i < num_elems; i += stride) { tx_dst[i] = src[i]; }
+    } else {
+        for (std::size_t i = idx; i < num_elems; i += stride) { tx_dst[i] = src[i]; }
+    }
+}
+
+__global__ void tp2_signal_and_wait_kernel(DeviceCommHandle handle,
+                                           std::uint32_t slot,
+                                           std::uint32_t bytes) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        signal_and_wait_device(handle, slot, bytes);
+    }
+}
+
+__global__ void tp2_reduce_bf16_kernel(const __nv_bfloat16* __restrict__ tx,
+                                       const __nv_bfloat16* __restrict__ rx,
+                                       __nv_bfloat16* __restrict__ out,
+                                       std::size_t num_elems) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+    if (is_16b_aligned(out)) {
+        const std::size_t vec_n = num_elems >> 3;
+        const auto* tx4         = reinterpret_cast<const uint4*>(tx);
+        const auto* rx4         = reinterpret_cast<const uint4*>(rx);
+        auto* out4              = reinterpret_cast<uint4*>(out);
+        for (std::size_t i = idx; i < vec_n; i += stride) {
+            const uint4 a = tx4[i];
+            const uint4 b = ld_cv_u4(rx4 + i);
+            uint4 r;
+            r.x     = add_bf16x2_bits(a.x, b.x);
+            r.y     = add_bf16x2_bits(a.y, b.y);
+            r.z     = add_bf16x2_bits(a.z, b.z);
+            r.w     = add_bf16x2_bits(a.w, b.w);
+            out4[i] = r;
+        }
+        for (std::size_t i = (vec_n << 3) + idx; i < num_elems; i += stride) {
+            out[i] = add_bf16_scalar(tx[i], ld_cv_u16(rx + i));
+        }
+    } else {
+        for (std::size_t i = idx; i < num_elems; i += stride) {
+            out[i] = add_bf16_scalar(tx[i], ld_cv_u16(rx + i));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional fused AllReduce + scale + residual add kernels.
+// ---------------------------------------------------------------------------
+__global__ void tp2_allreduce_bf16_add_scale_fused_cta_kernel(
+    DeviceCommHandle handle,
+    std::uint32_t slot,
+    const __nv_bfloat16* __restrict__ partial_in,
+    const __nv_bfloat16* __restrict__ residual_in,
+    __nv_bfloat16* __restrict__ reduced_out,
+    float scale,
+    std::size_t num_elems,
+    bool direct_tx) {
+    const int tid      = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+    if (!direct_tx) {
+        if (is_16b_aligned(partial_in)) {
+            const std::size_t vec_n = num_elems >> 3;
+            const auto* src4        = reinterpret_cast<const uint4*>(partial_in);
+            auto* dst4              = reinterpret_cast<uint4*>(tx);
+            for (std::size_t i = tid; i < vec_n; i += nthreads) { dst4[i] = src4[i]; }
+            for (std::size_t i = (vec_n << 3) + tid; i < num_elems; i += nthreads) {
+                tx[i] = partial_in[i];
+            }
+        } else {
+            for (std::size_t i = tid; i < num_elems; i += nthreads) { tx[i] = partial_in[i]; }
+        }
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        signal_and_wait_device(handle, slot,
+                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+    }
+    __syncthreads();
+
+    const bool has_res = (residual_in != nullptr);
+    const bool aligned = is_16b_aligned(reduced_out) && (!has_res || is_16b_aligned(residual_in));
+
+    if (aligned) {
+        const std::size_t vec_n = num_elems >> 3;
+        const auto* tx4         = reinterpret_cast<const uint4*>(tx);
+        const auto* rx4         = reinterpret_cast<const uint4*>(rx);
+        const auto* res4        = reinterpret_cast<const uint4*>(residual_in);
+        auto* out4              = reinterpret_cast<uint4*>(reduced_out);
+        for (std::size_t i = tid; i < vec_n; i += nthreads) {
+            const uint4 a = tx4[i];
+            const uint4 b = ld_cv_u4(rx4 + i);
+            const uint4 c = has_res ? res4[i] : make_uint4(0, 0, 0, 0);
+            uint4 r;
+            r.x     = add_scale_bf16x2_bits(a.x, b.x, c.x, has_res, scale);
+            r.y     = add_scale_bf16x2_bits(a.y, b.y, c.y, has_res, scale);
+            r.z     = add_scale_bf16x2_bits(a.z, b.z, c.z, has_res, scale);
+            r.w     = add_scale_bf16x2_bits(a.w, b.w, c.w, has_res, scale);
+            out4[i] = r;
+        }
+        for (std::size_t i = (vec_n << 3) + tid; i < num_elems; i += nthreads) {
+            const std::uint16_t b_bits = ld_cv_u16(rx + i);
+            const float sum = __bfloat162float(tx[i]) +
+                              __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b_bits));
+            const float res = has_res ? __bfloat162float(residual_in[i]) : 0.0f;
+            reduced_out[i]  = __float2bfloat16_rn(fmaf(scale, sum, res));
+        }
+    } else {
+        for (std::size_t i = tid; i < num_elems; i += nthreads) {
+            const std::uint16_t b_bits = ld_cv_u16(rx + i);
+            const float sum = __bfloat162float(tx[i]) +
+                              __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b_bits));
+            const float res = has_res ? __bfloat162float(residual_in[i]) : 0.0f;
+            reduced_out[i]  = __float2bfloat16_rn(fmaf(scale, sum, res));
+        }
+    }
+}
+
+__global__ void tp2_reduce_bf16_add_scale_kernel(const __nv_bfloat16* __restrict__ tx,
+                                                 const __nv_bfloat16* __restrict__ rx,
+                                                 const __nv_bfloat16* __restrict__ residual_in,
+                                                 __nv_bfloat16* __restrict__ out,
+                                                 float scale,
+                                                 std::size_t num_elems) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const bool has_res       = (residual_in != nullptr);
+    const bool aligned       = is_16b_aligned(out) && (!has_res || is_16b_aligned(residual_in));
+
+    if (aligned) {
+        const std::size_t vec_n = num_elems >> 3;
+        const auto* tx4         = reinterpret_cast<const uint4*>(tx);
+        const auto* rx4         = reinterpret_cast<const uint4*>(rx);
+        const auto* res4        = reinterpret_cast<const uint4*>(residual_in);
+        auto* out4              = reinterpret_cast<uint4*>(out);
+        for (std::size_t i = idx; i < vec_n; i += stride) {
+            const uint4 a = tx4[i];
+            const uint4 b = ld_cv_u4(rx4 + i);
+            const uint4 c = has_res ? res4[i] : make_uint4(0, 0, 0, 0);
+            uint4 r;
+            r.x     = add_scale_bf16x2_bits(a.x, b.x, c.x, has_res, scale);
+            r.y     = add_scale_bf16x2_bits(a.y, b.y, c.y, has_res, scale);
+            r.z     = add_scale_bf16x2_bits(a.z, b.z, c.z, has_res, scale);
+            r.w     = add_scale_bf16x2_bits(a.w, b.w, c.w, has_res, scale);
+            out4[i] = r;
+        }
+        for (std::size_t i = (vec_n << 3) + idx; i < num_elems; i += stride) {
+            const std::uint16_t b_bits = ld_cv_u16(rx + i);
+            const float sum = __bfloat162float(tx[i]) +
+                              __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b_bits));
+            const float res = has_res ? __bfloat162float(residual_in[i]) : 0.0f;
+            out[i]          = __float2bfloat16_rn(fmaf(scale, sum, res));
+        }
+    } else {
+        for (std::size_t i = idx; i < num_elems; i += stride) {
+            const std::uint16_t b_bits = ld_cv_u16(rx + i);
+            const float sum = __bfloat162float(tx[i]) +
+                              __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b_bits));
+            const float res = has_res ? __bfloat162float(residual_in[i]) : 0.0f;
+            out[i]          = __float2bfloat16_rn(fmaf(scale, sum, res));
+        }
+    }
+}
+
+__global__ void tp1_bf16_add_scale_kernel(const __nv_bfloat16* __restrict__ in,
+                                          const __nv_bfloat16* __restrict__ residual_in,
+                                          __nv_bfloat16* __restrict__ out,
+                                          float scale,
+                                          std::size_t num_elems) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const bool has_res       = (residual_in != nullptr);
+    for (std::size_t i = idx; i < num_elems; i += stride) {
+        const float v = __bfloat162float(in[i]);
+        const float r = has_res ? __bfloat162float(residual_in[i]) : 0.0f;
+        out[i]        = __float2bfloat16_rn(fmaf(scale, v, r));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TopKPair exchange kernels (8 bytes per TopKPair).
+// ---------------------------------------------------------------------------
+__global__ void tp2_exchange_topk_fused_cta_kernel(DeviceCommHandle handle,
+                                                   std::uint32_t slot,
+                                                   const TopKPair* __restrict__ local_topk,
+                                                   TopKPair* __restrict__ peer_topk,
+                                                   std::size_t count,
+                                                   bool direct_tx,
+                                                   bool direct_rx) {
+    const int tid      = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    auto* tx = handle.tx_buf_as<std::uint64_t>(slot);
+    auto* rx = handle.rx_buf_as<const std::uint64_t>(slot);
+
+    if (!direct_tx) {
+        const auto* src = reinterpret_cast<const std::uint64_t*>(local_topk);
+        for (std::size_t i = tid; i < count; i += nthreads) { tx[i] = src[i]; }
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        signal_and_wait_device(handle, slot, static_cast<std::uint32_t>(count * sizeof(TopKPair)));
+    }
+    __syncthreads();
+
+    if (!direct_rx) {
+        auto* dst = reinterpret_cast<std::uint64_t*>(peer_topk);
+        for (std::size_t i = tid; i < count; i += nthreads) { dst[i] = ld_cv_u64(rx + i); }
+    }
+}
+
+__global__ void tp2_copy_u64_to_tx_kernel(const std::uint64_t* __restrict__ src,
+                                          std::uint64_t* __restrict__ dst,
+                                          std::size_t count) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = idx; i < count; i += stride) { dst[i] = src[i]; }
+}
+
+__global__ void tp2_copy_rx_u64_cv_kernel(const std::uint64_t* __restrict__ rx,
+                                          std::uint64_t* __restrict__ dst,
+                                          std::size_t count) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = idx; i < count; i += stride) { dst[i] = ld_cv_u64(rx + i); }
+}
+
+int bulk_grid_size(std::size_t work_items) {
+    const std::size_t blocks = (work_items + kBulkThreads - 1) / kBulkThreads;
+    return static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(blocks, 1), kMaxBulkBlocks));
+}
+
+void validate_launch(const DeviceCommHandle& handle,
+                     std::uint32_t slot,
+                     std::size_t bytes,
+                     const void* output_ptr) {
+    if (handle.d_slab_base == nullptr) {
+        throw std::logic_error("DeviceCommHandle is uninitialized for TP=2 launch");
+    }
+    if (!is_valid_slot(slot)) {
+        throw std::out_of_range("TP=2 comm launch: invalid slot " + std::to_string(slot));
+    }
+    if (bytes > slot_capacity(slot)) {
+        throw std::invalid_argument("TP=2 comm launch: payload " + std::to_string(bytes) +
+                                    " bytes exceeds slot " + std::to_string(slot) +
+                                    " capacity (" + std::to_string(slot_capacity(slot)) + ")");
+    }
+    if (output_ptr != nullptr && output_ptr == handle.tx_buf(slot)) {
+        throw std::invalid_argument(
+            "TP=2 comm launch: output buffer must not alias handle.tx_buf(slot) while TX DMA may "
+            "still be in flight");
+    }
+}
+
+} // namespace
+
+void launch_tp2_allreduce_bf16(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               std::uint32_t slot,
+                               const __nv_bfloat16* partial_in,
+                               __nv_bfloat16* reduced_out,
+                               std::size_t num_elems) {
+    if (num_elems == 0) { return; }
+
+    if (handle.world_size <= 1) {
+        if (partial_in != reduced_out) {
+            const cudaError_t err = cudaMemcpyAsync(reduced_out, partial_in,
+                                                    num_elems * sizeof(__nv_bfloat16),
+                                                    cudaMemcpyDeviceToDevice, stream);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("cudaMemcpyAsync failed: ") +
+                                         cudaGetErrorString(err));
+            }
+        }
+        return;
+    }
+
+    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    validate_launch(handle, slot, bytes, reduced_out);
+
+    const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
+
+    if (bytes <= kFusedSingleCtaMaxBytes) {
+        tp2_allreduce_bf16_fused_cta_kernel<<<1, kFusedThreads, 0, stream>>>(
+            handle, slot, partial_in, reduced_out, num_elems, direct_tx);
+    } else {
+        auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+        auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+        const int grid = bulk_grid_size((num_elems + 7) >> 3);
+        if (!direct_tx) {
+            tp2_copy_bf16_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, tx,
+                                                                          num_elems);
+        }
+        tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
+            handle, slot, static_cast<std::uint32_t>(bytes));
+        tp2_reduce_bf16_kernel<<<grid, kBulkThreads, 0, stream>>>(tx, rx, reduced_out, num_elems);
+    }
+}
+
+void launch_tp2_allreduce_bf16_add_scale(cudaStream_t stream,
+                                         const DeviceCommHandle& handle,
+                                         std::uint32_t slot,
+                                         const __nv_bfloat16* partial_in,
+                                         const __nv_bfloat16* residual_in,
+                                         __nv_bfloat16* reduced_out,
+                                         float scale,
+                                         std::size_t num_elems) {
+    if (num_elems == 0) { return; }
+
+    if (handle.world_size <= 1) {
+        const int grid = bulk_grid_size(num_elems);
+        tp1_bf16_add_scale_kernel<<<grid, kBulkThreads, 0, stream>>>(
+            partial_in, residual_in, reduced_out, scale, num_elems);
+        return;
+    }
+
+    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    validate_launch(handle, slot, bytes, reduced_out);
+
+    const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
+
+    if (bytes <= kFusedSingleCtaMaxBytes) {
+        tp2_allreduce_bf16_add_scale_fused_cta_kernel<<<1, kFusedThreads, 0, stream>>>(
+            handle, slot, partial_in, residual_in, reduced_out, scale, num_elems, direct_tx);
+    } else {
+        auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+        auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+        const int grid = bulk_grid_size((num_elems + 7) >> 3);
+        if (!direct_tx) {
+            tp2_copy_bf16_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, tx,
+                                                                          num_elems);
+        }
+        tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
+            handle, slot, static_cast<std::uint32_t>(bytes));
+        tp2_reduce_bf16_add_scale_kernel<<<grid, kBulkThreads, 0, stream>>>(
+            tx, rx, residual_in, reduced_out, scale, num_elems);
+    }
+}
+
+void launch_tp2_exchange_topk(cudaStream_t stream,
+                              const DeviceCommHandle& handle,
+                              std::uint32_t slot,
+                              const TopKPair* local_topk,
+                              TopKPair* peer_topk,
+                              int T,
+                              int K) {
+    if (T <= 0 || K <= 0 || handle.world_size <= 1) { return; }
+
+    const std::size_t count = static_cast<std::size_t>(T) * static_cast<std::size_t>(K);
+    const std::size_t bytes = count * sizeof(TopKPair);
+    validate_launch(handle, slot, bytes, peer_topk);
+
+    const bool direct_tx = (static_cast<const void*>(local_topk) == handle.tx_buf(slot));
+    const bool direct_rx = (static_cast<const void*>(peer_topk) == handle.rx_buf(slot));
+
+    if (bytes <= kFusedSingleCtaMaxBytes) {
+        tp2_exchange_topk_fused_cta_kernel<<<1, kBulkThreads, 0, stream>>>(
+            handle, slot, local_topk, peer_topk, count, direct_tx, direct_rx);
+    } else {
+        auto* tx       = handle.tx_buf_as<std::uint64_t>(slot);
+        auto* rx       = handle.rx_buf_as<const std::uint64_t>(slot);
+        const int grid = bulk_grid_size(count);
+        if (!direct_tx) {
+            tp2_copy_u64_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(
+                reinterpret_cast<const std::uint64_t*>(local_topk), tx, count);
+        }
+        tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
+            handle, slot, static_cast<std::uint32_t>(bytes));
+        if (!direct_rx) {
+            tp2_copy_rx_u64_cv_kernel<<<grid, kBulkThreads, 0, stream>>>(
+                rx, reinterpret_cast<std::uint64_t*>(peer_topk), count);
+        }
+    }
+}
+
+} // namespace qwengine::comm

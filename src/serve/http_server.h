@@ -60,6 +60,11 @@ private:
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
+    void handle_metrics(const httplib::Request& req, httplib::Response& res) const;
+    void handle_get_server_info(const httplib::Request& req, httplib::Response& res) const;
+    void handle_get_model_info(const httplib::Request& req, httplib::Response& res) const;
+    void handle_get_load(const httplib::Request& req, httplib::Response& res) const;
+    void handle_tokenize(const httplib::Request& req, httplib::Response& res) const;
     void run_stats_reporter();
     void stop_stats_reporter();
 

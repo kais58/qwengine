@@ -99,9 +99,11 @@ private:
 } // namespace
 
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
-    engine_           = std::make_unique<qwengine::Engine>(options_.engine);
+    engine_ = std::make_unique<qwengine::Engine>(options_.engine);
+    const std::size_t max_running =
+        std::max<std::size_t>(1U, static_cast<std::size_t>(options_.engine.max_running_requests));
     request_capacity_ = std::make_shared<RequestCapacity>(
-        1U + static_cast<std::size_t>(options_.engine.max_pending_requests));
+        max_running + static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
 
 std::shared_ptr<RequestLifetime>
@@ -164,6 +166,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             prepared.thinking_budget.reset();
         }
         prepared.prompt_tokens = static_cast<int>(prompt.summary().prompt_tokens);
+        prepared.image_tokens  = static_cast<int>(prompt.summary().image_tokens);
         prepared.preparation   = prompt.preparation_stats();
         prepared.prepare_seconds =
             std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();

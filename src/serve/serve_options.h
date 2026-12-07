@@ -17,13 +17,22 @@ namespace qwengine::serve {
 
 // Protocol default when the client omits max_tokens. Engine independently clamps the request to
 // its effective context capacity.
-inline constexpr int kDefaultMaxTokens               = 8192;
-inline constexpr std::size_t kDefaultMaxRequestBytes = 64ULL << 20;
-inline constexpr std::string_view kDefaultModelId    = "qwen4-35b-a3b";
+inline constexpr int kDefaultMaxTokens                 = 8192;
+inline constexpr std::size_t kDefaultMaxRequestBytes   = 64ULL << 20;
+inline constexpr std::string_view kDefaultModelId      = "qwen4-35b-a3b";
+inline constexpr std::uint32_t kDefaultServeMaxPending = 128;
+inline constexpr std::uint32_t kDefaultServeTimeoutMs  = 600000;
+
+[[nodiscard]] inline EngineOptions default_serve_engine_options() {
+    EngineOptions options;
+    options.max_pending_requests = kDefaultServeMaxPending;
+    options.pending_timeout_ms   = kDefaultServeTimeoutMs;
+    return options;
+}
 
 struct ServeOptions {
     bool help_requested = false;
-    EngineOptions engine;
+    EngineOptions engine = default_serve_engine_options();
     std::string host = "127.0.0.1";
     int port         = 8002;
     std::string api_key; // empty => no auth

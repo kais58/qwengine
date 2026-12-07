@@ -6,7 +6,9 @@
 #include "kernels/linear/linear.h"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -25,7 +27,9 @@ const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048
                          &detail::kFp8N32768K2048,       &detail::kFp8N49152K2048,
                          &detail::kFp8N512K2048,         &detail::kFp8N2560K2048,
                          &detail::kFp8N12288K2048SwiGlu, &detail::kFp8N2048K6144,
-                         &detail::kFp8N2048K10240};
+                         &detail::kFp8N2048K10240,       &detail::kFp8N6144K2048,
+                         &detail::kFp8N4608K2048,        &detail::kFp8N512K2048SwiGlu,
+                         &detail::kFp8N2048K256,         &detail::kFp8N124160K2048};
 
 const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k) {
     for (const auto* shape : kShapes)
@@ -52,6 +56,24 @@ bool aligned(const void* p, std::uintptr_t a) {
     return (reinterpret_cast<std::uintptr_t>(p) & (a - 1)) == 0;
 }
 
+std::int32_t effective_a8_min_tokens(const Fp8ShapeEntry& shape) {
+    if (shape.a8 == nullptr) return std::numeric_limits<std::int32_t>::max();
+    const char* env = std::getenv("QWENGINE_FP8_A8_MIN_TOKENS");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0') {
+            if (v <= 0) return 0;
+            if (v >= std::numeric_limits<std::int32_t>::max()) {
+                return std::numeric_limits<std::int32_t>::max();
+            }
+            return static_cast<std::int32_t>(v);
+        }
+    }
+    return shape.a8_min_tokens;
+}
+
 } // namespace
 
 const char* linear_epilogue_name(LinearEpilogue epilogue) {
@@ -73,7 +95,7 @@ bool linear_fp8_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilog
 
 std::int32_t linear_fp8_a8_min_tokens(std::int32_t n, std::int32_t k) {
     const auto& shape = require_shape(n, k);
-    return shape.a8 == nullptr ? std::numeric_limits<std::int32_t>::max() : shape.a8_min_tokens;
+    return effective_a8_min_tokens(shape);
 }
 
 bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) { return require_shape(n, k).a8 != nullptr; }
@@ -108,7 +130,9 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
 
     bool use_a8 = false;
     switch (path) {
-    case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
+    case Fp8LinearPath::Auto:
+        use_a8 = shape.a8 != nullptr && tokens >= effective_a8_min_tokens(shape);
+        break;
     case Fp8LinearPath::A16: use_a8 = false; break;
     case Fp8LinearPath::A8:
         if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");

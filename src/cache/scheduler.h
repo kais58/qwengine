@@ -1,0 +1,300 @@
+#pragma once
+
+#include "cache/gdn_pool_allocator.h"
+#include "cache/kv_allocator.h"
+#include "cache/radix_tree.h"
+#include "core/model_dims.h"
+#include "qwengine/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace qwengine::cache {
+
+struct SchedulerConfig {
+    int max_running = 32;
+    int max_pending = 128;
+    int prefill_chunk_size = 1024;
+    int checkpoint_interval = 1024;
+    int decode_priority_ratio = 2;
+    int reserve_pages_per_running = 4;
+    int default_spec_width = 8;
+    int high_batch_spec_width = 4;
+    int high_batch_threshold = 12;
+};
+
+// Rank 0 -> Rank 1 broadcastable execution plan for a single engine step.
+struct StepPlan {
+    enum class Kind : std::uint8_t {
+        Idle = 0,
+        PrefillChunk = 1,
+        DecodeBatch = 2,
+    };
+
+    struct CheckpointOp {
+        enum class Type : std::uint8_t {
+            Restore = 0,
+            Save = 1,
+        };
+        using enum Type;
+
+        Type type = Restore;
+        std::int32_t active_slot = -1;
+        std::int32_t ckpt_slot = -1;
+        // Optional DFlash2 tip ring slot (>= 0 only for warm leaf restore / leaf gen-end save).
+        std::int32_t dflash_tip_slot = -1;
+
+        [[nodiscard]] bool operator==(const CheckpointOp&) const noexcept = default;
+    };
+
+    struct PrefillChunkPlan {
+        std::int32_t active_slot = -1;
+        std::uint64_t request_id = 0;
+        std::uint32_t start_pos = 0;
+        std::vector<TokenId> tokens;
+        // Physical KV pages covering [start_pos .. start_pos + tokens.size()).
+        std::vector<std::int32_t> kv_pages_for_chunk;
+        // Delta (or initial full) update to the request's physical block table starting at
+        // `block_table_offset` pages so Rank 1 stays bit-identical without resending all pages.
+        std::uint32_t block_table_offset = 0;
+        std::vector<std::int32_t> block_table_delta;
+        bool is_final_chunk = false;
+        // True on cold start (start_pos == 0 with no Restore op) to zero active GDN/PLE state.
+        bool reset_active_slot = false;
+        ResolvedSamplingParameters sampling;
+
+        [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
+    };
+
+    struct DecodeEntry {
+        std::int32_t active_slot = -1;
+        std::uint64_t request_id = 0;
+        std::uint32_t pos = 0;
+        TokenId last_token = 0;
+        std::int32_t spec_width = 1;
+        std::uint32_t block_table_offset = 0;
+        std::vector<std::int32_t> kv_pages_delta;
+        ResolvedSamplingParameters sampling;
+        bool enable_dflash = false;
+
+        [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
+    };
+
+    Kind kind = Kind::Idle;
+    std::uint64_t step_id = 0;
+    std::vector<CheckpointOp> pre_ops;
+    std::vector<CheckpointOp> post_ops;
+    PrefillChunkPlan prefill;
+    std::vector<DecodeEntry> decode_entries;
+
+    [[nodiscard]] bool operator==(const StepPlan& other) const noexcept;
+
+    // Exact little-endian binary serialization for Rank 0 -> Rank 1 OOB broadcast.
+    [[nodiscard]] std::vector<std::uint8_t> serialize() const;
+    [[nodiscard]] static StepPlan deserialize(std::span<const std::uint8_t> bytes);
+};
+
+struct RequestSpec {
+    std::uint64_t request_id = 0;  // 0 = scheduler assigns monotonic ID
+    std::vector<TokenId> prompt_tokens;
+    // Optional per-page vision hashes (empty for text-only requests).
+    std::vector<std::uint64_t> page_vision_hashes;
+    std::uint32_t max_new_tokens = 256;
+    ResolvedSamplingParameters sampling;
+    std::vector<TokenId> stop_tokens{dims::kEosToken};
+    bool allow_prefix_reuse = true;
+    bool enable_dflash = true;
+};
+
+struct PrefillChunkResult {
+    std::uint64_t request_id = 0;
+    // Sampled first token produced when `is_final_chunk == true`.
+    std::optional<TokenId> first_generated_token;
+};
+
+struct DecodeStepResult {
+    std::uint64_t request_id = 0;
+    // Newly accepted tokens (1..spec_width). The final element becomes the next step's last_token.
+    std::vector<TokenId> accepted_tokens;
+    bool finished = false;
+};
+
+struct CompletedRequestInfo {
+    std::uint64_t request_id = 0;
+    FinishReason finish_reason = FinishReason::None;
+    std::uint32_t prompt_tokens = 0;
+    std::uint32_t matched_prefix_tokens = 0;
+    std::vector<TokenId> generated_tokens;
+};
+
+struct SchedulerMetrics {
+    std::uint64_t submitted_requests = 0;
+    std::uint64_t completed_requests = 0;
+    std::uint64_t cancelled_requests = 0;
+    std::uint64_t preemptions_total = 0;
+    std::uint64_t context_capacity_aborts = 0;
+    std::uint64_t prefill_steps = 0;
+    std::uint64_t decode_steps = 0;
+    std::uint64_t idle_steps = 0;
+    std::size_t waiting_requests = 0;
+    std::size_t prefilling_requests = 0;
+    std::size_t decoding_requests = 0;
+};
+
+// Continuous batching chunked-prefill scheduler with decode-priority interleaving, Level-3 GDN
+// checkpointing, instant cancellation, and KV-pressure preemption safety.
+class Scheduler {
+public:
+    Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc, ActiveSlotPool& active_pool,
+              GdnCheckpointPool& gdn_pool, DFlashTipCache& dflash_tips, RadixTree& radix_tree);
+
+    // Enqueues a new request. Throws RequestError(InvalidRequest) on empty prompt or
+    // RequestError(Overloaded) when waiting queue is at `max_pending`. Returns assigned request_id.
+    std::uint64_t submit_request(RequestSpec spec);
+
+    // Immediately removes a waiting request, or marks a running request cancelled to be reaped at
+    // the top of `next_step()` (or upon completion of its in-flight step). Returns true if found.
+    bool cancel_request(std::uint64_t request_id);
+
+    // Produces the next Rank-0/Rank-1 executable StepPlan (Idle, PrefillChunk, or DecodeBatch).
+    [[nodiscard]] StepPlan next_step();
+
+    // Commits completed prefill chunk progress, aligned 64-tok Radix prefix segments + checkpoints,
+    // and transitions final chunks into the decoding set.
+    void finish_prefill_chunk(const PrefillChunkResult& result);
+
+    // Commits decode step tokens, triggers stop/max_new_tokens retirement, saves aligned gen-end
+    // checkpoints (returned so caller can enqueue final D2D copies on the current stream before
+    // the next step reuses freed active slots), and releases finished/cancelled requests.
+    std::vector<StepPlan::CheckpointOp> finish_decode_step(
+        std::span<const DecodeStepResult> results);
+
+    // Drains recently completed/cancelled request summaries.
+    [[nodiscard]] std::vector<CompletedRequestInfo> take_completed();
+
+    [[nodiscard]] bool empty() const noexcept {
+        return waiting_.empty() && prefilling_.empty() && decoding_.empty();
+    }
+    [[nodiscard]] bool step_in_flight() const noexcept { return step_in_flight_; }
+    [[nodiscard]] std::size_t waiting_count() const noexcept { return waiting_.size(); }
+    [[nodiscard]] std::size_t running_count() const noexcept {
+        return prefilling_.size() + decoding_.size();
+    }
+    [[nodiscard]] std::size_t prefilling_count() const noexcept { return prefilling_.size(); }
+    [[nodiscard]] std::size_t decoding_count() const noexcept { return decoding_.size(); }
+    [[nodiscard]] const SchedulerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] SchedulerMetrics metrics() const noexcept;
+
+    // Verifies scheduler + allocator + radix invariants when idle or between steps.
+    void validate_invariants() const;
+
+private:
+    struct PendingRequest {
+        std::uint64_t request_id = 0;
+        std::vector<TokenId> prompt_tokens;
+        std::vector<std::uint64_t> page_vision_hashes;
+        std::uint32_t original_prompt_tokens = 0;
+        std::uint32_t max_new_tokens = 0;
+        ResolvedSamplingParameters sampling;
+        std::vector<TokenId> stop_tokens;
+        bool allow_prefix_reuse = true;
+        bool enable_dflash = true;
+        // Preserved across preemption so metrics and completion info remain accurate.
+        std::vector<TokenId> generated_tokens;
+        bool resumed_from_preemption = false;
+        std::uint32_t initial_matched_tokens = 0;
+    };
+
+    struct RunningRequest {
+        std::uint64_t request_id = 0;
+        std::int32_t active_slot = -1;
+        RadixNodeId locked_node_id = kInvalidNodeId;
+
+        std::vector<TokenId> prompt_tokens;
+        std::vector<std::uint64_t> page_vision_hashes;
+        std::uint32_t original_prompt_tokens = 0;
+        std::uint32_t max_new_tokens = 0;
+        ResolvedSamplingParameters sampling;
+        std::vector<TokenId> stop_tokens;
+        bool allow_prefix_reuse = true;
+        bool enable_dflash = true;
+
+        // Full token stream: prompt_tokens + generated_tokens.
+        // Tokens [0 .. pos) have been processed through KV/GDN.
+        std::vector<TokenId> all_tokens;
+        std::vector<TokenId> generated_tokens;
+        std::uint32_t matched_tokens = 0;
+        std::uint32_t initial_matched_tokens = 0;
+        std::uint32_t prefill_pos = 0;
+        std::uint32_t pos = 0;
+        std::uint32_t committed_tokens = 0;
+        std::uint32_t last_ckpt_pos = 0;
+        TokenId last_token = 0;
+
+        // Physical KV block table: matched pages (pinned by locked_node_id) + allocated_pages.
+        std::vector<std::int32_t> block_table;
+        // Pages allocated directly for this request (must be decref'd on release/preempt).
+        std::vector<std::int32_t> allocated_pages;
+
+        std::int32_t pending_restore_ckpt = -1;
+        std::int32_t pending_restore_dflash_tip = -1;
+        bool needs_full_block_table_sync = true;
+        bool has_run_any_step = false;
+        bool cancelled = false;
+        bool is_decoding = false;
+        std::uint64_t admit_seq = 0;
+
+        // In-flight prefill chunk tracking.
+        std::uint32_t in_flight_end_pos = 0;
+        bool in_flight_final_chunk = false;
+        std::int32_t in_flight_save_ckpt = -1;
+        std::uint32_t in_flight_save_pos = 0;
+    };
+
+    void reap_cancelled();
+    void admit_waiting();
+    StepPlan build_prefill_step();
+    StepPlan build_decode_step();
+    bool ensure_kv_pages_for_request(RunningRequest& requester, std::size_t needed,
+                                     StepPlan* active_decode_plan);
+    bool preempt_victim(std::uint64_t protected_request_id, StepPlan* active_decode_plan);
+    void preempt_request(std::uint64_t victim_id, StepPlan* active_decode_plan);
+    void commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
+                                 std::int32_t ckpt_slot, bool attach_dflash_tip,
+                                 std::int32_t* out_tip_slot);
+    void release_running_request(std::uint64_t request_id, FinishReason reason);
+    [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
+    [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
+    void erase_from_phase_list(std::uint64_t request_id);
+
+    SchedulerConfig config_;
+    KvBlockAllocator& kv_alloc_;
+    ActiveSlotPool& active_pool_;
+    GdnCheckpointPool& gdn_pool_;
+    DFlashTipCache& dflash_tips_;
+    RadixTree& radix_;
+
+    std::uint64_t next_request_id_ = 1;
+    std::uint64_t step_id_ = 0;
+    std::uint64_t admit_clock_ = 0;
+    int consecutive_decode_steps_ = 0;
+    bool step_in_flight_ = false;
+    StepPlan::Kind in_flight_kind_ = StepPlan::Kind::Idle;
+    std::uint64_t in_flight_prefill_req_ = 0;
+    std::vector<std::uint64_t> in_flight_decode_reqs_;
+
+    std::deque<PendingRequest> waiting_;
+    std::unordered_map<std::uint64_t, RunningRequest> running_;
+    std::deque<std::uint64_t> prefilling_;
+    std::vector<std::uint64_t> decoding_;
+    std::vector<CompletedRequestInfo> completed_;
+
+    SchedulerMetrics metrics_{};
+};
+
+}  // namespace qwengine::cache

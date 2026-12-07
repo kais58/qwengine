@@ -52,3 +52,17 @@ target_link_libraries(test_draft_shape PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME draft_shape COMMAND test_draft_shape)
+
+if(TARGET qwengine_comm)
+  add_executable(test_comm_cpu test_comm_cpu.cpp)
+  qwengine_internal_includes(test_comm_cpu)
+  target_link_libraries(test_comm_cpu PRIVATE qwengine_comm)
+  add_test(NAME comm_cpu COMMAND test_comm_cpu)
+endif()
+
+if(TARGET qwengine_cache)
+  add_executable(test_radix_scheduler test_radix_scheduler.cpp)
+  qwengine_internal_includes(test_radix_scheduler)
+  target_link_libraries(test_radix_scheduler PRIVATE qwengine_cache)
+  add_test(NAME radix_scheduler COMMAND test_radix_scheduler)
+endif()

@@ -31,20 +31,21 @@ constexpr int kPrefillNormWarps = 8;
 
 // One warp per (token, value head); each lane owns 4 consecutive dims. Programmatic dependent
 // (pdl.cuh): the weight loads before pdl_wait(), core and z after it.
-template <int NormWarps>
+template <int TpSize, int NormWarps>
 __global__ void __launch_bounds__(NormWarps * kWarpSize)
     gdn_out_norm_kernel(const __nv_bfloat16* __restrict__ core, const __nv_bfloat16* __restrict__ z,
                         std::int64_t z_ld, const float* __restrict__ w,
                         __nv_bfloat16* __restrict__ out, std::int64_t rows) {
+    using G = gdn::TpGeometry<TpSize>;
     pdl_trigger();
     const int lane         = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * NormWarps + threadIdx.x / kWarpSize;
     if (row >= rows) { return; }
-    const std::int64_t t = row / gdn_dims::kValueHeads;
-    const std::int64_t h = row - t * gdn_dims::kValueHeads;
+    const std::int64_t t = row / G::kVHeads;
+    const std::int64_t h = row - t * G::kVHeads;
     const int d          = lane * 4;
 
-    const std::int64_t core_offset = t * gdn_dims::kValueDim + h * gdn_dims::kHeadDim + d;
+    const std::int64_t core_offset = t * G::kValueDim + h * gdn_dims::kHeadDim + d;
     const float4 weight            = load_vec<float4>(w + d);
     pdl_wait();
     const Bf16x4Pack c_pack = load_vec<Bf16x4Pack>(pdl_coherent(core) + core_offset);
@@ -72,38 +73,66 @@ __global__ void __launch_bounds__(NormWarps * kWarpSize)
     store_vec(out + core_offset, result);
 }
 
+template <int TpSize>
+void launch_gating(const float* ab, const float* A_log, const float* dt_bias, float* g, float* beta,
+                   std::int32_t tokens, cudaStream_t stream) {
+    using G = gdn::TpGeometry<TpSize>;
+    constexpr int kThreads = 256;
+    const std::int64_t n   = static_cast<std::int64_t>(tokens) * G::kVHeads;
+    CUDA_CHECK(pdl_launch(gdn::gating_kernel<TpSize>,
+                          dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)),
+                          dim3(kThreads), 0, stream, ab, A_log, dt_bias, g, beta, n));
+}
+
+template <int TpSize>
+void launch_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
+                     const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream) {
+    using G = gdn::TpGeometry<TpSize>;
+    const std::int64_t rows = static_cast<std::int64_t>(tokens) * G::kVHeads;
+    if (tokens <= 16) {
+        CUDA_CHECK(pdl_launch(
+            gdn_out_norm_kernel<TpSize, kDecodeNormWarps>,
+            dim3(static_cast<unsigned>((rows + kDecodeNormWarps - 1) / kDecodeNormWarps)),
+            dim3(kDecodeNormWarps * kWarpSize), 0, stream, core, z, std::int64_t(z_ld), w, out,
+            rows));
+    } else {
+        gdn_out_norm_kernel<TpSize, kPrefillNormWarps><<<
+            static_cast<unsigned>((rows + kPrefillNormWarps - 1) / kPrefillNormWarps),
+            kPrefillNormWarps * kWarpSize, 0, stream>>>(core, z, std::int64_t(z_ld), w, out, rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 } // namespace
 
 void gdn_gating(const float* ab, const float* A_log, const float* dt_bias, float* g, float* beta,
-                std::int32_t tokens, cudaStream_t stream) {
+                std::int32_t tokens, cudaStream_t stream, std::int32_t tp_size) {
     constexpr const char* kOp = "gdn_gating";
     require(aligned(ab, 4) && aligned(A_log, 4) && aligned(dt_bias, 4) && aligned(g, 4) &&
                 aligned(beta, 4),
             kOp, "invalid tensor pointer");
     require(tokens >= 1, kOp, "tokens must be positive");
-    constexpr int kThreads = 256;
-    const std::int64_t n   = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
-    CUDA_CHECK(pdl_launch(gdn::gating_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)),
-                          dim3(kThreads), 0, stream, ab, A_log, dt_bias, g, beta, n));
+    require(tp_size == 1 || tp_size == 2, kOp, "tp_size must be 1 or 2");
+    if (tp_size == 1) {
+        launch_gating<1>(ab, A_log, dt_bias, g, beta, tokens, stream);
+    } else {
+        launch_gating<2>(ab, A_log, dt_bias, g, beta, tokens, stream);
+    }
 }
 
 void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
-                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream) {
+                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
+                  std::int32_t tp_size) {
     constexpr const char* kOp = "gdn_out_norm";
     require(aligned(core, 8) && aligned(z, 8) && aligned(w, 16) && aligned(out, 8), kOp,
             "invalid tensor pointer");
-    require(z_ld >= gdn_dims::kValueDim && z_ld % 4 == 0, kOp, "invalid z row stride");
+    require(tp_size == 1 || tp_size == 2, kOp, "tp_size must be 1 or 2");
+    require(z_ld >= gdn_dims::value_dim(tp_size) && z_ld % 4 == 0, kOp, "invalid z row stride");
     require(tokens >= 1, kOp, "tokens must be positive");
-    const std::int64_t rows = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
-    if (tokens <= 16) {
-        CUDA_CHECK(pdl_launch(gdn_out_norm_kernel<kDecodeNormWarps>,
-                              dim3(static_cast<unsigned>((rows + kDecodeNormWarps - 1) / kDecodeNormWarps)),
-                              dim3(kDecodeNormWarps * kWarpSize), 0, stream, core, z, std::int64_t(z_ld), w, out, rows));
+    if (tp_size == 1) {
+        launch_out_norm<1>(core, z, z_ld, w, out, tokens, stream);
     } else {
-        gdn_out_norm_kernel<kPrefillNormWarps><<<
-            static_cast<unsigned>((rows + kPrefillNormWarps - 1) / kPrefillNormWarps),
-            kPrefillNormWarps * kWarpSize, 0, stream>>>(core, z, std::int64_t(z_ld), w, out, rows);
-        CUDA_CHECK(cudaGetLastError());
+        launch_out_norm<2>(core, z, z_ld, w, out, tokens, stream);
     }
 }
 

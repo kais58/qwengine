@@ -59,6 +59,7 @@ GenerationOutcome make_generation_outcome(qwengine::GenerationResult result,
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
+    outcome.image_tokens        = static_cast<int>(result.prompt.image_tokens);
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;

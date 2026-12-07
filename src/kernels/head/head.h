@@ -187,4 +187,53 @@ void mtp_prepare_next_round(const std::int32_t* verify_ids, std::int32_t k,
                             std::int32_t* ar_positions, std::int32_t* ar_valid,
                             cudaStream_t stream);
 
+// ---------------------------------------------------------------- TP=2 col-parallel top-K sampling
+
+// Binary-compatible with comm::TopKPair (4B float logit + 4B int32 global token_id).
+struct alignas(8) LocalTopKEntry {
+    float logit;
+    std::int32_t token_id;
+};
+static_assert(sizeof(LocalTopKEntry) == 8);
+static_assert(offsetof(LocalTopKEntry, logit) == 0);
+static_assert(offsetof(LocalTopKEntry, token_id) == 4);
+
+// Extracts the exact top-K (1 <= K <= 20) (adjusted_logit, vocab_offset + v) entries per row
+// t in [0, T) from local col-parallel logits FP32 [T][V_local]. Applies presence/frequency
+// penalties when `cfg_dev` is non-null and either `token_counts` (U32 [vocab]) or
+// `cfg_dev->token_counts` (I32 [vocab]) is non-null. CUDA-graph capturable (1 CTA per row).
+void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
+                     std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
+                     const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
+                     cudaStream_t stream);
+
+// Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (if non-null) and
+// `token_counts_per_row[t]` (if non-null, else falls back to `cfgs_per_row[t].token_counts`).
+void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V_local,
+                             std::int32_t vocab_offset, std::int32_t K,
+                             const SamplingConfig* cfgs_per_row,
+                             const std::uint32_t* const* token_counts_per_row,
+                             LocalTopKEntry* out_topk, cudaStream_t stream);
+
+// Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
+// (ties broken deterministically by lower token_id, independent of rank ordering), then applies
+// temperature / top_k / min_p / top_p / greedy argmax with counter-based SplitMix64 RNG keyed by
+// (seed, *step_counter_dev, t). Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
+// Pure (does not mutate token_counts); CUDA-graph capturable.
+void head_sample_from_merged_topk(const LocalTopKEntry* local_topk,
+                                  const LocalTopKEntry* peer_topk, std::int32_t T,
+                                  std::int32_t K, const SamplingConfig* cfg_dev,
+                                  std::uint64_t seed, const std::uint64_t* step_counter_dev,
+                                  std::int32_t* sampled_tokens, float* sampled_probs,
+                                  cudaStream_t stream);
+
+// Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (nullable -> greedy),
+// `seeds_per_row[t]` (nullable -> cfgs_per_row[t].seed or 0), and `step_counters_per_row[t]`
+// (nullable -> 0).
+void head_sample_from_merged_topk_batched(
+    const LocalTopKEntry* local_topk, const LocalTopKEntry* peer_topk, std::int32_t T,
+    std::int32_t K, const SamplingConfig* cfgs_per_row, const std::uint64_t* seeds_per_row,
+    const std::uint64_t* step_counters_per_row, std::int32_t* sampled_tokens,
+    float* sampled_probs, cudaStream_t stream);
+
 } // namespace qwengine::kernels
