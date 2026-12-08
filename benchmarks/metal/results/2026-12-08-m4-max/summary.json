@@ -1,0 +1,558 @@
+{
+  "batch": {
+    "requests": 88,
+    "errors": {
+      "tool-choice/required": "{\"error\":{\"message\":\"Only auto and none are supported.\",\"type\":\"invalid_request_error\",\"param\":\"tool_choice\",\"code\":\"unsupported_value\"}}",
+      "tool-choice/named": "{\"error\":{\"message\":\"Only auto and none are supported.\",\"type\":\"invalid_request_error\",\"param\":\"tool_choice\",\"code\":\"unsupported_value\"}}",
+      "fair/short/1": "{'message': 'The engine status is failed.', 'type': 'server_error', 'param': None, 'code': None}",
+      "fair/short/3": "{'message': 'The engine status is failed.', 'type': 'server_error', 'param': None, 'code': None}",
+      "fair/short/2": "{'message': 'The engine status is failed.', 'type': 'server_error', 'param': None, 'code': None}",
+      "fair/short/0": "{'message': 'The engine status is failed.', 'type': 'server_error', 'param': None, 'code': None}",
+      "fair/long": "{'message': 'The engine status is failed.', 'type': 'server_error', 'param': None, 'code': None}"
+    },
+    "wave": {
+      "1": {
+        "completed": 1,
+        "submitted": 1,
+        "aggregate": 81.45872206538587,
+        "per_stream": 83.93000435119475,
+        "p95_ttft": 0.10410900000000112
+      },
+      "2": {
+        "completed": 2,
+        "submitted": 2,
+        "aggregate": 136.32060049224515,
+        "per_stream": 69.23721738324271,
+        "p95_ttft": 0.07082499999999925
+      },
+      "4": {
+        "completed": 4,
+        "submitted": 4,
+        "aggregate": 211.14028952612205,
+        "per_stream": 53.20140497639012,
+        "p95_ttft": 0.05616000000000021
+      },
+      "8": {
+        "completed": 8,
+        "submitted": 8,
+        "aggregate": 334.18135114676573,
+        "per_stream": 42.58901103358298,
+        "p95_ttft": 0.1401849999999989
+      },
+      "16": {
+        "completed": 16,
+        "submitted": 16,
+        "aggregate": 448.50232961702,
+        "per_stream": 28.38774633507552,
+        "p95_ttft": 0.1480320000000006
+      },
+      "24": {
+        "completed": 24,
+        "submitted": 24,
+        "aggregate": 454.8694911762056,
+        "per_stream": 19.178450821903645,
+        "p95_ttft": 0.20029600000000158
+      }
+    },
+    "mixed_status": {
+      "long_completed": false,
+      "shorts_completed": 0,
+      "shorts_submitted": 4,
+      "short_output_events": [
+        147,
+        147,
+        147,
+        145
+      ],
+      "already_streaming": 4,
+      "long_wall": 126.01622599999999
+    },
+    "tools": {
+      "1": {
+        "correct": 1,
+        "total": 1,
+        "cold": 1
+      },
+      "2": {
+        "correct": 2,
+        "total": 2,
+        "cold": 2
+      },
+      "4": {
+        "correct": 4,
+        "total": 4,
+        "cold": 4
+      },
+      "6": {
+        "correct": 5,
+        "total": 6,
+        "cold": 6
+      }
+    },
+    "plain_json": {
+      "exact": 9,
+      "total": 13,
+      "failed": [
+        "plain-json/2",
+        "plain-json/3",
+        "plain-json/7",
+        "plain-json/10"
+      ]
+    }
+  },
+  "cache24": {
+    "requests": 18,
+    "errors": {},
+    "sessions": {
+      "returns": 8,
+      "hit_pct": 99.03713064933501,
+      "median_ttft": 0.08451050000000038,
+      "hit_pct_each": [
+        99.03707270101107,
+        99.03707270101107,
+        99.03707270101107,
+        99.03707270101107,
+        99.03707270101107,
+        99.03753609239654,
+        99.03707270101107,
+        99.03707270101107
+      ],
+      "correct_returns": 8,
+      "correct_prime": 8
+    },
+    "code_effort": [
+      {
+        "case": "effort/code/off",
+        "finish": "stop",
+        "tokens": 8172,
+        "reasoning": 0,
+        "answer": 8171,
+        "time_to_answer": 0.18053800000000209,
+        "wall": 107.286465,
+        "check": {
+          "syntax_ok": true,
+          "test_functions": 43
+        }
+      },
+      {
+        "case": "effort/code/low",
+        "finish": "length",
+        "tokens": 8192,
+        "reasoning": 4990,
+        "answer": 3200,
+        "time_to_answer": 64.536049,
+        "wall": 107.51597200000002,
+        "check": {
+          "syntax_ok": false
+        }
+      }
+    ]
+  },
+  "contexts": {
+    "requests": 72,
+    "errors": {
+      "format/valid/0": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/1": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/2": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/3": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/4": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/5": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/6": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/7": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/8": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/9": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/10": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/11": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/12": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/13": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/14": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/15": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/16": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/17": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/18": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/19": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/20": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/21": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/22": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/23": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/24": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/valid/25": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/invalid/0": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/invalid/1": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/invalid/2": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/invalid/3": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "format/invalid/4": "{\"error\":{\"message\":\"Only the text response format is supported.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"unsupported_value\"}}",
+      "bound/138944": "{\"error\":{\"message\":\"The context length is 131072 tokens, but the request needs 139008 (138944 in the prompt).\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"context_length_exceeded\"}}",
+      "bound/271179": "{\"error\":{\"message\":\"The context length is 131072 tokens, but the request needs 271243 (271179 in the prompt).\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"context_length_exceeded\"}}",
+      "bound/1026196": "{\"error\":{\"message\":\"The context length is 131072 tokens, but the request needs 1026260 (1026196 in the prompt).\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"context_length_exceeded\"}}"
+    },
+    "context": {
+      "context/32010/cold": {
+        "prompt": 32011,
+        "cached": 0,
+        "hits": 3,
+        "ttft": 20.672705,
+        "decode": 70.37660349212038,
+        "client_prefill": 1548.466927767798
+      },
+      "context/32010/warm": {
+        "prompt": 32011,
+        "cached": 32010,
+        "hits": 3,
+        "ttft": 0.09341500000000025,
+        "decode": 69.59216797686264,
+        "client_prefill": 10.704918910239227
+      },
+      "context/127868/cold": {
+        "prompt": 127869,
+        "cached": 0,
+        "hits": 3,
+        "ttft": 93.457533,
+        "decode": 63.191530543650956,
+        "client_prefill": 1368.2043158575564
+      },
+      "context/127868/warm": {
+        "prompt": 127869,
+        "cached": 127868,
+        "hits": 3,
+        "ttft": 12.594331999999994,
+        "decode": 63.728242701234194,
+        "client_prefill": 0.0794007971204825
+      }
+    },
+    "sessions": {
+      "returns": 8,
+      "hit_pct": 0.0,
+      "median_ttft": 1.3255510000000044,
+      "hit_pct_each": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "correct_returns": 8,
+      "correct_prime": 8
+    },
+    "churn": {
+      "returns": 8,
+      "hit_pct": 0.0,
+      "median_ttft": 11.160335499999974,
+      "hit_pct_each": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "correct_returns": 8,
+      "correct_prime": 8
+    },
+    "scans": [
+      {
+        "prompt": 127001,
+        "cached": 0,
+        "ttft": 93.27212099999997,
+        "hits": 3
+      },
+      {
+        "prompt": 127001,
+        "cached": 0,
+        "ttft": 116.41753900000003,
+        "hits": 3
+      }
+    ],
+    "response_format": {
+      "valid": {
+        "submitted": 26,
+        "http_200": 0,
+        "http_400": 26
+      },
+      "invalid": {
+        "submitted": 5,
+        "http_200": 0,
+        "http_400": 5
+      }
+    }
+  },
+  "extended-output": {
+    "requests": 1,
+    "errors": {},
+    "context": {
+      "context/271179/warm-long-output": {
+        "prompt": 271180,
+        "cached": 0,
+        "hits": 3,
+        "ttft": 221.61794600000002,
+        "decode": 43.05171238612558,
+        "client_prefill": 1223.637367345693
+      }
+    }
+  },
+  "extended": {
+    "requests": 2,
+    "errors": {},
+    "context": {
+      "context/271179/cold": {
+        "prompt": 271180,
+        "cached": 0,
+        "hits": 1,
+        "ttft": 227.488188,
+        "decode": 42.66681717638398,
+        "client_prefill": 1192.0618929014458
+      },
+      "context/271179/warm": {
+        "prompt": 271180,
+        "cached": 271179,
+        "hits": 1,
+        "ttft": 57.35647800000001,
+        "decode": 54.81632646014323,
+        "client_prefill": 0.01743482227064221
+      }
+    }
+  },
+  "fair256": {
+    "requests": 5,
+    "errors": {},
+    "mixed_status": {
+      "long_completed": true,
+      "shorts_completed": 4,
+      "shorts_submitted": 4,
+      "short_output_events": [
+        248,
+        248,
+        248,
+        248
+      ],
+      "already_streaming": 4,
+      "long_wall": 144.107982
+    },
+    "mixed": {
+      "long_prompt": 138945,
+      "long_cached": 0,
+      "long_ttft": 143.073811,
+      "long_hits": 3,
+      "streams": 4,
+      "tokens": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "already_streaming": 4,
+      "gaps_overlapping_long": 986,
+      "overlap_p95": 0.2424649999999957,
+      "overlap_max": 0.47798600000000135,
+      "overlap_over_1s": 0,
+      "all_p95_gap": 0.2424649999999957
+    }
+  },
+  "reasoning-prose": {
+    "requests": 3,
+    "errors": {},
+    "budgets": [
+      {
+        "case": "budget/prose/2048",
+        "finish": "length",
+        "tokens": 2048,
+        "reasoning": 2045,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 25.725058999999998,
+        "check": {
+          "prose_paragraphs_20plus_words": 0
+        }
+      },
+      {
+        "case": "budget/prose/8192",
+        "finish": "length",
+        "tokens": 8192,
+        "reasoning": 8189,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 110.844165,
+        "check": {
+          "prose_paragraphs_20plus_words": 0
+        }
+      },
+      {
+        "case": "budget/prose/16384",
+        "finish": "length",
+        "tokens": 16384,
+        "reasoning": 16381,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 221.58299300000002,
+        "check": {
+          "prose_paragraphs_20plus_words": 0
+        }
+      }
+    ]
+  },
+  "reasoning": {
+    "requests": 5,
+    "errors": {},
+    "budgets": [
+      {
+        "case": "budget/json/2048",
+        "finish": "length",
+        "tokens": 2048,
+        "reasoning": 1126,
+        "answer": 921,
+        "time_to_answer": 14.836124,
+        "wall": 26.543250999999998,
+        "check": {
+          "valid_array_of_80": false,
+          "valid_after_removing_fence": false
+        }
+      },
+      {
+        "case": "budget/json/8192",
+        "finish": "stop",
+        "tokens": 3533,
+        "reasoning": 1126,
+        "answer": 2405,
+        "time_to_answer": 15.359213,
+        "wall": 47.476119,
+        "check": {
+          "valid_array_of_80": false,
+          "valid_after_removing_fence": true
+        }
+      },
+      {
+        "case": "budget/code/2048",
+        "finish": "length",
+        "tokens": 2048,
+        "reasoning": 2048,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 25.78549799999999,
+        "check": {
+          "syntax_ok": false
+        }
+      },
+      {
+        "case": "budget/code/8192",
+        "finish": "length",
+        "tokens": 8192,
+        "reasoning": 8192,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 110.118347,
+        "check": {
+          "syntax_ok": false
+        }
+      },
+      {
+        "case": "budget/code/16384",
+        "finish": "length",
+        "tokens": 16384,
+        "reasoning": 16384,
+        "answer": 0,
+        "time_to_answer": null,
+        "wall": 224.73005899999998,
+        "check": {
+          "syntax_ok": false
+        }
+      }
+    ]
+  },
+  "serial": {
+    "requests": 61,
+    "errors": {},
+    "single": {
+      "single/json/off": {
+        "decode": 81.87942132841343,
+        "ttft": 0.29760800000000004,
+        "tokens": 384,
+        "final_chars": 991,
+        "finish": "length"
+      },
+      "single/code/off": {
+        "decode": 83.24143449985807,
+        "ttft": 0.1034550000000003,
+        "tokens": 384,
+        "final_chars": 1654,
+        "finish": "length"
+      },
+      "single/prose/off": {
+        "decode": 83.28406236606327,
+        "ttft": 0.12248400000000004,
+        "tokens": 384,
+        "final_chars": 1850,
+        "finish": "length"
+      },
+      "single/json/high": {
+        "decode": 82.75355429756706,
+        "ttft": 0.11002599999999951,
+        "tokens": 384,
+        "final_chars": 0,
+        "finish": "length"
+      },
+      "single/code/high": {
+        "decode": 82.55650108735317,
+        "ttft": 0.10463199999999873,
+        "tokens": 384,
+        "final_chars": 0,
+        "finish": "length"
+      },
+      "single/prose/high": {
+        "decode": 83.63683532191008,
+        "ttft": 0.10440799999999939,
+        "tokens": 384,
+        "final_chars": 0,
+        "finish": "length"
+      }
+    },
+    "wave": {
+      "1": {
+        "completed": 1,
+        "submitted": 1,
+        "aggregate": 81.66687189721708,
+        "per_stream": 84.0756443409013,
+        "p95_ttft": 0.10147699999999915
+      },
+      "2": {
+        "completed": 2,
+        "submitted": 2,
+        "aggregate": 82.88918008030531,
+        "per_stream": 83.49604518264957,
+        "p95_ttft": 3.12491
+      },
+      "4": {
+        "completed": 4,
+        "submitted": 4,
+        "aggregate": 82.39064833957498,
+        "per_stream": 83.07474706893731,
+        "p95_ttft": 9.329605999999998
+      },
+      "8": {
+        "completed": 8,
+        "submitted": 8,
+        "aggregate": 82.57003757501153,
+        "per_stream": 83.20432192846377,
+        "p95_ttft": 21.69580700000001
+      },
+      "16": {
+        "completed": 16,
+        "submitted": 16,
+        "aggregate": 82.41693621357722,
+        "per_stream": 83.05733157040359,
+        "p95_ttft": 46.629288
+      },
+      "24": {
+        "completed": 24,
+        "submitted": 24,
+        "aggregate": 82.63289936356529,
+        "per_stream": 83.3196239832788,
+        "p95_ttft": 68.171812
+      }
+    }
+  }
+}

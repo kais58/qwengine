@@ -43,6 +43,8 @@ The server processes up to 1,024 prompt tokens at a time. It can keep up to eigh
 
 ## Mac Studio measurements
 
+The [M4 Max HTTP benchmark report](benchmarks/metal/results/2026-12-08-m4-max/README.md) covers single-stream throughput, reasoning budgets, concurrent requests, long-context retrieval, prefix retention, tool calls and structured output. The [benchmark client and run instructions](benchmarks/metal/) reproduce these workloads.
+
 On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced the same 128 greedy output tokens in both modes. These are single-request CLI measurements. Peak memory is the MLX allocator's peak and excludes the operating system's file cache.
 
 | PLE mode | Decode tokens/s | Peak MLX memory |
