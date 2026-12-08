@@ -538,8 +538,17 @@ private:
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
+    bool batch_lookup_enabled_ = false;
+    std::vector<std::vector<TokenId>> slot_tokens_;
+    std::vector<text::PromptLookup> slot_lookup_;
+    std::vector<std::vector<TokenId>> ckpt_tokens_;
     std::vector<std::int32_t> seq_;
     RuntimeStats local_;
+
+    void reset_slot_lookup(std::int32_t active_slot);
+    void append_slot_lookup_tokens(std::int32_t active_slot, std::span<const std::int32_t> tokens);
+    void save_slot_lookup_tokens(std::int32_t active_slot, std::int32_t ckpt_slot);
+    void restore_slot_lookup_tokens(std::int32_t ckpt_slot, std::int32_t active_slot);
 };
 
 Engine::Impl::Impl(EngineOptions engine_options)
@@ -707,35 +716,31 @@ void Engine::Impl::start_runtime() {
             const bool warmup_batch = (wb_env == nullptr || wb_env[0] == '\0' || std::atoi(wb_env) != 0);
             const char* wt8_env = std::getenv("QWENGINE_WARMUP_T8");
             const bool warmup_t8 = (wt8_env != nullptr && wt8_env[0] != '\0' && std::atoi(wt8_env) != 0);
-            std::vector<std::pair<std::int32_t, std::int32_t>> pairs;
-            pairs.reserve(32);
-            pairs.emplace_back(1, 1);
-            if (dflash) {
-                if (batch_runner_->spec_conf_enabled()) {
-                    for (std::int32_t t = 2; t <= model::kStepMaxTokens; ++t) {
-                        pairs.emplace_back(1, t);
-                    }
-                } else {
-                    pairs.emplace_back(1, 4);
-                    pairs.emplace_back(1, 8);
-                }
-            }
+            std::vector<std::int32_t> hot_b;
             if (warmup_batch) {
                 constexpr std::int32_t kHotB[] = {2, 4, 6, 8, 12, 16, 24};
                 for (const std::int32_t b : kHotB) {
-                    if (b > ro.max_running) break;
-                    pairs.emplace_back(b, 1);
-                    if (dflash) {
-                        pairs.emplace_back(b, 4);
-                        if (b == 2 || warmup_t8) {
-                            pairs.emplace_back(b, 8);
-                        }
-                    }
+                    if (b <= ro.max_running) hot_b.push_back(b);
                 }
             }
+            const auto pairs = batch_runner_->recommended_warmup_pairs(hot_b, warmup_t8);
             batch_runner_->warmup_graph_pairs(pairs);
         }
         snapshot_slots = static_cast<std::uint32_t>(rt_->state().gdn_ckpt_slots());
+        const bool backend_allows_lookup =
+            (options.speculative.backend == SpeculativeBackend::Auto ||
+             options.speculative.backend == SpeculativeBackend::Lookup);
+        bool env_lookup = true;
+        if (const char* env = std::getenv("QWENGINE_BATCH_LOOKUP"); env && env[0]) {
+            env_lookup = (env[0] != '0');
+        }
+        batch_lookup_enabled_ = backend_allows_lookup && env_lookup;
+        if (batch_lookup_enabled_) {
+            slot_tokens_.assign(static_cast<std::size_t>(ro.max_running), {});
+            slot_lookup_.assign(static_cast<std::size_t>(ro.max_running), text::PromptLookup{});
+            ckpt_tokens_.assign(static_cast<std::size_t>(rt_->state().gdn_ckpt_slots()), {});
+        }
+        spdlog::info("Batch PromptLookup hybrid: {}", batch_lookup_enabled_ ? "on" : "off");
     } else {
         runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                       /*logit_diagnostics=*/false, dflash);
@@ -800,9 +805,66 @@ void Engine::Impl::start_runtime() {
     available                 = true;
 }
 
+void Engine::Impl::reset_slot_lookup(std::int32_t active_slot) {
+    if (!batch_lookup_enabled_ || active_slot < 0 ||
+        static_cast<std::size_t>(active_slot) >= slot_tokens_.size()) {
+        return;
+    }
+    slot_tokens_[static_cast<std::size_t>(active_slot)].clear();
+    slot_lookup_[static_cast<std::size_t>(active_slot)] = text::PromptLookup{};
+}
+
+void Engine::Impl::append_slot_lookup_tokens(std::int32_t active_slot,
+                                             std::span<const std::int32_t> tokens) {
+    if (!batch_lookup_enabled_ || tokens.empty() || active_slot < 0 ||
+        static_cast<std::size_t>(active_slot) >= slot_tokens_.size()) {
+        return;
+    }
+    auto& buf = slot_tokens_[static_cast<std::size_t>(active_slot)];
+    buf.reserve(buf.size() + tokens.size());
+    for (const std::int32_t t : tokens) {
+        buf.push_back(static_cast<TokenId>(t));
+    }
+    constexpr std::size_t kMaxActiveLookupTokens = 32768;
+    constexpr std::size_t kKeepLookupTokens      = 16384;
+    if (buf.size() > kMaxActiveLookupTokens) {
+        buf.erase(buf.begin(), buf.end() - static_cast<std::ptrdiff_t>(kKeepLookupTokens));
+    }
+}
+
+void Engine::Impl::save_slot_lookup_tokens(std::int32_t active_slot, std::int32_t ckpt_slot) {
+    if (!batch_lookup_enabled_ || active_slot < 0 || ckpt_slot < 0 ||
+        static_cast<std::size_t>(active_slot) >= slot_tokens_.size() ||
+        static_cast<std::size_t>(ckpt_slot) >= ckpt_tokens_.size()) {
+        return;
+    }
+    const auto& src = slot_tokens_[static_cast<std::size_t>(active_slot)];
+    auto& dst       = ckpt_tokens_[static_cast<std::size_t>(ckpt_slot)];
+    constexpr std::size_t kMaxCkptLookupTokens = 8192;
+    if (src.size() <= kMaxCkptLookupTokens) {
+        dst = src;
+    } else {
+        dst.assign(src.end() - static_cast<std::ptrdiff_t>(kMaxCkptLookupTokens), src.end());
+    }
+}
+
+void Engine::Impl::restore_slot_lookup_tokens(std::int32_t ckpt_slot, std::int32_t active_slot) {
+    if (!batch_lookup_enabled_ || active_slot < 0 || ckpt_slot < 0 ||
+        static_cast<std::size_t>(active_slot) >= slot_tokens_.size() ||
+        static_cast<std::size_t>(ckpt_slot) >= ckpt_tokens_.size()) {
+        return;
+    }
+    slot_tokens_[static_cast<std::size_t>(active_slot)] =
+        ckpt_tokens_[static_cast<std::size_t>(ckpt_slot)];
+    slot_lookup_[static_cast<std::size_t>(active_slot)] = text::PromptLookup{};
+}
+
 void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
                                           const io::NgramHistory* restore_history,
                                           cudaStream_t s) {
+    if (!ops.empty() && batch_runner_) {
+        batch_runner_->finish_pending_tail();
+    }
     for (const auto& op : ops) {
         if (op.type == cache::StepPlan::CheckpointOp::Restore) {
             rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, s);
@@ -823,11 +885,15 @@ void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::Check
             const io::NgramHistory hist =
                 restore_history != nullptr ? *restore_history : io::NgramHistory::start(eos_token_);
             batch_runner_->reset_slot(op.active_slot, hist, s);
+            batch_runner_->restore_slot_supplement(op.ckpt_slot, op.active_slot);
+            restore_slot_lookup_tokens(op.ckpt_slot, op.active_slot);
         } else {
             rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, s);
             if (op.dflash_tip_slot >= 0 && rt_->state().dflash_tip_slots() > 0) {
                 rt_->state().save_dflash_tip(op.active_slot, op.dflash_tip_slot, s);
             }
+            batch_runner_->save_slot_supplement(op.active_slot, op.ckpt_slot);
+            save_slot_lookup_tokens(op.active_slot, op.ckpt_slot);
         }
     }
 }
@@ -842,6 +908,7 @@ double Engine::Impl::execute_step_plan(
     const auto t0  = Clock::now();
 
     if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+        batch_runner_->finish_pending_tail();
         const auto& pf = plan.prefill;
         const io::NgramHistory hist{pf.history_prev1, pf.history_prev2};
         execute_checkpoint_ops(plan.pre_ops, &hist, s);
@@ -857,6 +924,7 @@ double Engine::Impl::execute_step_plan(
                 rt_->state().clear_active_slot(pf.active_slot, s);
             }
             batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
+            reset_slot_lookup(pf.active_slot);
         }
         if (!pf.block_table_delta.empty()) {
             rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
@@ -927,9 +995,14 @@ double Engine::Impl::execute_step_plan(
             pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr, cold_start, on_chunk_first,
             /*sync_after_dflash=*/!pf.is_final_chunk);
 
+        batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
+        append_slot_lookup_tokens(pf.active_slot, pf.tokens);
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
             if (pf.forced_token >= 0) sampled_first = pf.forced_token;
+            const std::int32_t first_arr[1] = {sampled_first};
+            batch_runner_->note_slot_tokens(pf.active_slot, first_arr);
+            append_slot_lookup_tokens(pf.active_slot, first_arr);
             batch_runner_->draft_after_prefill(
                 pf.active_slot, sampled_first,
                 static_cast<std::int32_t>(pf.start_pos + pf.tokens.size()), sc, s);
@@ -941,6 +1014,7 @@ double Engine::Impl::execute_step_plan(
             CUDA_CHECK(cudaStreamSynchronize(s));
         }
     } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+        batch_runner_->finish_pending_tail();
         for (const auto& op : plan.pre_ops) {
             io::NgramHistory hist = io::NgramHistory::start(eos_token_);
             for (const auto& pf : plan.prefill_batch) {
@@ -971,6 +1045,7 @@ double Engine::Impl::execute_step_plan(
                                                    /*skip_dflash=*/false, /*skip_ple=*/true);
                 }
                 batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
+            reset_slot_lookup(pf.active_slot);
             }
             if (!pf.block_table_delta.empty()) {
                 rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
@@ -1018,6 +1093,10 @@ double Engine::Impl::execute_step_plan(
         }
         rt_->prefill_packed_batch(preqs, sampled_first, on_packed_first,
                                   /*sync_after_dflash=*/false);
+        for (const auto& pf : plan.prefill_batch) {
+            batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
+            append_slot_lookup_tokens(pf.active_slot, pf.tokens);
+        }
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
 
         std::vector<model::BatchStepRunner::PrefillDraftItem> draft_items;
@@ -1027,6 +1106,9 @@ double Engine::Impl::execute_step_plan(
             const auto& pf = plan.prefill_batch[i];
             if (!pf.is_final_chunk) continue;
             if (pf.forced_token >= 0) sampled_first[i] = pf.forced_token;
+            const std::int32_t first_arr[1] = {sampled_first[i]};
+            batch_runner_->note_slot_tokens(pf.active_slot, first_arr);
+            append_slot_lookup_tokens(pf.active_slot, first_arr);
             model::BatchStepRunner::PrefillDraftItem item;
             item.active_slot   = pf.active_slot;
             item.first_token   = sampled_first[i];
@@ -1049,7 +1131,9 @@ double Engine::Impl::execute_step_plan(
         execute_checkpoint_ops(plan.pre_ops, nullptr, s);
         std::vector<model::BatchDecodeEntry> entries;
         entries.reserve(plan.decode_entries.size());
-        for (const auto& e : plan.decode_entries) {
+        std::vector<std::uint8_t> lookup_proposed(plan.decode_entries.size(), 0u);
+        for (std::size_t i = 0; i < plan.decode_entries.size(); ++i) {
+            const auto& e = plan.decode_entries[i];
             if (!e.kv_pages_delta.empty()) {
                 rt_->state().upload_block_table(e.active_slot, e.kv_pages_delta,
                                                 static_cast<std::int32_t>(e.block_table_offset), s);
@@ -1064,9 +1148,60 @@ double Engine::Impl::execute_step_plan(
             bde.sampling      = to_sampling_config(e.sampling);
             bde.seq_step      = e.seq_step;
             bde.rope_delta    = e.rope_delta;
+
+            if (batch_lookup_enabled_ && e.forced_token < 0 && e.spec_width > 1 &&
+                e.active_slot >= 0 &&
+                static_cast<std::size_t>(e.active_slot) < slot_tokens_.size()) {
+                auto& ctx_toks = slot_tokens_[static_cast<std::size_t>(e.active_slot)];
+                if (!ctx_toks.empty() && ctx_toks.back() != static_cast<TokenId>(e.last_token)) {
+                    // Resync deterministically on both ranks after control-token truncation.
+                    const std::size_t scan =
+                        std::min<std::size_t>(ctx_toks.size(), model::kStepMaxTokens);
+                    for (std::size_t back = 1; back < scan; ++back) {
+                        if (ctx_toks[ctx_toks.size() - 1 - back] ==
+                            static_cast<TokenId>(e.last_token)) {
+                            ctx_toks.resize(ctx_toks.size() - back);
+                            break;
+                        }
+                    }
+                }
+                if (!ctx_toks.empty() && ctx_toks.back() == static_cast<TokenId>(e.last_token)) {
+                    const std::size_t want = static_cast<std::size_t>(
+                        std::min<std::int32_t>(e.spec_width - 1, kernels::kDflashDraftSlots));
+                    std::array<TokenId, kernels::kDflashDraftSlots> prop{};
+                    auto& lk           = slot_lookup_[static_cast<std::size_t>(e.active_slot)];
+                    const std::uint32_t got =
+                        lk.propose(ctx_toks, std::span<TokenId>(prop.data(), want));
+                    if (got > 0u) {
+                        for (std::uint32_t j = 0; j < got; ++j) {
+                            bde.lookup_drafts[j] = static_cast<std::int32_t>(prop[j]);
+                        }
+                        bde.lookup_count     = static_cast<std::int32_t>(got);
+                        bde.lookup_prob      = std::exp(lk.log_probability());
+                        bde.lookup_confident = lk.confident();
+                        lookup_proposed[i]   = 1u;
+                    }
+                }
+            }
             entries.push_back(bde);
         }
-        auto outputs = batch_runner_->step(entries);
+        auto outputs = batch_runner_->step(entries, /*defer_tail=*/plan.post_ops.empty());
+        if (batch_lookup_enabled_) {
+            for (std::size_t i = 0; i < outputs.size(); ++i) {
+                const std::int32_t slot = entries[i].active_slot;
+                if (slot < 0 || static_cast<std::size_t>(slot) >= slot_tokens_.size()) continue;
+                const auto toks = outputs[i].tokens();
+                if (lookup_proposed[i] != 0u) {
+                    std::array<TokenId, model::kStepMaxTokens> committed{};
+                    for (std::size_t j = 0; j < toks.size(); ++j) {
+                        committed[j] = static_cast<TokenId>(toks[j]);
+                    }
+                    slot_lookup_[static_cast<std::size_t>(slot)].observe(
+                        std::span<const TokenId>(committed.data(), toks.size()));
+                }
+                append_slot_lookup_tokens(slot, toks);
+            }
+        }
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (!plan.post_ops.empty()) {
             CUDA_CHECK(cudaStreamSynchronize(s));
@@ -1140,7 +1275,8 @@ void Engine::Impl::run_batched_rank0() {
                                 ckpt_interval);
 
     const bool enable_spec =
-        rt_->has_dflash() && options.speculative.backend != SpeculativeBackend::None;
+        (rt_->has_dflash() || batch_lookup_enabled_) &&
+        options.speculative.backend != SpeculativeBackend::None;
     cache::SchedulerConfig sched_cfg;
     sched_cfg.max_running             = rt_->state().max_running();
     sched_cfg.max_pending             = std::max<int>(1, static_cast<int>(options.max_pending_requests));
@@ -1493,6 +1629,7 @@ void Engine::Impl::run_batched_rank0() {
             drain_completed();
 
             if (scheduler.empty()) {
+                batch_runner_->finish_pending_tail();
                 flush_pending_extra_ops();
                 publish_batched_stats(radix_tree, scheduler);
                 std::unique_lock lock(mu);
@@ -1735,21 +1872,36 @@ void Engine::Impl::run_batched_rank0() {
                     local_.committed_decode_tokens += static_cast<std::uint64_t>(out.accepted_count);
 
                     ++ctx.result.speculative.rounds;
-                    if (entry.spec_width > 1 && entry.enable_dflash && rt_->has_dflash()) {
-                        const int drafted = std::min(7, entry.spec_width - 1);
-                        ++ctx.result.speculative.mtp_rounds;
-                        ctx.result.speculative.mtp_drafted += static_cast<std::uint64_t>(drafted);
-                        ctx.result.speculative.mtp_accepted +=
-                            static_cast<std::uint64_t>(out.drafts_accepted);
-                        ctx.result.speculative.drafted_tokens += static_cast<std::uint64_t>(drafted);
+                    if (out.drafts_verified > 0) {
+                        const int drafted = out.drafts_verified;
+                        if (out.used_lookup) {
+                            ++ctx.result.speculative.lookup_rounds;
+                            ctx.result.speculative.lookup_drafted +=
+                                static_cast<std::uint64_t>(drafted);
+                            ctx.result.speculative.lookup_accepted +=
+                                static_cast<std::uint64_t>(out.drafts_accepted);
+                            ++local_.lookup_rounds;
+                            local_.lookup_drafted_tokens += static_cast<std::uint64_t>(drafted);
+                            local_.lookup_accepted_tokens +=
+                                static_cast<std::uint64_t>(out.drafts_accepted);
+                        } else {
+                            ++ctx.result.speculative.mtp_rounds;
+                            ctx.result.speculative.mtp_drafted +=
+                                static_cast<std::uint64_t>(drafted);
+                            ctx.result.speculative.mtp_accepted +=
+                                static_cast<std::uint64_t>(out.drafts_accepted);
+                            ++local_.mtp_rounds;
+                            local_.mtp_drafted_tokens += static_cast<std::uint64_t>(drafted);
+                            local_.mtp_accepted_tokens +=
+                                static_cast<std::uint64_t>(out.drafts_accepted);
+                        }
+                        ctx.result.speculative.drafted_tokens +=
+                            static_cast<std::uint64_t>(drafted);
                         ctx.result.speculative.accepted_tokens +=
                             static_cast<std::uint64_t>(out.drafts_accepted);
-                        ++local_.mtp_rounds;
-                        local_.mtp_drafted_tokens += static_cast<std::uint64_t>(drafted);
-                        local_.mtp_accepted_tokens +=
-                            static_cast<std::uint64_t>(out.drafts_accepted);
                         for (int p = 0; p < std::min(out.drafts_accepted, kMaxPositionStats); ++p) {
-                            ++ctx.result.speculative.accepted_per_position[static_cast<std::size_t>(p)];
+                            ++ctx.result.speculative
+                                  .accepted_per_position[static_cast<std::size_t>(p)];
                         }
                     } else {
                         ++ctx.result.speculative.plain_steps;
@@ -1894,6 +2046,7 @@ void Engine::Impl::run_batched_rank1() {
         try {
             const auto plan = cache::StepPlan::deserialize(frame);
             if (plan.kind == cache::StepPlan::Kind::Shutdown) {
+                batch_runner_->finish_pending_tail();
                 spdlog::info("rank 1 received shutdown plan");
                 break;
             }

@@ -1240,7 +1240,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                  const int32_t* add_count_dev, const uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                                  k::DraftDistribution* dists_out, bool use_draft_head,
-                                 cudaStream_t s, int32_t active_slot) {
+                                 cudaStream_t s, int32_t active_slot,
+                                 const int32_t* supp_ids_dev, const int32_t* supp_count_dev) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
     }
@@ -1287,11 +1288,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                           last_layer ? 1 : 0, cfg.rms_norm_eps, ws.dflash_n, s);
     }
 
-    // In TP=2 mode, lm_head is sharded across ranks so DFlash2 always uses replicated draft_head
-    // without supplement indexing into lm_head.
     const bool use_short = (ctx_.tp_size > 1) ||
                            (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
-    const bool use_supp  = use_short && (ctx_.tp_size == 1);
+    const int32_t* supp_ids   = supp_ids_dev ? supp_ids_dev : ws.dflash_supp_ids;
+    const int32_t* supp_count = supp_count_dev ? supp_count_dev : ws.dflash_supp_count;
+    const bool use_supp       = use_short && (supp_ids != nullptr) && (supp_count != nullptr) &&
+                                (ctx_.weights->full_lm_head().codes != nullptr);
     if (use_short && ctx_.weights->draft_head().codes == nullptr) {
         throw std::logic_error("dflash_draft_block: TP=2 requires replicated draft_head");
     }
@@ -1300,14 +1302,13 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
 
     const cudaStream_t aux = fork_aux(Pass::Decode, S, s);
     auto launch_supp       = [&](cudaStream_t st_s) {
-        if (ctx_.dense_bf16 && ctx_.weights->lm_head().bf16) {
-            k::dflash_score_supplement_bf16(ws.dflash_n, S, ctx_.weights->lm_head().bf16,
-                                            ws.dflash_supp_ids, ws.dflash_supp_count,
+        const auto& flm = ctx_.weights->full_lm_head();
+        if (ctx_.dense_bf16 && flm.bf16) {
+            k::dflash_score_supplement_bf16(ws.dflash_n, S, flm.bf16, supp_ids, supp_count,
                                             ws.dflash_supp_logits, st_s);
         } else {
-            k::dflash_score_supplement_fp8(ws.dflash_n, S, ctx_.weights->lm_head().codes,
-                                           ctx_.weights->lm_head().scales, ws.dflash_supp_ids,
-                                           ws.dflash_supp_count, ws.dflash_supp_logits, st_s);
+            k::dflash_score_supplement_fp8(ws.dflash_n, S, flm.codes, flm.scales, supp_ids,
+                                           supp_count, ws.dflash_supp_logits, st_s);
         }
     };
     if (aux) {
@@ -1326,8 +1327,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
         }
         k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
                          ws.dflash_topk_ids, s, use_supp ? ws.dflash_supp_logits : nullptr,
-                         use_supp ? ws.dflash_supp_ids : nullptr,
-                         use_supp ? ws.dflash_supp_count : nullptr);
+                         use_supp ? supp_ids : nullptr, use_supp ? supp_count : nullptr);
     } else {
         lm_head(ws.dflash_n, S, ws.logits, s);
         k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
@@ -1376,7 +1376,8 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
                                    const int32_t* add_count_dev, const uint32_t* seq_dev,
                                    const k::SamplingConfig* configs_dev, int32_t* drafts_out,
                                    k::DraftDistribution* dists_out, bool use_draft_head,
-                                   cudaStream_t s, int32_t draft_slots) {
+                                   cudaStream_t s, int32_t draft_slots,
+                                   const int32_t* supp_ids_dev, const int32_t* supp_count_dev) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("batched_dflash_draft: DFlash2 is not loaded");
     }
@@ -1385,8 +1386,11 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     ModelState& st           = *ctx_.state;
     const DFlashWeights& df  = *ctx_.dflash;
     const DFlashConfig& cfg  = df.config();
-    constexpr int32_t kBlk   = k::kDflashBlockSize;
     const int32_t slots      = std::clamp<int32_t>(draft_slots, 1, k::kDflashDraftSlots);
+    // When DFlash2 attention is causal, tokens 0..slots never depend on slots+1..7, so truncating
+    // the block to (1 + slots) cuts all 5 layers' compute and SWA q_halves proportionally with
+    // exact equivalence.
+    const int32_t kBlk       = cfg.is_causal ? (1 + slots) : k::kDflashBlockSize;
     const int32_t M_blk      = B * kBlk;
     const int32_t M_slots    = B * slots;
 
@@ -1433,6 +1437,8 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
 
     const bool use_short = (ctx_.tp_size > 1) ||
                            (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
+    const bool use_supp  = use_short && (supp_ids_dev != nullptr) && (supp_count_dev != nullptr) &&
+                           (ctx_.weights->full_lm_head().codes != nullptr);
     if (use_short && ctx_.weights->draft_head().codes == nullptr) {
         throw std::logic_error("batched_dflash_draft: replicated draft_head is required");
     }
@@ -1440,11 +1446,23 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
     // draft_head & lm_head are kFp8AutoNeverA8 (A16 only, never touch cublas/ws.linear_ws), so
-    // selector.hidden_projection can safely overlap on aux_stream at any M_slots!
+    // selector.hidden_projection and 512-token supplement scoring safely overlap on aux_stream!
     const cudaStream_t aux = fork_aux(Pass::Decode, std::min<int32_t>(M_slots, 128), s);
+    auto launch_supp       = [&](cudaStream_t st_s) {
+        const auto& flm = ctx_.weights->full_lm_head();
+        if (ctx_.dense_bf16 && flm.bf16) {
+            k::dflash_score_supplement_bf16(ws.dflash_n, M_slots, flm.bf16, supp_ids_dev,
+                                            supp_count_dev, ws.dflash_supp_logits, st_s);
+        } else {
+            k::dflash_score_supplement_fp8(ws.dflash_n, M_slots, flm.codes, flm.scales,
+                                           supp_ids_dev, supp_count_dev, ws.dflash_supp_logits,
+                                           st_s);
+        }
+    };
     if (aux) {
         dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
               k::linear_store_f32(ws.dflash_g), aux);
+        if (use_supp) launch_supp(aux);
     }
     if (use_short) {
         draft_head(ws.dflash_n, M_slots, ws.logits, s);
@@ -1454,10 +1472,14 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     if (!aux) {
         dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
               k::linear_store_f32(ws.dflash_g), s);
+        if (use_supp) launch_supp(s);
+    } else if (use_supp) {
+        join_aux(s);
     }
     k::dflash_topk16(ws.logits, M_slots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                     ws.dflash_topk_ids, s);
-    if (aux) join_aux(s);
+                     ws.dflash_topk_ids, s, use_supp ? ws.dflash_supp_logits : nullptr,
+                     use_supp ? supp_ids_dev : nullptr, use_supp ? supp_count_dev : nullptr);
+    if (aux && !use_supp) join_aux(s);
     k::dflash_select_candidates_batched(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                         df.selector().predecessor_codebook,
                                         df.selector().successor_codebook, anchor_dev,

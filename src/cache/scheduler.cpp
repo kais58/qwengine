@@ -89,6 +89,8 @@ int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
     int width = default_spec_width;
     switch (batch_spec_mode()) {
     case BatchSpecMode::V2Agg:
+        // B=1 allows up to T=8 (7 drafts); B>=2 caps at T=4 (3 drafts, kBlk=4 -> single SWA
+        // q_half and tight MoE active-expert footprint) with causal BATCH_SPEC_CONF trimming below.
         width = (active_dec <= 1) ? 8 : 4;
         break;
     case BatchSpecMode::V2T8Mid:
@@ -1236,13 +1238,10 @@ StepPlan Scheduler::build_decode_step() {
             spec_width = 1;
         }
 
-        // BatchStepRunner coalesces mixed spec_widths into the widest active bucket <= batch_spec_width
-        // (whenever context permits), so ensure KV pages cover the full coalesced bucket span.
-        const int batch_bucket_width =
-            (batch_spec_width <= 1) ? 1
-                                    : (batch_spec_width <= 2 ? 2 : (batch_spec_width <= 4 ? 4 : 8));
-        const int bucket_width =
-            (spec_width <= 1) ? 1 : (spec_width <= 2 ? 2 : (spec_width <= 4 ? 4 : 8));
+        // BatchStepRunner coalesces mixed spec_widths into the active verify width <= batch_spec_width
+        // (whenever context permits), so ensure KV pages cover the full coalesced span.
+        const int batch_bucket_width = std::clamp(batch_spec_width, 1, 8);
+        const int bucket_width       = std::clamp(spec_width, 1, 8);
         const bool fits_batch_bucket =
             (batch_spec_width > 1) &&
             (config_.max_context == 0u ||

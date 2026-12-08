@@ -167,7 +167,9 @@ public:
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s, int32_t active_slot = 0);
+                            cudaStream_t s, int32_t active_slot = 0,
+                            const int32_t* supp_ids_dev   = nullptr,
+                            const int32_t* supp_count_dev = nullptr);
 
     // Continuous-batching multi-sequence decode/verify forward (CUDA-graph capturable).
     // Runs embed + all 40 layers + final_mixer + lm_head -> ws.logits [B*T][V_local].
@@ -191,7 +193,9 @@ public:
                               const uint32_t* seq_dev, const kernels::SamplingConfig* configs_dev,
                               int32_t* drafts_out, kernels::DraftDistribution* dists_out,
                               bool use_draft_head, cudaStream_t s,
-                              int32_t draft_slots = kernels::kDflashDraftSlots);
+                              int32_t draft_slots           = kernels::kDflashDraftSlots,
+                              const int32_t* supp_ids_dev   = nullptr,
+                              const int32_t* supp_count_dev = nullptr);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP/DFlash2 drafts).
     cudaStream_t fork_background(cudaStream_t s);

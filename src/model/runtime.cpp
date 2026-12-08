@@ -131,10 +131,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
             } else {
-                // TP>1 has no 512-token per-sequence supplement, so 49152 rows (+32 MiB FP8)
-                // covers substantially more tokens and beats 32768 at both c=1 and c=16..24.
+                // On TP=2, 49152 draft rows (96 MiB FP8) + 512-token prompt supplement gave the
+                // highest acceptance and tok/s across c=1..24 in matched Spark sweeps; TP=1 stays
+                // at 32768 (64 MiB) + 512 supplement. Override via QWENGINE_DRAFT_VOCAB.
                 int32_t draft_vocab_size =
-                    (has_dflash && options_.tp_size > 1) ? 49152 : kDefaultDraftVocab;
+                    (options_.tp_size > 1 && has_dflash) ? 49152 : kDefaultDraftVocab;
                 const char* env          = std::getenv("QWENGINE_DRAFT_VOCAB");
                 if (!env && has_dflash) env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB");
                 if (env) {
@@ -151,7 +152,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 }
             }
             weights_.build_draft_head(vocab, stream_, &sf);
-            if (has_dflash && options_.tp_size == 1) {
+            if (has_dflash) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
                     if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
@@ -163,9 +164,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             }
             spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
                          double(vocab.size()) * dims::kHidden / double(1 << 20),
-                         (has_dflash && options_.tp_size == 1)
-                             ? " + 512-token per-sequence supplement"
-                             : "");
+                         has_dflash ? " + 512-token prompt supplement" : "");
         }
 
         const int32_t eos =
@@ -744,7 +743,8 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
             const int32_t v_off   = options_.tp_rank * v_local;
             constexpr int32_t kK  = 20;
             kernels::head_local_topk(w.logits, 1, v_local, v_off, kK, &d_sc->cfg, nullptr,
-                                     w.local_topk, stream_);
+                                     w.local_topk, stream_, nullptr,
+                                     static_cast<unsigned long long*>(w.sample_ws));
             comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
                                            reinterpret_cast<const comm::TopKPair*>(w.local_topk),
                                            reinterpret_cast<comm::TopKPair*>(w.peer_topk), 1, kK);
@@ -907,7 +907,8 @@ void ModelRuntime::prefill_packed_batch(
         const int32_t v_off   = options_.tp_rank * v_local;
         constexpr int32_t kK  = 20;
         kernels::head_local_topk_batched(w.logits, K, v_local, v_off, kK, d_bs->cfgs, nullptr,
-                                         w.local_topk, stream_);
+                                         w.local_topk, stream_, nullptr, 1,
+                                         static_cast<unsigned long long*>(w.sample_ws));
         comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(w.local_topk),
                                        reinterpret_cast<comm::TopKPair*>(w.peer_topk), K, kK);

@@ -945,6 +945,41 @@ __global__ void scatter_slot_drafts_kernel(int32_t B, const int32_t* __restrict_
   }
 }
 
+__global__ void scatter_slot_drafts_raw_kernel(
+    int32_t B, const int32_t* __restrict__ active_slots, const int32_t* __restrict__ enable_dflash,
+    const kernels::DraftDistribution* __restrict__ batch_dists,
+    const int32_t* __restrict__ batch_drafts, kernels::DraftDistribution* __restrict__ slot_dists,
+    float* __restrict__ conf_out, float* __restrict__ expected_out) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t slot = active_slots[b];
+  if (slot < 0) return;
+  const int s = static_cast<int>(threadIdx.x);
+  if (s >= kernels::kDflashDraftSlots) return;
+  kernels::DraftDistribution* dst =
+      slot_dists + static_cast<std::size_t>(slot) * kStepMaxTokens + s;
+  const std::size_t idx = static_cast<std::size_t>(b) * kernels::kDflashDraftSlots + s;
+  if (enable_dflash != nullptr && enable_dflash[b] == 0) {
+    dst->n = 0;
+    if (conf_out != nullptr) conf_out[idx] = 1.0f;
+    if (expected_out != nullptr) expected_out[idx] = 1.0f;
+  } else {
+    const kernels::DraftDistribution& d = batch_dists[idx];
+    *dst = d;
+    if (conf_out != nullptr || expected_out != nullptr) {
+      const int32_t token = batch_drafts[idx];
+      float conf          = d.n > 0 ? 0.0f : 1.0f;
+      float expected      = d.n > 0 ? 0.0f : 1.0f;
+      for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+        if (d.ids[i] == token) conf = d.probs[i];
+        expected += d.probs[i] * d.probs[i];
+      }
+      if (conf_out != nullptr) conf_out[idx] = conf;
+      if (expected_out != nullptr) expected_out[idx] = expected;
+    }
+  }
+}
+
 __global__ void draft_confidence_raw_kernel(const kernels::DraftDistribution* dists,
                                             const int32_t* drafts, float* conf_out,
                                             float* expected_out, int32_t slots) {
@@ -989,6 +1024,11 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
   for (int i = tid; i < cfg_words; i += static_cast<int>(blockDim.x)) {
     d_cfg[i] = s_cfg[i];
   }
+  const int n_supp = min(max(src->supp_count, 0), kernels::kDflashMaxSupplement);
+  if (tid == 0) dst->supp_count = n_supp;
+  for (int i = tid; i < n_supp; i += static_cast<int>(blockDim.x)) {
+    dst->supp_ids[i] = src->supp_ids[i];
+  }
 }
 
 __global__ void copy_batch_out_kernel(BatchStepOutDev* __restrict__ dst,
@@ -1011,6 +1051,17 @@ __global__ void copy_batch_out_kernel(BatchStepOutDev* __restrict__ dst,
       dst->draft_conf[i]          = src->draft_conf[i];
       dst->draft_conf_expected[i] = src->draft_conf_expected[i];
     }
+  }
+}
+
+__global__ void copy_batch_draft_out_kernel(BatchStepOutDev* __restrict__ dst,
+                                            const BatchStepOutDev* __restrict__ src, int32_t B) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nd  = B * kernels::kDflashDraftSlots;
+  for (int i = tid; i < nd; i += static_cast<int>(blockDim.x)) {
+    dst->next_drafts[i]         = src->next_drafts[i];
+    dst->draft_conf[i]          = src->draft_conf[i];
+    dst->draft_conf_expected[i] = src->draft_conf_expected[i];
   }
 }
 
@@ -1217,6 +1268,19 @@ void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int3
   CUDA_CHECK(cudaGetLastError());
 }
 
+void step_scatter_slot_drafts_raw(int32_t B, const int32_t* active_slots,
+                                  const int32_t* enable_dflash,
+                                  const kernels::DraftDistribution* batch_dists,
+                                  const int32_t* batch_drafts,
+                                  kernels::DraftDistribution* slot_dists, float* conf_out,
+                                  float* expected_out, cudaStream_t s) {
+  if (B <= 0) return;
+  scatter_slot_drafts_raw_kernel<<<static_cast<unsigned>(B), 32, 0, s>>>(
+      B, active_slots, enable_dflash, batch_dists, batch_drafts, slot_dists, conf_out,
+      expected_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const int32_t* drafts,
                                float* conf_out, float* expected_out, int32_t slots,
                                cudaStream_t s) {
@@ -1236,6 +1300,13 @@ void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32
                          int32_t T_per_seq, bool copy_drafts, cudaStream_t s) {
   if (B <= 0 || T_per_seq <= 0) return;
   copy_batch_out_kernel<<<1, 128, 0, s>>>(dst, src, B, T_per_seq, copy_drafts ? 1 : 0);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_copy_batch_draft_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
+                               cudaStream_t s) {
+  if (B <= 0) return;
+  copy_batch_draft_out_kernel<<<1, 128, 0, s>>>(dst, src, B);
   CUDA_CHECK(cudaGetLastError());
 }
 

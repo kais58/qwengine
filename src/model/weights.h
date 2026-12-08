@@ -146,6 +146,7 @@ public:
 
     [[nodiscard]] const LayerWeights& layer(int i) const { return layers_.at(std::size_t(i)); }
     [[nodiscard]] const Fp8Weight& lm_head() const noexcept { return lm_head_; }
+    [[nodiscard]] const Fp8Weight& full_lm_head() const noexcept { return full_lm_head_; }
     [[nodiscard]] const MixerWeights& mixer() const noexcept { return mixer_; }
     [[nodiscard]] const PleWeights& ple() const noexcept { return ple_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
@@ -181,7 +182,8 @@ private:
     DeviceBuffer embed_dev_;
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};
-    Fp8Weight lm_head_;
+    Fp8Weight full_lm_head_;  // full [kVocab, kHidden] for DFlash2 prompt supplement & draft head
+    Fp8Weight lm_head_;       // rank-local [kVocab / tp, kHidden] slice of full_lm_head_
     MixerWeights mixer_;
     PleWeights ple_;
     MtpWeights mtp_;

@@ -199,8 +199,8 @@ void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
     StagedParams p = source_params_common(conv_out, g, beta, pool, layer, core, 1, kOp);
     p.active_slots = active_slots;
     p.batch_size   = B;
-    const dim3 grid(static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)),
-                    static_cast<unsigned>(B), gdn::kStateTiles);
+    const dim3 grid(gdn::kStateTiles, static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)),
+                    static_cast<unsigned>(B));
     if (pool.tp_size == 1) {
         launch_staged<1, StagedMode::Decode, true>(grid, p, stream);
     } else {
@@ -248,8 +248,8 @@ void gdn_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
     p.key_record   = records.key;
     p.value_record = records.value;
     p.gate_record  = reinterpret_cast<uint2*>(records.gate);
-    const dim3 grid(static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)),
-                    static_cast<unsigned>(B), gdn::kStateTiles);
+    const dim3 grid(gdn::kStateTiles, static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)),
+                    static_cast<unsigned>(B));
     if (pool.tp_size == 1) {
         launch_staged<1, StagedMode::Record, true>(grid, p, stream);
     } else {
@@ -330,12 +330,11 @@ void gdn_fold_batched(const GdnStatePool& pool, const GdnRecords& records, std::
     const dim3 grid = ctas > 0
                           ? dim3(static_cast<unsigned>(ctas))
                           : dim3(static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)),
-                                 static_cast<unsigned>(B),
-                                 static_cast<unsigned>(n_layers * gdn::kStateTiles));
+                                 static_cast<unsigned>(n_layers), static_cast<unsigned>(B));
     if (pool.tp_size == 1) {
-        launch_staged<1, StagedMode::Fold, true>(grid, p, stream);
+        CUDA_CHECK(pdl_launch(gdn::gdn_fold_head_batched_kernel<1>, grid, kBlock, 0, stream, p));
     } else {
-        launch_staged<2, StagedMode::Fold, true>(grid, p, stream);
+        CUDA_CHECK(pdl_launch(gdn::gdn_fold_head_batched_kernel<2>, grid, kBlock, 0, stream, p));
     }
 }
 

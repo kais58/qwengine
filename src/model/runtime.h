@@ -226,10 +226,13 @@ public:
     // Advance legacy single-sequence position/history after tokens were committed.
     void commit(std::span<const int32_t> tokens);
 
-    // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (TP=1 only).
+    // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (TP=1 & TP=2).
     void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
     void note_dflash_tokens(std::span<const int32_t> tokens);
     void sync_dflash_supplement(cudaStream_t s);
+    [[nodiscard]] const std::vector<uint8_t>& dflash_in_draft_vocab() const noexcept {
+        return dflash_in_draft_vocab_;
+    }
 
     // Legacy single-sequence session snapshots (slot 0).
     [[nodiscard]] std::size_t snapshot_bytes() const;
