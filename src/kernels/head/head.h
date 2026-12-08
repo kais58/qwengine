@@ -218,11 +218,14 @@ static_assert(offsetof(LocalTopKEntry, token_id) == 4);
 // Extracts the exact top-K (1 <= K <= 20) (adjusted_logit, vocab_offset + v) entries per row
 // t in [0, T) from local col-parallel logits FP32 [T][V_local]. Applies presence/frequency
 // penalties when `cfg_dev` is non-null and either `token_counts` (U32 [vocab]) or
-// `cfg_dev->token_counts` (I32 [vocab]) is non-null. CUDA-graph capturable (1 CTA per row).
+// `cfg_dev->token_counts` (I32 [vocab]) is non-null. When `split_ws` (>= 64 * 20 uint64_t) is
+// provided and T is small, splits V_local across multiple CTAs for full SM occupancy.
+// CUDA-graph capturable.
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
                      cudaStream_t stream, const std::int32_t* drafts = nullptr,
+                     unsigned long long* split_ws = nullptr,
                      const std::uint32_t* logit_masks = nullptr,
                      const std::int32_t* mask_row_indices = nullptr,
                      std::int32_t mask_stride_words = 0);
@@ -235,6 +238,7 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              const std::uint32_t* const* token_counts_per_row,
                              LocalTopKEntry* out_topk, cudaStream_t stream,
                              const std::int32_t* drafts = nullptr, std::int32_t verify_width = 1,
+                             unsigned long long* split_ws = nullptr,
                              const std::uint32_t* logit_masks = nullptr,
                              const std::int32_t* mask_row_indices = nullptr,
                              std::int32_t mask_stride_words = 0);

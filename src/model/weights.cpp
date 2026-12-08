@@ -370,15 +370,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
     };
 
-    // Main model dense weights.
-    if (tp == 1) {
-        add_fp8(&w.lm_head_, kVocab, kHidden, {full_slice("lm_head.weight")});
-    } else {
-        const std::int32_t v_local = kVocab / tp;  // 124160
-        add_fp8(&w.lm_head_, v_local, kHidden,
-                {row_slice("lm_head.weight", std::int64_t(r) * v_local * kHidden,
-                           std::int64_t(v_local) * kHidden)});
-    }
+    // Main model dense weights: always load the full FP8 lm_head [kVocab, kHidden] so TP=2 ranks
+    // can score per-sequence / batched 512-token DFlash2 prompt supplements and build draft_head
+    // directly on GPU without RDMA or extra safetensors reads. `lm_head_` is bound below as a
+    // zero-copy rank slice of `full_lm_head_` (124160 * 2048 B and 124160 * 2 B are 256B-aligned).
+    add_fp8(&w.full_lm_head_, kVocab, kHidden, {full_slice("lm_head.weight")});
     add_mixer(w.mixer_, hfp + "hyper_connection_mixer");
     for (int i = 0; i < kLayers; ++i) {
         LayerWeights& L       = w.layers_[std::size_t(i)];
@@ -576,6 +572,19 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     tmp_host.shrink_to_fit();
     tmp_f32.clear();
     tmp_f32.shrink_to_fit();
+
+    if (tp == 1) {
+        w.lm_head_ = w.full_lm_head_;
+    } else {
+        const std::int32_t v_local = kVocab / tp;  // 124160
+        const std::size_t row_off  = std::size_t(r) * std::size_t(v_local);
+        w.lm_head_.codes           = w.full_lm_head_.codes + row_off * std::size_t(kHidden);
+        w.lm_head_.scales          = w.full_lm_head_.scales + row_off;
+        w.lm_head_.bf16 =
+            w.full_lm_head_.bf16 ? (w.full_lm_head_.bf16 + row_off * std::size_t(kHidden)) : nullptr;
+        w.lm_head_.n = v_local;
+        w.lm_head_.k = kHidden;
+    }
 
     // 2. Token embedding: place in VRAM when >= 4 GiB headroom remains after dense + experts
     // (eliminates 4x/step PCIe gather latency on 32 GiB GPUs), else host-mapped pinned memory.
@@ -947,6 +956,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
                                     const SafetensorsModel& sf) {
     if (vocab.empty()) return;
+    for (std::int32_t vid : vocab) {
+        if (vid < 0 || vid >= kVocab) {
+            throw std::out_of_range("build_draft_head: vocab id out of range");
+        }
+    }
     const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
     const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
     const std::uint64_t sb  = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
@@ -960,16 +974,15 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
     auto* bf16_rows = has_bf16() ? reinterpret_cast<__nv_bfloat16*>(base + cb + sb + vb) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    if (tp_size_ == 1 && !bf16_rows) {
-        gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales,
-                        stream);
+    if (!bf16_rows) {
+        gather_fp8_rows(full_lm_head_.codes, full_lm_head_.scales, d_voc, rows, kHidden, codes,
+                        scales, stream);
     } else {
         const auto ref = sf.at("lm_head.weight");
         const std::size_t row_bytes = std::size_t(kHidden) * sizeof(__nv_bfloat16);
         constexpr std::int32_t kChunkRows = 16384;
         const std::int32_t max_chunk      = std::min(rows, kChunkRows);
         PinnedHostBuffer h_buf(std::size_t(max_chunk) * row_bytes);
-        DeviceBuffer d_buf(bf16_rows ? 0 : std::size_t(max_chunk) * row_bytes);
         auto* h_ptr = static_cast<std::uint8_t*>(h_buf.data());
         for (std::int32_t r0 = 0; r0 < rows; r0 += max_chunk) {
             const std::int32_t cnt = std::min(max_chunk, rows - r0);
@@ -982,7 +995,7 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
                                      h_ptr + std::size_t(i) * row_bytes);
             }
             const std::size_t nb = std::size_t(cnt) * row_bytes;
-            auto* target = bf16_rows ? bf16_rows + std::size_t(r0) * kHidden : static_cast<__nv_bfloat16*>(d_buf.p);
+            auto* target         = bf16_rows + std::size_t(r0) * kHidden;
             CUDA_CHECK(cudaMemcpyAsync(target, h_ptr, nb, cudaMemcpyHostToDevice, stream));
             kernels::quantize_bf16_to_fp8_row(
                 target, cnt, kHidden,

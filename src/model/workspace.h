@@ -115,7 +115,7 @@ struct Workspace {
     int32_t* dflash_frontier           = nullptr;  // [max(4, max_running)]
     int32_t* dflash_supp_ids           = nullptr;  // [512] out-of-draft-vocab recently-used ids
     int32_t* dflash_supp_count         = nullptr;  // [4] active supplement count (<= 512)
-    float* dflash_supp_logits          = nullptr;  // [7][512] supplement logits (TP=1 single-seq)
+    float* dflash_supp_logits          = nullptr;  // [max_running * 7][512] supplement logits
 
     // Loop adapter scratch (only populated when options.has_loop is true; cat/mid/delta alias GDN/QSA).
     float* loop_anchor        = nullptr;  // FP32 [T][8192]

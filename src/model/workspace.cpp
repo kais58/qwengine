@@ -250,7 +250,7 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
         w.dflash_frontier    = c.take<int32_t>(std::size_t(std::max<int32_t>(4, o.max_running)));
         w.dflash_supp_ids    = c.take<int32_t>(kernels::kDflashMaxSupplement);
         w.dflash_supp_count  = c.take<int32_t>(4);
-        w.dflash_supp_logits = c.take<float>(kernels::kDflashDraftSlots * kernels::kDflashMaxSupplement);
+        w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
     }
 
     if (o.has_loop) {

@@ -12,6 +12,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
+#include "model/batch_step_runner.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 
@@ -436,7 +437,8 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
             constexpr int32_t kK  = 20;
             us["16b_tp2_local_topk"] += timer.measure_us(s, [&] {
                 k::head_local_topk(ws.logits, head_rows, v_local, v_off, kK, nullptr, nullptr,
-                                   ws.local_topk, s);
+                                   ws.local_topk, s, nullptr,
+                                   static_cast<unsigned long long*>(ws.sample_ws));
             });
             us["16c_tp2_exchange_topk"] += timer.measure_us(s, [&] {
                 comm::launch_tp2_exchange_topk(
@@ -589,6 +591,284 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
     }
 }
 
+void profile_batch_matrix(ModelRuntime& rt, int32_t ctx_pos, int iters) {
+    cudaStream_t s = rt.stream();
+    const int32_t max_b = rt.state().max_running();
+    BatchStepRunner runner(rt, /*use_graphs=*/true);
+
+    // Prepare dummy paged block tables for all active slots 0..max_b-1 up to ctx_pos + 1024 tokens.
+    const int32_t pages_per_seq = std::max<int32_t>(1, (ctx_pos + 1024 + 63) / 64);
+    const int32_t total_pages   = rt.state().kv_pages();
+    for (int32_t slot = 0; slot < max_b; ++slot) {
+        std::vector<int32_t> bt(static_cast<std::size_t>(pages_per_seq));
+        for (int32_t p = 0; p < pages_per_seq; ++p) {
+            bt[static_cast<std::size_t>(p)] = (slot * pages_per_seq + p) % total_pages;
+        }
+        rt.state().upload_block_table(slot, bt, 0, s);
+        runner.reset_slot(slot, io::NgramHistory::start(dims::kEosToken), s);
+        // Seed 512 out-of-draft-vocab supplement tokens per slot to profile realistic supplement cost.
+        std::vector<int32_t> supp_seed(k::kDflashMaxSupplement);
+        for (int32_t j = 0; j < k::kDflashMaxSupplement; ++j) {
+            supp_seed[static_cast<std::size_t>(j)] = 60000 + ((slot * 17 + j * 13) % 100000);
+        }
+        runner.note_slot_tokens(slot, supp_seed);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    // Re-seed full 7-slot drafts before each (B, T) pair so T=2..8 always measures the true width.
+    auto reseed_drafts = [&]() {
+        std::vector<BatchStepRunner::PrefillDraftItem> items(static_cast<std::size_t>(max_b));
+        for (int32_t slot = 0; slot < max_b; ++slot) {
+            items[static_cast<std::size_t>(slot)].active_slot   = slot;
+            items[static_cast<std::size_t>(slot)].first_token   = 100 + slot;
+            items[static_cast<std::size_t>(slot)].prompt_len    = ctx_pos;
+            items[static_cast<std::size_t>(slot)].enable_dflash = rt.has_dflash();
+        }
+        runner.draft_after_prefill_batch(items, s);
+    };
+    reseed_drafts();
+
+    if (rt.tp_rank() == 0) {
+        std::cout << "\n=== Batched CUDA-Graph L(B, T) Matrix (pos=" << ctx_pos
+                  << ", tp=" << rt.tp_size()
+                  << ", supp=" << (runner.supplement_enabled() ? "on" : "off") << ") ===\n";
+    }
+    const int32_t bs[] = {1, 2, 4, 8, 16, 24};
+    const int32_t ts[] = {1, 2, 3, 4, 5, 6, 8};
+    for (int32_t B : bs) {
+        if (B > max_b) continue;
+        for (int32_t T : ts) {
+            if (T > 1 && !rt.has_dflash()) continue;
+            if (B >= 16 && T > 6) continue;
+            if (T > 1) reseed_drafts();
+            std::vector<BatchDecodeEntry> entries(static_cast<std::size_t>(B));
+            for (int32_t b = 0; b < B; ++b) {
+                entries[static_cast<std::size_t>(b)].active_slot   = b;
+                entries[static_cast<std::size_t>(b)].position      = ctx_pos;
+                entries[static_cast<std::size_t>(b)].anchor        = 100 + b;
+                entries[static_cast<std::size_t>(b)].spec_width    = T;
+                entries[static_cast<std::size_t>(b)].enable_dflash = (T > 1) && rt.has_dflash();
+                entries[static_cast<std::size_t>(b)].seq_step      = 1u;
+            }
+            // Warmup 5 iters
+            for (int w = 0; w < 5; ++w) (void)runner.step(entries, /*defer_tail=*/false);
+            double sum_s = 0.0;
+            const int n_run = std::max(iters, 15);
+            for (int it = 0; it < n_run; ++it) {
+                auto out = runner.step(entries, /*defer_tail=*/false);
+                sum_s += out[0].seconds;
+            }
+            const double us_step = (sum_s / double(n_run)) * 1e6;
+            if (rt.tp_rank() == 0) {
+                std::cout << std::fixed << std::setprecision(1)
+                          << "  B=" << std::setw(2) << B << " T=" << T
+                          << " (M=" << std::setw(3) << (B * T) << "): "
+                          << std::setw(8) << us_step << " us/step ("
+                          << std::setw(7) << (double(B) * 1e6 / us_step) << " seq-steps/s)\n";
+            }
+        }
+    }
+
+    // Per-stage CUDA event breakdown at B=1 T=8, B=4 T=4, B=16 T=4, B=24 T=4.
+    const std::pair<int32_t, int32_t> stage_cases[] = {{1, 8}, {4, 4}, {16, 4}, {24, 4}};
+    Timer timer;
+    Workspace& ws  = rt.ws();
+    ModelState& st = rt.state();
+    Forward& fwd   = rt.forward();
+    const auto& df = rt.dflash_weights();
+    const auto& wts = rt.weights();
+    const int32_t v_local = dims::kVocab / rt.tp_size();
+    const int32_t v_off   = rt.tp_rank() * v_local;
+
+    for (const auto& [B, T] : stage_cases) {
+        if (B > max_b) continue;
+        const int32_t M     = B * T;
+        const int32_t slots = (B == 1) ? 7 : 3;
+        const int32_t kBlk  = df.config().is_causal ? (1 + slots) : k::kDflashBlockSize;
+
+        std::vector<int32_t> h_slots(B), h_pos0(B, ctx_pos), h_cnt(B, T), h_anc(B, 100);
+        std::vector<uint32_t> h_seq(B, 1u);
+        std::vector<k::SamplingConfig> h_cfg(B);
+        std::vector<k::SamplingConfig> h_rcfg(M);
+        std::vector<int32_t> h_toks(M, 100), h_pos(M, ctx_pos);
+        std::vector<int32_t> h_supp(k::kDflashMaxSupplement);
+        for (int32_t b = 0; b < B; ++b) {
+            h_slots[b] = b;
+            for (int32_t t = 0; t < T; ++t) h_pos[b * T + t] = ctx_pos + t;
+        }
+        for (int32_t j = 0; j < k::kDflashMaxSupplement; ++j) h_supp[j] = 60000 + j * 13;
+        int32_t h_scnt = k::kDflashMaxSupplement;
+
+        DeviceBuffer d_slots(B * 4), d_pos0(B * 4), d_cnt(B * 4), d_anc(B * 4), d_seq(B * 4),
+            d_cfg(B * sizeof(k::SamplingConfig)), d_rcfg(M * sizeof(k::SamplingConfig)),
+            d_drafts(B * 7 * 4), d_dists(B * 7 * sizeof(k::DraftDistribution));
+        d_slots.copy_from_host(h_slots.data(), d_slots.bytes);
+        d_pos0.copy_from_host(h_pos0.data(), d_pos0.bytes);
+        d_cnt.copy_from_host(h_cnt.data(), d_cnt.bytes);
+        d_anc.copy_from_host(h_anc.data(), d_anc.bytes);
+        d_seq.copy_from_host(h_seq.data(), d_seq.bytes);
+        d_cfg.copy_from_host(h_cfg.data(), d_cfg.bytes);
+        d_rcfg.copy_from_host(h_rcfg.data(), d_rcfg.bytes);
+        CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), M * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), M * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.dflash_supp_ids, h_supp.data(), k::kDflashMaxSupplement * 4,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.dflash_supp_count, &h_scnt, 4, cudaMemcpyHostToDevice));
+
+        BatchStepIo bio;
+        bio.B                 = B;
+        bio.T_per_seq         = T;
+        bio.tokens            = ws.tokens;
+        bio.positions         = ws.positions;
+        bio.active_slots      = static_cast<const int32_t*>(d_slots.p);
+        bio.block_tables      = st.block_tables_dev();
+        bio.max_pages_per_seq = st.max_pages_per_seq();
+        bio.ple_history_dev   = st.ple_history_dev();
+        bio.is_verify         = (T > 1);
+        bio.capture_dflash    = rt.has_dflash();
+
+        std::map<std::string, double> us;
+        const int n_it = std::max(iters, 8);
+        for (int it = 0; it < n_it; ++it) {
+            us["01_batched_step_40L_lmhead"] += timer.measure_us(s, [&] { fwd.batched_step(bio, s); });
+            us["01a_qsa_idx_score_x10"] += timer.measure_us(s, [&] {
+                for (int32_t l = 0; l < dims::kLayers; ++l) {
+                    if (!wts.layer(l).qsa) continue;
+                    const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
+                    k::indexer_score_topk_batched(ws.q_idx, qst.block_keys, bio.positions,
+                                                  bio.block_tables, bio.max_pages_per_seq, B, T,
+                                                  st.max_blocks(), ws.score_ws, ws.score_ws_bytes,
+                                                  ws.selected, ws.counts, s);
+                }
+            });
+            us["01b_qsa_attn_batched_x10"] += timer.measure_us(s, [&] {
+                for (int32_t l = 0; l < dims::kLayers; ++l) {
+                    if (!wts.layer(l).qsa) continue;
+                    const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
+                    k::qsa_attention_batched(qst.kv, ws.q, ws.qkv, bio.positions, ws.selected,
+                                             ws.counts, bio.block_tables, bio.max_pages_per_seq, B,
+                                             T, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+                }
+            });
+            us["01c_gdn_conv_rec_x30"] += timer.measure_us(s, [&] {
+                for (int32_t l = 0; l < dims::kLayers; ++l) {
+                    if (wts.layer(l).qsa) continue;
+                    const int32_t gi = dims::gdn_index(l);
+                    k::gdn_conv_record_batched(ws.qkvz, wts.layer(l).gdn.conv.data, st.gdn_pool(0),
+                                               gi, B, T, bio.active_slots, st.gdn_records(0),
+                                               ws.conv_out, s);
+                    k::gdn_recurrent_record_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi,
+                                                    B, T, bio.active_slots, st.gdn_records(0),
+                                                    ws.core, s);
+                }
+            });
+            us["01d_lm_head"] += timer.measure_us(s, [&] {
+                fwd.lm_head(ws.mix, M, ws.logits, s);
+            });
+            us["01e_ple_gather_mix"] += timer.measure_us(s, [&] {
+                const PleWeights& pw = wts.ple();
+                if (fwd.context().ple_device_table.data != nullptr) {
+                    k::ple_gather_dequant_batched(fwd.context().ple_device_table, bio.tokens, B, T,
+                                                  bio.ple_history_dev, ws.E, s, bio.active_slots);
+                }
+                const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data,
+                                          pw.conv.data};
+                k::ple_mix_batched(ws.X, ws.K, ws.V, mw, st.ple_conv_state_pool(), ws.c_record,
+                                   bio.active_slots, B, T, false, ws.ple_ws, ws.ple_ws_bytes, s);
+            });
+            us["02_head_local_topk"] += timer.measure_us(s, [&] {
+                k::head_local_topk_batched(ws.logits, M, v_local, v_off, 20,
+                                           static_cast<const k::SamplingConfig*>(d_rcfg.p), nullptr,
+                                           ws.local_topk, s, nullptr, T,
+                                           static_cast<unsigned long long*>(ws.sample_ws));
+            });
+            if (rt.tp_size() > 1) {
+                us["03_tp2_exchange_topk"] += timer.measure_us(s, [&] {
+                    comm::launch_tp2_exchange_topk(
+                        s, rt.comm()->device_handle(), 80u,
+                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                        reinterpret_cast<comm::TopKPair*>(ws.peer_topk), M, 20);
+                });
+            }
+            us["04_gdn_fold_batched"] += timer.measure_us(s, [&] {
+                k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B, T,
+                                    static_cast<const int32_t*>(d_slots.p),
+                                    static_cast<const int32_t*>(d_cnt.p), s, 0);
+            });
+            us["05_ple_fold_batched"] += timer.measure_us(s, [&] {
+                k::ple_fold_batched(st.ple_conv_state_pool(), ws.c_record,
+                                    static_cast<const int32_t*>(d_slots.p),
+                                    static_cast<const int32_t*>(d_cnt.p), B, T, s, T);
+            });
+            if (rt.has_dflash()) {
+                us["06_df_ctx_mat"] += timer.measure_us(s, [&] {
+                    fwd.batched_dflash_context_materialize(B, T,
+                                                           static_cast<const int32_t*>(d_slots.p),
+                                                           static_cast<const int32_t*>(d_pos0.p),
+                                                           static_cast<const int32_t*>(d_cnt.p), s);
+                });
+                us["07_df_draft_total"] += timer.measure_us(s, [&] {
+                    fwd.batched_dflash_draft(B, static_cast<const int32_t*>(d_slots.p),
+                                             static_cast<const int32_t*>(d_anc.p),
+                                             static_cast<const int32_t*>(d_pos0.p),
+                                             static_cast<const int32_t*>(d_cnt.p),
+                                             static_cast<const uint32_t*>(d_seq.p),
+                                             static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                             static_cast<int32_t*>(d_drafts.p),
+                                             static_cast<k::DraftDistribution*>(d_dists.p),
+                                             rt.options().dflash_use_draft_head, s, slots,
+                                             ws.dflash_supp_ids, ws.dflash_supp_count);
+                });
+                us["07a_df_swa_attn_x5"] += timer.measure_us(s, [&] {
+                    for (int l = 0; l < k::kDflashLayers; ++l) {
+                        k::dflash_swa_attention_batched(
+                            ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring_pool(l),
+                            st.dflash_v_ring_pool(l), static_cast<const int32_t*>(d_slots.p),
+                            ws.dflash_frontier, B, kBlk, df.config().sliding_window,
+                            k::kDflashRingCapacity, df.config().is_causal, ws.dflash_attn_out,
+                            ws.dflash_attn_ws, s);
+                    }
+                });
+                const int32_t M_slots = B * slots;
+                us["07b_df_draft_head"] += timer.measure_us(s, [&] {
+                    fwd.draft_head(ws.dflash_n, M_slots, ws.logits, s);
+                });
+                us["07c_df_supp_512"] += timer.measure_us(s, [&] {
+                    k::dflash_score_supplement_fp8(ws.dflash_n, M_slots, wts.full_lm_head().codes,
+                                                   wts.full_lm_head().scales, ws.dflash_supp_ids,
+                                                   ws.dflash_supp_count, ws.dflash_supp_logits, s);
+                });
+                us["07d_df_topk16"] += timer.measure_us(s, [&] {
+                    k::dflash_topk16(ws.logits, M_slots, wts.draft_head().n, wts.draft_vocab(),
+                                     ws.dflash_topk_ws, ws.dflash_topk_vals, ws.dflash_topk_ids, s,
+                                     ws.dflash_supp_logits, ws.dflash_supp_ids,
+                                     ws.dflash_supp_count);
+                });
+                us["07e_df_selector"] += timer.measure_us(s, [&] {
+                    k::dflash_select_candidates_batched(
+                        ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
+                        df.selector().predecessor_codebook, df.selector().successor_codebook,
+                        static_cast<const int32_t*>(d_anc.p), ws.dflash_frontier,
+                        static_cast<const uint32_t*>(d_seq.p),
+                        static_cast<const k::SamplingConfig*>(d_cfg.p), B, slots,
+                        static_cast<int32_t*>(d_drafts.p),
+                        static_cast<k::DraftDistribution*>(d_dists.p), s, 0, true,
+                        k::kDflashDraftSlots);
+                });
+            }
+        }
+        if (rt.tp_rank() == 0) {
+            std::cout << "\n--- Stage Breakdown B=" << B << " T=" << T << " (M=" << M
+                      << ", slots=" << slots << ", kBlk=" << kBlk << ") ---\n";
+            for (const auto& [name, val] : us) {
+                std::cout << "  " << std::left << std::setw(28) << name << std::right
+                          << std::fixed << std::setprecision(1) << std::setw(8)
+                          << (val / double(n_it)) << " us\n";
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -603,12 +883,15 @@ int main(int argc, char** argv) {
         int32_t ctx_pos   = 256;
         int32_t prefill_T = 0;
         int iters         = 10;
+        bool batch_mode   = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
             if (a == "--model-dir" && i + 1 < argc) opt.model_dir = argv[++i];
             else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
+            else if (a == "--batch") batch_mode = true;
+            else if (a == "--max-running" && i + 1 < argc) opt.max_running = std::stoi(argv[++i]);
             else if ((a == "--loop" || a == "--loop-dir") && i + 1 < argc) opt.loop_dir = argv[++i];
             else if (a == "--loop-depth" && i + 1 < argc) opt.loop_depth = std::stoi(argv[++i]);
             else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
@@ -642,7 +925,17 @@ int main(int argc, char** argv) {
             opt.max_context   = std::max(opt.max_context, ctx_pos + prefill_T + 64);
         }
 
+        if (batch_mode) {
+            if (opt.max_running < 24) opt.max_running = 24;
+            opt.kv_pages = std::max(opt.kv_pages, opt.max_running * ((ctx_pos + 1024 + 63) / 64));
+        }
+
         ModelRuntime rt(opt);
+
+        if (batch_mode) {
+            profile_batch_matrix(rt, ctx_pos, iters);
+            return 0;
+        }
 
         if (prefill_T > 0) {
             rt.reset_sequence();

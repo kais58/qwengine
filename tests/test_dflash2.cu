@@ -461,6 +461,224 @@ void test_supplement_merge() {
                 max_sl_err, supp_in_topk);
 }
 
+void test_batched_supplement_and_dynamic_topk() {
+    // Exercise 2D-grid dflash_score_supplement_fp8 + dynamic-tile dflash_topk16 at B=24, slots=3
+    // (rows=72, n_supp=512, dvocab=32768) plus edge cases (-0.0f/+0.0f, -inf ties).
+    constexpr int32_t rows   = 72;
+    constexpr int32_t dvocab = 32768;
+    constexpr int32_t fvocab = 40960;
+    constexpr int32_t n_supp = kDflashMaxSupplement;  // 512
+    constexpr int32_t K      = kDflashHidden;
+
+    std::mt19937 rng(9001);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<__nv_bfloat16> x(std::size_t(rows) * K);
+    for (auto& v : x) v = to_bf16(dist(rng));
+
+    std::vector<uint8_t> lm_codes(std::size_t(fvocab) * K);
+    std::vector<__nv_bfloat16> lm_scales(fvocab);
+    for (int r = 0; r < fvocab; ++r) {
+        lm_scales[r] = to_bf16(0.3f + 0.01f * float(r % 17));
+        for (int c = 0; c < K; ++c) {
+            __nv_fp8_e4m3 q(dist(rng));
+            lm_codes[std::size_t(r) * K + c] = q.__x;
+        }
+    }
+
+    std::vector<int32_t> id_map(dvocab);
+    for (int i = 0; i < dvocab; ++i) id_map[i] = i;
+    std::vector<int32_t> supp_ids(n_supp);
+    for (int i = 0; i < n_supp; ++i) supp_ids[i] = dvocab + i * 7;
+
+    std::vector<float> draft_logits(std::size_t(rows) * dvocab);
+    for (auto& v : draft_logits) v = dist(rng) * 2.0f;
+    // Inject exact +0/-0 ties and extreme ties on row 0 and row 71.
+    draft_logits[0 * dvocab + 100]  = 50.0f;
+    draft_logits[0 * dvocab + 200]  = 50.0f;
+    draft_logits[71 * dvocab + 5]   = 0.0f;
+    draft_logits[71 * dvocab + 19]  = -0.0f;
+    for (int v = 0; v < dvocab; ++v) {
+        if (v != 5 && v != 19) draft_logits[71 * dvocab + v] = -INFINITY;
+    }
+
+    DeviceBuffer dx(x.size() * 2), dc(lm_codes.size()), ds(lm_scales.size() * 2),
+        dids(kDflashMaxSupplement * 4), dcnt(4), dsl(std::size_t(rows) * kDflashMaxSupplement * 4),
+        dlog(draft_logits.size() * 4), dmap(id_map.size() * 4),
+        dws(dflash_topk_workspace_bytes_batched(24, 3)), dv(rows * 16 * 4), di(rows * 16 * 4);
+    CUDA_CHECK(cudaMemcpy(dx.p, x.data(), dx.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dc.p, lm_codes.data(), dc.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds.p, lm_scales.data(), ds.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dids.p, supp_ids.data(), n_supp * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dcnt.p, &n_supp, 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dlog.p, draft_logits.data(), dlog.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dmap.p, id_map.data(), dmap.bytes, cudaMemcpyHostToDevice));
+
+    dflash_score_supplement_fp8(static_cast<const __nv_bfloat16*>(dx.p), rows,
+                                static_cast<const uint8_t*>(dc.p),
+                                static_cast<const __nv_bfloat16*>(ds.p),
+                                static_cast<const int32_t*>(dids.p),
+                                static_cast<const int32_t*>(dcnt.p), static_cast<float*>(dsl.p),
+                                nullptr);
+    dflash_topk16(static_cast<const float*>(dlog.p), rows, dvocab,
+                  static_cast<const int32_t*>(dmap.p), static_cast<unsigned long long*>(dws.p),
+                  static_cast<float*>(dv.p), static_cast<int32_t*>(di.p), nullptr,
+                  static_cast<const float*>(dsl.p), static_cast<const int32_t*>(dids.p),
+                  static_cast<const int32_t*>(dcnt.p));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> got_sl(std::size_t(rows) * kDflashMaxSupplement);
+    std::vector<float> got_v(rows * 16);
+    std::vector<int32_t> got_i(rows * 16);
+    CUDA_CHECK(cudaMemcpy(got_sl.data(), dsl.p, dsl.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_v.data(), dv.p, dv.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_i.data(), di.p, di.bytes, cudaMemcpyDeviceToHost));
+
+    // Verify supplement dot products on sample rows (0, 7, 8, 35, 71) + full top-16 on all 72 rows.
+    const int check_rows[] = {0, 7, 8, 35, 71};
+    float max_err          = 0.0f;
+    for (int s : check_rows) {
+        for (int j = 0; j < n_supp; j += 13) {
+            const int tok = supp_ids[j];
+            double acc    = 0.0;
+            for (int c = 0; c < K; ++c) {
+                __nv_fp8_e4m3 q;
+                q.__x = lm_codes[std::size_t(tok) * K + c];
+                acc += double(float(q)) * double(to_f32(x[std::size_t(s) * K + c]));
+            }
+            const float ref = float(acc * double(to_f32(lm_scales[tok])));
+            max_err = std::max(max_err, std::fabs(got_sl[std::size_t(s) * kDflashMaxSupplement + j] - ref));
+        }
+    }
+    if (max_err > 1e-4f) {
+        std::fprintf(stderr, "FAIL batched supplement 72x512 max_err=%.6g\n", max_err);
+        std::exit(1);
+    }
+    for (int s = 0; s < rows; ++s) {
+        std::vector<std::pair<float, int32_t>> all;
+        all.reserve(dvocab + n_supp);
+        for (int v = 0; v < dvocab; ++v) all.emplace_back(draft_logits[std::size_t(s) * dvocab + v], id_map[v]);
+        for (int j = 0; j < n_supp; ++j) all.emplace_back(got_sl[std::size_t(s) * kDflashMaxSupplement + j], supp_ids[j]);
+        std::partial_sort(all.begin(), all.begin() + 16, all.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.first != b.first) return a.first > b.first;
+                              return a.second < b.second;
+                          });
+        for (int k = 0; k < 16; ++k) {
+            if (got_i[s * 16 + k] != all[k].second || got_v[s * 16 + k] != all[k].first) {
+                std::fprintf(stderr, "FAIL batched supp topk row %d k=%d: got (%d, %.6g) ref (%d, %.6g)\n",
+                             s, k, got_i[s * 16 + k], got_v[s * 16 + k], all[k].second, all[k].first);
+                std::exit(1);
+            }
+        }
+    }
+    std::printf("PASS batched supplement 72x512 + dynamic topk16 (max_err=%.2e)\n", max_err);
+}
+
+void test_swa_attention_batched_dynamic_splits() {
+    // Verify dynamic split-K (splits=32, 16, 8, 4, and 1 direct-write) AND causal truncation
+    // equivalence (block_size=4 matches first 4 rows of block_size=8) against FP64 CPU oracle.
+    constexpr int32_t W = kDflashSlidingWindow;
+    constexpr int32_t R = kDflashRingCapacity;
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    const std::pair<int32_t, int32_t> configs[] = {{1, 8}, {4, 4}, {16, 4}, {24, 4}, {24, 5}};
+    for (const auto& [B_seq, blk] : configs) {
+        std::vector<int32_t> h_slots(B_seq), h_frontier(B_seq);
+        for (int b = 0; b < B_seq; ++b) {
+            h_slots[b]    = b;
+            h_frontier[b] = 300 + (b * 113) % 2300;
+        }
+        const std::size_t q_elems  = std::size_t(B_seq) * blk * kDflashQHeads * kDflashHeadDim;
+        const std::size_t kv_elems = std::size_t(B_seq) * blk * kDflashKvDim;
+        const std::size_t rg_elems = std::size_t(B_seq) * R * kDflashKvDim;
+
+        std::vector<__nv_bfloat16> q(q_elems), kb(kv_elems), vb(kv_elems), kr(rg_elems), vr(rg_elems);
+        for (auto& v : q) v = to_bf16(dist(rng));
+        for (auto& v : kb) v = to_bf16(dist(rng));
+        for (auto& v : vb) v = to_bf16(dist(rng));
+        for (auto& v : kr) v = to_bf16(dist(rng));
+        for (auto& v : vr) v = to_bf16(dist(rng));
+
+        DeviceBuffer dq(q_elems * 2), dkb(kv_elems * 2), dvb(kv_elems * 2),
+            dkr(rg_elems * 2), dvr(rg_elems * 2), dslots(B_seq * 4), dfr(B_seq * 4),
+            dout(q_elems * 2), dws(dflash_attn_workspace_bytes_batched(B_seq, blk));
+        CUDA_CHECK(cudaMemcpy(dq.p, q.data(), dq.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dkb.p, kb.data(), dkb.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dvb.p, vb.data(), dvb.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dkr.p, kr.data(), dkr.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dvr.p, vr.data(), dvr.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dslots.p, h_slots.data(), dslots.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dfr.p, h_frontier.data(), dfr.bytes, cudaMemcpyHostToDevice));
+
+        dflash_swa_attention_batched(
+            static_cast<const __nv_bfloat16*>(dq.p), static_cast<const __nv_bfloat16*>(dkb.p),
+            static_cast<const __nv_bfloat16*>(dvb.p), static_cast<const __nv_bfloat16*>(dkr.p),
+            static_cast<const __nv_bfloat16*>(dvr.p), static_cast<const int32_t*>(dslots.p),
+            static_cast<const int32_t*>(dfr.p), B_seq, blk, W, R, /*is_causal=*/true,
+            static_cast<__nv_bfloat16*>(dout.p), static_cast<float*>(dws.p), nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> got(q_elems);
+        CUDA_CHECK(cudaMemcpy(got.data(), dout.p, dout.bytes, cudaMemcpyDeviceToHost));
+
+        // Verify first and last sequence against FP64 oracle.
+        const int check_seqs[] = {0, B_seq - 1};
+        float max_err          = 0.0f;
+        const double scale     = 1.0 / std::sqrt(double(kDflashHeadDim));
+        for (int b : check_seqs) {
+            const int F = h_frontier[b];
+            for (int qi = 0; qi < blk; ++qi) {
+                const int pq = F + qi;
+                const int lo = std::max(0, pq - (W - 1));
+                const int hi = pq;
+                for (int qh = 0; qh < kDflashQHeads; ++qh) {
+                    const int kvh = qh / 8;
+                    std::vector<double> scores;
+                    scores.reserve(hi - lo + 1);
+                    double m = -1e300;
+                    for (int p = lo; p <= hi; ++p) {
+                        double dot = 0.0;
+                        const __nv_bfloat16* qp =
+                            &q[((std::size_t(b) * blk + qi) * kDflashQHeads + qh) * kDflashHeadDim];
+                        const __nv_bfloat16* kp =
+                            (p < F)
+                                ? &kr[(std::size_t(b) * R + (p & (R - 1))) * kDflashKvDim + kvh * kDflashHeadDim]
+                                : &kb[(std::size_t(b) * blk + (p - F)) * kDflashKvDim + kvh * kDflashHeadDim];
+                        for (int d = 0; d < kDflashHeadDim; ++d) dot += double(to_f32(qp[d])) * double(to_f32(kp[d]));
+                        dot *= scale;
+                        scores.push_back(dot);
+                        if (dot > m) m = dot;
+                    }
+                    double sum = 0.0;
+                    for (auto& sc : scores) {
+                        sc = std::exp(sc - m);
+                        sum += sc;
+                    }
+                    for (int d = 0; d < kDflashHeadDim; ++d) {
+                        double acc = 0.0;
+                        for (int p = lo; p <= hi; ++p) {
+                            const __nv_bfloat16* vp =
+                                (p < F)
+                                    ? &vr[(std::size_t(b) * R + (p & (R - 1))) * kDflashKvDim + kvh * kDflashHeadDim]
+                                    : &vb[(std::size_t(b) * blk + (p - F)) * kDflashKvDim + kvh * kDflashHeadDim];
+                            acc += (scores[p - lo] / sum) * double(to_f32(vp[d]));
+                        }
+                        const float g = to_f32(got[((std::size_t(b) * blk + qi) * kDflashQHeads + qh) * kDflashHeadDim + d]);
+                        max_err = std::max(max_err, std::fabs(g - float(acc)));
+                    }
+                }
+            }
+        }
+        if (!(max_err <= 1.5e-2f)) {
+            std::fprintf(stderr, "FAIL swa_batched (B=%d, blk=%d): max_err=%.6f\n", B_seq, blk, max_err);
+            std::exit(1);
+        }
+        std::printf("PASS dflash_swa_attention_batched (B=%d, blk=%d, max_err=%.5f)\n", B_seq, blk, max_err);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +687,8 @@ int main() {
     test_swa_attention();
     test_selector();
     test_supplement_merge();
+    test_batched_supplement_and_dynamic_topk();
+    test_swa_attention_batched_dynamic_splits();
     std::printf("ALL DFLASH2 KERNEL UNIT TESTS PASSED\n");
     return 0;
 }

@@ -175,6 +175,9 @@ struct alignas(16) BatchStepInDev {
   int32_t enable_dflash[kMaxBatchSeqs];           // [B], 1 if seq drafts next block
   uint32_t seq_steps[kMaxBatchSeqs];              // [B], RNG counter for DFlash2
   int32_t rope_deltas[kMaxBatchSeqs];             // [B], mRoPE delta (0 for text)
+  int32_t supp_ids[kernels::kDflashMaxSupplement];  // [512], out-of-draft-vocab supplement ids
+  int32_t supp_count;                             // active supplement count (<= 512)
+  int32_t supp_pad[3];                            // keep 16B alignment
   kernels::SamplingConfig cfgs[kMaxBatchSeqs];    // [B]
   float loop_cd_omega;                            // runtime LoopCD-Hidden omega for CUDA graphs
   int32_t loop_pad[3];                            // keep 16B alignment
@@ -220,6 +223,16 @@ void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int3
                               kernels::DraftDistribution* slot_dists, cudaStream_t s,
                               BatchStepOutDev* out_conf = nullptr);
 
+// Scatters per-batch DFlash2 draft distributions [B][7] into per-slot storage [max_running][8]
+// and writes causal confidence (q_j(d_j) and sum q_j(x)^2) into raw [B][7] output arrays
+// (used by draft_after_prefill_batch).
+void step_scatter_slot_drafts_raw(int32_t B, const int32_t* active_slots,
+                                  const int32_t* enable_dflash,
+                                  const kernels::DraftDistribution* batch_dists,
+                                  const int32_t* batch_drafts,
+                                  kernels::DraftDistribution* slot_dists, float* conf_out,
+                                  float* expected_out, cudaStream_t s);
+
 // Computes causal draft confidence (q_j(d_j) and sum q_j(x)^2) for one slot (draft_after_prefill).
 void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const int32_t* drafts,
                                float* conf_out, float* expected_out, int32_t slots,
@@ -230,6 +243,8 @@ void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t 
                         int32_t T_per_seq, cudaStream_t s);
 void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
                          int32_t T_per_seq, bool copy_drafts, cudaStream_t s);
+void step_copy_batch_draft_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
+                               cudaStream_t s);
 
 // Packed prefill helpers: gather K last-token FP32 rows and scatter K device PLE history pairs
 // in a single kernel launch each (zero H2D staging buffers).
