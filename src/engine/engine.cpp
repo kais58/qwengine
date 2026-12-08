@@ -410,7 +410,7 @@ struct RequestState {
             std::lock_guard lock(mu);
             events.push_back(std::move(event));
         }
-        cv.notify_all();
+        cv.notify_one();
     }
 
     void finish(GenerationResult value) {
@@ -419,7 +419,7 @@ struct RequestState {
             result = std::move(value);
             done   = true;
         }
-        cv.notify_all();
+        cv.notify_one();
     }
 
     void fail(std::exception_ptr exception) {
@@ -428,7 +428,7 @@ struct RequestState {
             error = std::move(exception);
             done  = true;
         }
-        cv.notify_all();
+        cv.notify_one();
     }
 };
 
@@ -487,7 +487,6 @@ public:
     RuntimeStats stats;
     LoadSummary load;
     MemorySummary memory;
-    std::mt19937_64 seed_rng{std::random_device{}()};
 
 private:
     struct BatchedRequestContext {
@@ -602,7 +601,7 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
         }
         queue.push_back(request);
     }
-    cv.notify_all();
+    cv.notify_one();
 }
 
 void Engine::Impl::start_runtime() {
@@ -1138,13 +1137,35 @@ void Engine::Impl::run_batched_rank0() {
 
     const bool enable_spec =
         rt_->has_dflash() && options.speculative.backend != SpeculativeBackend::None;
+    const auto parse_chunk_env = [chunk_size](const char* name, std::uint32_t fallback) -> int {
+        const char* env = std::getenv(name);
+        if (env == nullptr || env[0] == '\0') {
+            return static_cast<int>(std::min<std::uint32_t>(fallback, chunk_size));
+        }
+        const int raw = std::atoi(env);
+        if (raw <= 0) return 0;
+        const std::uint32_t aligned =
+            (std::min<std::uint32_t>(static_cast<std::uint32_t>(raw), chunk_size) /
+             cache::kPageSize) *
+            cache::kPageSize;
+        return static_cast<int>(std::max<std::uint32_t>(cache::kPageSize, aligned));
+    };
+    const int decode_prio_ratio = [] {
+        const char* env = std::getenv("QWENGINE_DECODE_PRIORITY_RATIO");
+        if (env == nullptr || env[0] == '\0') return 2;
+        return std::clamp(std::atoi(env), 1, 8);
+    }();
     cache::SchedulerConfig sched_cfg;
     sched_cfg.max_running             = rt_->state().max_running();
     sched_cfg.max_pending             = std::max<int>(1, static_cast<int>(options.max_pending_requests));
     sched_cfg.prefill_chunk_size      = rt_->options().prefill_chunk;
+    sched_cfg.mixed_prefill_chunk_size =
+        parse_chunk_env("QWENGINE_MIXED_PREFILL_CHUNK", 256u);
+    sched_cfg.high_load_mixed_prefill_chunk_size =
+        parse_chunk_env("QWENGINE_HIGH_LOAD_MIXED_PREFILL_CHUNK", 256u);
     sched_cfg.checkpoint_interval     = static_cast<int>(ckpt_interval);
-    sched_cfg.decode_priority_ratio   = 2;
-    sched_cfg.short_prefill_threshold = 256;
+    sched_cfg.decode_priority_ratio   = decode_prio_ratio;
+    sched_cfg.short_prefill_threshold = 512;
     sched_cfg.reserve_pages_per_running = 4;
     sched_cfg.default_spec_width      = enable_spec ? 8 : 1;
     sched_cfg.high_batch_spec_width   = enable_spec ? 4 : 1;
@@ -1441,19 +1462,25 @@ void Engine::Impl::run_batched_rank0() {
         }
     };
 
-    const int burst_quiet_ms = [] {
-        const char* env = std::getenv("QWENGINE_BURST_QUIET_MS");
-        if (env == nullptr || env[0] == '\0') return 4;
-        return std::clamp(std::atoi(env), 0, 25);
+    const int burst_quiet_us = [] {
+        if (const char* env_us = std::getenv("QWENGINE_BURST_QUIET_US");
+            env_us != nullptr && env_us[0] != '\0') {
+            return std::clamp(std::atoi(env_us), 0, 25000);
+        }
+        if (const char* env_ms = std::getenv("QWENGINE_BURST_QUIET_MS");
+            env_ms != nullptr && env_ms[0] != '\0') {
+            return std::clamp(std::atoi(env_ms), 0, 25) * 1000;
+        }
+        return 3000;
     }();
     const int burst_max_ms = [] {
         const char* env = std::getenv("QWENGINE_BURST_MAX_MS");
-        if (env == nullptr || env[0] == '\0') return 16;
+        if (env == nullptr || env[0] == '\0') return 14;
         return std::clamp(std::atoi(env), 0, 50);
     }();
     const int idle_min_coalesce_us = [] {
         const char* env = std::getenv("QWENGINE_IDLE_MIN_COALESCE_US");
-        if (env == nullptr || env[0] == '\0') return 500;
+        if (env == nullptr || env[0] == '\0') return 300;
         return std::clamp(std::atoi(env), 0, 10000);
     }();
     const std::size_t coalesce_cap = static_cast<std::size_t>(std::max<int>(1, sched_cfg.max_running));
@@ -1537,10 +1564,10 @@ void Engine::Impl::run_batched_rank0() {
                                 });
                                 continue;
                             }
-                            if (burst_quiet_ms <= 0) break;
+                            if (burst_quiet_us <= 0 || queue.size() < 2u) break;
                             const std::size_t q_before = queue.size();
                             const auto quiet_deadline =
-                                std::min(hard_deadline, now_c + std::chrono::milliseconds(burst_quiet_ms));
+                                std::min(hard_deadline, now_c + std::chrono::microseconds(burst_quiet_us));
                             const bool grew = cv.wait_until(lock, quiet_deadline, [this, q_before] {
                                 return stopping || queue.size() > q_before ||
                                        in_flight_prep.load(std::memory_order_acquire) > 0u;
@@ -2433,37 +2460,42 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
     }
     impl_->consumed = true;
     try {
-        auto next_poll = Clock::now();
+        auto next_poll = Clock::now() + std::chrono::milliseconds(20);
+        std::deque<Event> pending;
         std::unique_lock lock(st.mu);
         for (;;) {
-            if (!st.done && Clock::now() >= next_poll) {
-                lock.unlock();
-                if (cancellation.requested()) st.cancelled.store(true);
-                next_poll = Clock::now() + std::chrono::milliseconds(20);
-                lock.lock();
-            }
             if (!st.events.empty()) {
-                Event event = std::move(st.events.front());
-                st.events.pop_front();
+                pending.swap(st.events);
                 lock.unlock();
-                switch (event.kind) {
-                case Event::Kind::Start:
-                    sink->start(event.start);
-                    break;
-                case Event::Kind::Progress:
-                    sink->progress(event.progress);
-                    break;
-                case Event::Kind::Timing:
-                    sink->timing(event.timing);
-                    break;
-                case Event::Kind::Delta:
-                    sink->publish(std::move(event.delta));
-                    break;
+                while (!pending.empty()) {
+                    Event event = std::move(pending.front());
+                    pending.pop_front();
+                    switch (event.kind) {
+                    case Event::Kind::Start:
+                        sink->start(event.start);
+                        break;
+                    case Event::Kind::Progress:
+                        sink->progress(event.progress);
+                        break;
+                    case Event::Kind::Timing:
+                        sink->timing(event.timing);
+                        break;
+                    case Event::Kind::Delta:
+                        sink->publish(std::move(event.delta));
+                        break;
+                    }
                 }
                 lock.lock();
                 continue;
             }
             if (st.done) break;
+            if (Clock::now() >= next_poll) {
+                lock.unlock();
+                if (cancellation.requested()) st.cancelled.store(true);
+                next_poll = Clock::now() + std::chrono::milliseconds(20);
+                lock.lock();
+                continue;
+            }
             st.cv.wait_until(lock, next_poll, [&] { return st.done || !st.events.empty(); });
         }
         if (st.error) std::rethrow_exception(st.error);
@@ -2531,8 +2563,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (impl_->options.seed) {
         seed = *impl_->options.seed;
     } else {
-        std::lock_guard lock(impl_->mu);
-        seed = impl_->seed_rng();
+        // Thread-local RNG eliminates global Engine::mu contention during c=16..32 burst submit().
+        static thread_local std::mt19937_64 tl_rng{std::random_device{}()};
+        seed = tl_rng();
     }
     state->sampling = impl_->frontend.resolve_sampling(options.execution.sampling,
                                                        state->summary.starts_in_reasoning, seed);

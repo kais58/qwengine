@@ -1504,6 +1504,392 @@ void test_tip_lookup_at_restore() {
     sched.validate_invariants();
 }
 
+// ---- Test 9: Adaptive Load-Aware Prefill Chunking & Warm-Tail PrefillBatch Packing ----
+void test_9_adaptive_mixed_chunking_and_warm_batch() {
+    KvBlockAllocator kv(8192);
+    ActiveSlotPool active(32);
+    GdnCheckpointPool gdn(512);
+    DFlashTipCache tips(64);
+    RadixTree tree(kv, gdn, &tips, 2048);
+
+    SchedulerConfig cfg;
+    cfg.max_running = 32;
+    cfg.prefill_chunk_size = 2048;
+    cfg.mixed_prefill_chunk_size = 384;
+    cfg.high_load_mixed_prefill_chunk_size = 256;
+    cfg.high_load_decode_threshold = 8;
+    cfg.checkpoint_interval = 2048;
+    cfg.decode_priority_ratio = 2;
+    cfg.short_prefill_threshold = 512;
+    cfg.min_uncached_prompt_split_tokens = 128;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+    // 9A: Standalone 16K cold prefill (decoding_ == 0) MUST use full 2048-token chunks (0% loss).
+    {
+        RequestSpec standalone;
+        standalone.prompt_tokens = make_tokens(9010, 16384);
+        standalone.max_new_tokens = 2;
+        (void)sched.submit_request(std::move(standalone));
+        int full_2048_chunks = 0;
+        while (!sched.empty()) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::PrefillChunk) {
+                if (p.prefill.tokens.size() == 2048u) {
+                    ++full_2048_chunks;
+                }
+                sched.finish_prefill_chunk(PrefillChunkResult{
+                    p.prefill.request_id,
+                    p.prefill.is_final_chunk ? std::optional<TokenId>(dims::kEosToken) : std::nullopt});
+            } else if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            }
+        }
+        require(full_2048_chunks == 7,
+                "standalone 16K prefill must run 7 full 2048 chunks (+ A-64/64 tail), got " +
+                    std::to_string(full_2048_chunks));
+        (void)sched.take_completed();
+    }
+
+    // 9B: Mixed 16K cold prefill + 4 active decode streams -> dynamically shrinks to 384-tok chunks
+    // while decodes run, then immediately expands back to full 2048-tok chunks once decodes end!
+    {
+        std::uint32_t tok = 100;
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(9100 + i), 100);
+            r.max_new_tokens = 20;  // Finishes mid-prefill so we verify recovery back to 2048!
+            (void)sched.submit_request(std::move(r));
+        }
+        // Pack all 4 short prompts into 1 PrefillBatch.
+        StepPlan pb = sched.next_step();
+        require(pb.kind == StepPlan::Kind::PrefillBatch && pb.prefill_batch.size() == 4u,
+                "4 short prompts pack into 1 PrefillBatch");
+        std::vector<PrefillChunkResult> pcrs;
+        for (const auto& pf : pb.prefill_batch) {
+            pcrs.push_back(PrefillChunkResult{pf.request_id, static_cast<TokenId>(tok++)});
+        }
+        sched.finish_prefill_batch(pcrs);
+        require(sched.decoding_count() == 4u, "4 streams actively decoding");
+
+        RequestSpec long_req;
+        long_req.prompt_tokens = make_tokens(9200, 16384);
+        long_req.max_new_tokens = 2;
+        const std::uint64_t long_id = sched.submit_request(std::move(long_req));
+
+        int mixed_chunks_seen = 0;
+        int recovered_2048_chunks = 0;
+        std::size_t max_chunk_while_decoding = 0;
+        while (!sched.empty()) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == long_id, "prefill belongs to long_req");
+                const std::size_t len = p.prefill.tokens.size();
+                if (sched.decoding_count() > 0) {
+                    max_chunk_while_decoding = std::max(max_chunk_while_decoding, len);
+                    ++mixed_chunks_seen;
+                } else if (len == 2048u) {
+                    ++recovered_2048_chunks;
+                }
+                sched.finish_prefill_chunk(PrefillChunkResult{
+                    p.prefill.request_id,
+                    p.prefill.is_final_chunk ? std::optional<TokenId>(dims::kEosToken) : std::nullopt});
+            } else if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back(DecodeStepResult{e.request_id, {static_cast<TokenId>(tok++)}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            }
+        }
+        require(mixed_chunks_seen >= 6, "must run multiple adaptive mixed chunks while decoding");
+        require(max_chunk_while_decoding == 384u,
+                "mixed chunk while 4 streams decode must be capped at 384, got " +
+                    std::to_string(max_chunk_while_decoding));
+        require(recovered_2048_chunks >= 4,
+                "after decode streams finish, remaining long prefill must recover to 2048 chunks, got " +
+                    std::to_string(recovered_2048_chunks));
+        (void)sched.take_completed();
+    }
+
+    // 9C: High-load (>= 8 active decode streams) steps down further to 256-tok chunks.
+    {
+        std::uint32_t tok = 500;
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(9300 + i), 80);
+            r.max_new_tokens = 200;
+            (void)sched.submit_request(std::move(r));
+        }
+        StepPlan pb = sched.next_step();
+        require(pb.kind == StepPlan::Kind::PrefillBatch && pb.prefill_batch.size() == 8u,
+                "8 short prompts pack into 1 PrefillBatch");
+        std::vector<PrefillChunkResult> pcrs;
+        for (const auto& pf : pb.prefill_batch) {
+            pcrs.push_back(PrefillChunkResult{pf.request_id, static_cast<TokenId>(tok++)});
+        }
+        sched.finish_prefill_batch(pcrs);
+        require(sched.decoding_count() == 8u, "8 streams actively decoding");
+
+        RequestSpec long_req;
+        long_req.prompt_tokens = make_tokens(9400, 4096);
+        long_req.max_new_tokens = 2;
+        const std::uint64_t long_id = sched.submit_request(std::move(long_req));
+
+        bool saw_256 = false;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == long_id, "long_id prefill");
+                require(p.prefill.tokens.size() == 256u,
+                        "high-load (B=8) mixed chunk must be 256, got " +
+                            std::to_string(p.prefill.tokens.size()));
+                saw_256 = true;
+                sched.finish_prefill_chunk(PrefillChunkResult{p.prefill.request_id, std::nullopt});
+                break;
+            } else if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back(DecodeStepResult{e.request_id, {static_cast<TokenId>(tok++)}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            }
+        }
+        require(saw_256, "observed 256-tok high-load adaptive chunk");
+        for (std::uint64_t id = 1; id <= 30; ++id) (void)sched.cancel_request(id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "9C drained cleanly");
+        (void)sched.take_completed();
+    }
+
+    // 9D: Warm-tail single-pass & concurrent warm PrefillBatch packing!
+    // Seed a 16,000-token prefix (aligned_prompt_end = 15,936), then send 4 concurrent warm
+    // follow-up requests each with 74 uncached tokens (total 16,010, < 192 uncached threshold):
+    // ALL 4 must skip the redundant 64+10 split and pack into ONE single PrefillBatch!
+    {
+        const auto base_prefix = make_tokens(9500, 15980);
+        RequestSpec seed;
+        seed.prompt_tokens = base_prefix;
+        seed.max_new_tokens = 1;
+        auto seed_done = run_single_request_to_completion(sched, std::move(seed), 9501);
+        require(seed_done.matched_prefix_tokens == 0, "warm-batch seed cold");
+
+        for (int i = 0; i < 4; ++i) {
+            auto warm = base_prefix;
+            warm.resize(15936);
+            auto tail = make_tokens(static_cast<std::uint32_t>(9600 + i), 74);
+            warm.insert(warm.end(), tail.begin(), tail.end());
+            RequestSpec wr;
+            wr.prompt_tokens = std::move(warm);
+            wr.max_new_tokens = 2;
+            (void)sched.submit_request(std::move(wr));
+        }
+
+        StepPlan wp = sched.next_step();
+        require(wp.kind == StepPlan::Kind::PrefillBatch && wp.prefill_batch.size() == 4u,
+                "4 concurrent warm follow-ups (74 uncached tok each) must pack into ONE PrefillBatch");
+        std::vector<PrefillChunkResult> pcrs;
+        for (const auto& pf : wp.prefill_batch) {
+            require(pf.start_pos == 15936u && pf.tokens.size() == 74u && pf.is_final_chunk,
+                    "each warm follow-up must run in 1 unsplit 74-tok pass");
+            pcrs.push_back(PrefillChunkResult{pf.request_id, dims::kEosToken});
+        }
+        sched.finish_prefill_batch(pcrs);
+        require(sched.empty(), "all 4 warm follow-ups finished in 1 step");
+        (void)sched.take_completed();
+    }
+
+    // 9E: Short PrefillBatch waves arriving while decoding_ > 0 MUST still pack up to full
+    // prefill_chunk_size (2048), never shattered by mixed_prefill_chunk_size (384/256).
+    {
+        for (int i = 0; i < 2; ++i) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(9800 + i), 84);
+            r.max_new_tokens = 8;
+            (void)sched.submit_request(std::move(r));
+        }
+        StepPlan p0 = sched.next_step();
+        require(p0.kind == StepPlan::Kind::PrefillBatch && p0.prefill_batch.size() == 2u,
+                "9E initial 2 requests pack into 1 PrefillBatch");
+        std::vector<PrefillChunkResult> r0;
+        for (const auto& pf : p0.prefill_batch) {
+            r0.push_back(PrefillChunkResult{pf.request_id, 500});
+        }
+        sched.finish_prefill_batch(r0);
+        require(sched.decoding_count() == 2u, "9E 2 requests actively decoding");
+
+        for (int i = 0; i < 22; ++i) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(9820 + i), 84);
+            r.max_new_tokens = 2;
+            (void)sched.submit_request(std::move(r));
+        }
+        StepPlan p1 = sched.next_step();
+        require(p1.kind == StepPlan::Kind::PrefillBatch && p1.prefill_batch.size() == 22u,
+                "9E 22 short requests arriving while decoding_>0 must pack into ONE PrefillBatch, got " +
+                    std::to_string(p1.prefill_batch.size()));
+        std::vector<PrefillChunkResult> r1;
+        for (const auto& pf : p1.prefill_batch) {
+            r1.push_back(PrefillChunkResult{pf.request_id, dims::kEosToken});
+        }
+        sched.finish_prefill_batch(r1);
+        while (!sched.empty()) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            }
+        }
+        (void)sched.take_completed();
+    }
+
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && tips.used_slots() == 0,
+            "Test 9 zero leaks");
+    std::cout << "  [PASS] Test 9: Adaptive mixed chunking (2048 -> 384 -> 256 -> 2048), "
+                 "warm-tail 1-pass & full-2048 short PrefillBatch packing\n";
+}
+
+// ---- Test 10: Anti-Thrash Multi-Tenant Cache Churn & TinyLFU Scan Resistance ----
+void test_10_anti_thrash_churn_and_tinylfu() {
+    // Tight KV & GDN pool replicating bounded multi-tenant eviction pressure:
+    //   8 hot 16K sessions = 8 * 256 = 2,048 KV pages (~72 GDN checkpoints at 2048 stride + A-64/A)
+    //   1 in-flight 128K cold scan = 2,048 KV pages (64 GDN checkpoints)
+    //   Total pool: 4,608 KV pages (294,912 tokens) and 150 GDN checkpoint slots!
+    //   When a 2nd one-shot 128K cold scan arrives, eviction MUST purge Scan #1 (cold tier) and
+    //   retain 100% (8/8) of the hot multi-turn agentic sessions!
+    constexpr std::size_t kKvPages = 4608;
+    constexpr std::size_t kGdnSlots = 150;
+    KvBlockAllocator kv(kKvPages);
+    ActiveSlotPool active(32);
+    GdnCheckpointPool gdn(kGdnSlots);
+    DFlashTipCache tips(64);
+    RadixTree tree(kv, gdn, &tips, 2048);
+
+    SchedulerConfig cfg;
+    cfg.max_running = 32;
+    cfg.prefill_chunk_size = 2048;
+    cfg.checkpoint_interval = 2048;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+    // 1. Prime 8 distinct 16K agentic sessions (Turn 1 cold) and warm them (Turn 2 hit -> hot!).
+    std::vector<std::vector<TokenId>> hot_prefixes(8);
+    for (std::size_t s = 0; s < 8; ++s) {
+        hot_prefixes[s] = make_tokens(static_cast<std::uint32_t>(1000 + s), 16000);
+        RequestSpec t1;
+        t1.prompt_tokens = hot_prefixes[s];
+        t1.max_new_tokens = 4;
+        (void)run_single_request_to_completion(sched, std::move(t1), static_cast<std::uint32_t>(s + 1));
+    }
+    for (std::size_t s = 0; s < 8; ++s) {
+        auto t2_prompt = hot_prefixes[s];
+        auto q2 = make_tokens(static_cast<std::uint32_t>(2000 + s), 40);
+        t2_prompt.insert(t2_prompt.end(), q2.begin(), q2.end());
+        RequestSpec t2;
+        t2.prompt_tokens = std::move(t2_prompt);
+        t2.max_new_tokens = 4;
+        auto done = run_single_request_to_completion(sched, std::move(t2), static_cast<std::uint32_t>(s + 10));
+        const double hit = static_cast<double>(done.matched_prefix_tokens) /
+                           static_cast<double>(done.prompt_tokens);
+        require(hit > 0.99, "Turn 2 hot session warmup hit expected >99%, got " + std::to_string(hit));
+    }
+
+    // 2. Interleave 2 giant one-shot 128K (131,072-token) cold scans!
+    //    Scan #1 fills the remaining capacity; Scan #2 forces heavy KV + GDN eviction!
+    for (int scan = 0; scan < 2; ++scan) {
+        RequestSpec cold_scan;
+        cold_scan.prompt_tokens = make_tokens(static_cast<std::uint32_t>(50000 + scan), 131072);
+        cold_scan.max_new_tokens = 2;
+        auto done = run_single_request_to_completion(sched, std::move(cold_scan),
+                                                     static_cast<std::uint32_t>(51000 + scan));
+        require(done.matched_prefix_tokens == 0, "one-shot 128K scan must be cold");
+    }
+
+    const RadixMetrics post_scan = tree.metrics();
+    require(post_scan.evicted_tokens_total > 0 && post_scan.evicted_gdn_slots_total > 0,
+            "2x128K scans in bounded pool must actually exercise KV + GDN eviction");
+
+    // 3. Turn 3 across ALL 8 hot agentic sessions -> MUST retain 8/8 (>99% hit rate)!
+    std::size_t hot_retained = 0;
+    std::size_t total_t3_prompt = 0;
+    std::size_t total_t3_cached = 0;
+    for (std::size_t s = 0; s < 8; ++s) {
+        auto t3_prompt = hot_prefixes[s];
+        auto q3 = make_tokens(static_cast<std::uint32_t>(3000 + s), 48);
+        t3_prompt.insert(t3_prompt.end(), q3.begin(), q3.end());
+        RequestSpec t3;
+        t3.prompt_tokens = std::move(t3_prompt);
+        t3.max_new_tokens = 4;
+        auto done = run_single_request_to_completion(sched, std::move(t3), static_cast<std::uint32_t>(s + 20));
+        total_t3_prompt += done.prompt_tokens;
+        total_t3_cached += done.matched_prefix_tokens;
+        const double hit = static_cast<double>(done.matched_prefix_tokens) /
+                           static_cast<double>(done.prompt_tokens);
+        if (hit > 0.99) {
+            ++hot_retained;
+        }
+    }
+    const double t3_hit_pct = 100.0 * static_cast<double>(total_t3_cached) /
+                              static_cast<double>(total_t3_prompt);
+    require(hot_retained == 8u && t3_hit_pct > 99.0,
+            "All 8 hot agentic sessions must survive 2x128K cold scans (retained=" +
+                std::to_string(hot_retained) + "/8, hit=" + std::to_string(t3_hit_pct) + "%)");
+
+    // 4. Verify stale hot sessions DO eventually demote after >256 idle requests (no immortal leak).
+    {
+        KvBlockAllocator skv(128);
+        GdnCheckpointPool sgdn(16);
+        RadixTree stree(skv, sgdn, nullptr, 1024);
+
+        const auto old_hot = make_tokens(60001, 1024);
+        std::vector<std::int32_t> p_old;
+        require(skv.alloc_n(16, p_old), "alloc old_hot");
+        const RadixNodeId n_old = stree.insert_or_attach(stree.root_id(), old_hot, p_old, sgdn.alloc());
+        skv.decref_many(p_old);
+        // Hit old_hot once so it becomes hot.
+        auto m1 = stree.match_prefix(old_hot);
+        require(m1.matched_tokens == 1024, "old_hot hit");
+        stree.unlock_path(m1.locked_node_id);
+
+        // Advance request_epoch_ past kHotIdleRequestWindow (256) with unrelated misses.
+        for (int i = 0; i < 270; ++i) {
+            stree.record_match_metrics(64, 0);
+        }
+
+        // Insert a fresh deeper cold node; old_hot has demoted to cold & is older + shallower -> evicted first!
+        const auto fresh_deep = make_tokens(60002, 2048);
+        std::vector<std::int32_t> p_fresh;
+        require(skv.alloc_n(32, p_fresh), "alloc fresh_deep");
+        const RadixNodeId n_fresh = stree.insert_or_attach(stree.root_id(), fresh_deep, p_fresh, sgdn.alloc());
+        skv.decref_many(p_fresh);
+
+        (void)stree.evict_kv_pages(skv.free_pages() + 16);
+        require(stree.find_node(n_old) == nullptr, "ancient idle hot node must demote and evict cleanly");
+        require(stree.find_node(n_fresh) != nullptr, "fresh deep node survives");
+        stree.evict_all_unlocked();
+        require(skv.used_pages() == 0 && sgdn.used_slots() == 0, "stale test zero leaks");
+        stree.validate_invariants();
+    }
+
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && tips.used_slots() == 0 &&
+                active.used_slots() == 0,
+            "Test 10 zero leaks");
+    std::cout << std::fixed << std::setprecision(2)
+              << "  [PASS] Test 10: Anti-thrash cache churn (8 hot 16K + 2x128K cold scans in "
+              << kKvPages << " KV pages / " << kGdnSlots << " GDN slots) -> "
+              << hot_retained << "/8 retained (" << t3_hit_pct
+              << "% hit), evicted_toks=" << post_scan.evicted_tokens_total
+              << ", stale demotion ok, 0 leaks\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1519,6 +1905,8 @@ int main() {
     test_8_packed_short_prefill_batch();
     test_tip_lookup_at_restore();
     test_admission_without_reclaimable_pages();
+    test_9_adaptive_mixed_chunking_and_warm_batch();
+    test_10_anti_thrash_churn_and_tinylfu();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

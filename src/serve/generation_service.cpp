@@ -5,9 +5,9 @@
 #include "serve/translate.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,8 +17,7 @@ namespace qwengine::serve {
 struct RequestCapacity {
     explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
 
-    std::mutex mutex;
-    std::size_t active = 0;
+    std::atomic<std::size_t> active{0};
     const std::size_t maximum;
 };
 
@@ -28,10 +27,7 @@ struct RequestLifetime {
                     std::chrono::steady_clock::time_point limit)
         : capacity(std::move(owner)), started(begin), deadline(limit) {}
 
-    ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
-    }
+    ~RequestLifetime() { capacity->active.fetch_sub(1U, std::memory_order_release); }
 
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
@@ -106,16 +102,49 @@ GenerationService::GenerationService(ServeOptions options) : options_(std::move(
         max_running + static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
 
+GenerationService::IngressGuard::IngressGuard(const qwengine::Engine* engine) noexcept
+    : engine_(engine) {
+    if (engine_ != nullptr) { engine_->note_prepare_begin(); }
+}
+
+GenerationService::IngressGuard::~IngressGuard() { release(); }
+
+GenerationService::IngressGuard::IngressGuard(IngressGuard&& other) noexcept
+    : engine_(std::exchange(other.engine_, nullptr)) {}
+
+GenerationService::IngressGuard&
+GenerationService::IngressGuard::operator=(IngressGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        engine_ = std::exchange(other.engine_, nullptr);
+    }
+    return *this;
+}
+
+void GenerationService::IngressGuard::release() noexcept {
+    if (engine_ != nullptr) {
+        const qwengine::Engine* eng = std::exchange(engine_, nullptr);
+        eng->note_prepare_end();
+    }
+}
+
+GenerationService::IngressGuard GenerationService::begin_ingress() const noexcept {
+    return IngressGuard(engine_.get());
+}
+
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
     const auto started = Clock::now();
-    {
-        std::lock_guard lock(request_capacity_->mutex);
-        if (request_capacity_->active >= request_capacity_->maximum) {
+    std::size_t cur    = request_capacity_->active.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur >= request_capacity_->maximum) {
             throw_request_error(qwengine::RequestError(RequestErrorKind::Overloaded,
-                                                     "inference request queue is full"));
+                                                       "inference request queue is full"));
         }
-        ++request_capacity_->active;
+        if (request_capacity_->active.compare_exchange_weak(
+                cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            break;
+        }
     }
     try {
         const Clock::time_point deadline =
@@ -124,8 +153,7 @@ GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) cons
                 : started + std::chrono::milliseconds(options_.engine.pending_timeout_ms);
         return std::make_shared<RequestLifetime>(request_capacity_, started, deadline);
     } catch (...) {
-        std::lock_guard lock(request_capacity_->mutex);
-        --request_capacity_->active;
+        request_capacity_->active.fetch_sub(1U, std::memory_order_release);
         throw;
     }
 }
@@ -133,25 +161,21 @@ GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) cons
 PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                            GenerationConsumerMode consumer_mode,
                                            qwengine::GenerationObservationOptions observation,
-                                           std::function<bool()> is_cancelled) const {
+                                           std::function<bool()> is_cancelled,
+                                           IngressGuard* ingress) const {
     return prepare_impl(request, consumer_mode, observation, std::move(is_cancelled),
-                        DeadlinePolicy::ClientPendingTimeout);
+                        DeadlinePolicy::ClientPendingTimeout, ingress);
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
                                                 GenerationConsumerMode consumer_mode,
                                                 qwengine::GenerationObservationOptions observation,
                                                 std::function<bool()> is_cancelled,
-                                                DeadlinePolicy deadline_policy) const {
-    struct PrepareScope {
-        const qwengine::Engine* eng = nullptr;
-        explicit PrepareScope(const qwengine::Engine* e) noexcept : eng(e) {
-            if (eng != nullptr) eng->note_prepare_begin();
-        }
-        ~PrepareScope() {
-            if (eng != nullptr) eng->note_prepare_end();
-        }
-    } prepare_scope(engine_.get());
+                                                DeadlinePolicy deadline_policy,
+                                                IngressGuard* ingress) const {
+    IngressGuard local_ingress =
+        (ingress == nullptr) ? IngressGuard(engine_.get()) : IngressGuard{};
+    IngressGuard* active_ingress = (ingress != nullptr) ? ingress : &local_ingress;
 
     PreparedRequest prepared;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
@@ -180,6 +204,9 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         prepared.preparation   = prompt.preparation_stats();
         prepared.prepare_seconds =
             std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
+        // Release ingress hint immediately before submit() so a lone c=1 request does not see its
+        // own in_flight_prep > 0 when waking the engine thread.
+        active_ingress->release();
         prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
                                               consumer_mode == GenerationConsumerMode::Streaming
                                                   ? qwengine::OutputConsumerMode::Streaming

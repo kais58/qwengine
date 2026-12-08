@@ -486,6 +486,23 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_size must be a positive multiple of the model step width");
     }
+    if (config_.mixed_prefill_chunk_size < 0 ||
+        (config_.mixed_prefill_chunk_size % kPageSize) != 0) {
+        throw std::invalid_argument(
+            "Scheduler: mixed_prefill_chunk_size must be 0 or a positive multiple of kPageSize (64)");
+    }
+    if (config_.high_load_mixed_prefill_chunk_size < 0 ||
+        (config_.high_load_mixed_prefill_chunk_size % kPageSize) != 0) {
+        throw std::invalid_argument(
+            "Scheduler: high_load_mixed_prefill_chunk_size must be 0 or a positive multiple of kPageSize (64)");
+    }
+    if (config_.high_load_decode_threshold <= 0) {
+        throw std::invalid_argument("Scheduler: high_load_decode_threshold must be positive");
+    }
+    if (config_.min_uncached_prompt_split_tokens < 0) {
+        throw std::invalid_argument(
+            "Scheduler: min_uncached_prompt_split_tokens must be non-negative");
+    }
     if (config_.checkpoint_interval <= 0 || (config_.checkpoint_interval % kPageSize) != 0) {
         throw std::invalid_argument(
             "Scheduler: checkpoint_interval must be a positive multiple of kPageSize (64)");
@@ -650,8 +667,13 @@ void Scheduler::admit_waiting() {
 
         const std::uint32_t prompt_len = static_cast<std::uint32_t>(pending.prompt_tokens.size());
         const std::uint32_t remaining = prompt_len - match.matched_tokens;
-        const std::uint32_t first_chunk =
-            std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(config_.prefill_chunk_size));
+        const bool is_short =
+            config_.short_prefill_threshold > 0 &&
+            remaining <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
+        const std::uint32_t admit_chunk_cap =
+            is_short ? static_cast<std::uint32_t>(config_.prefill_chunk_size)
+                     : effective_long_prefill_chunk_size();
+        const std::uint32_t first_chunk = std::min<std::uint32_t>(remaining, admit_chunk_cap);
         const std::size_t matched_pages =
             match.matched_tokens / static_cast<std::size_t>(kPageSize);
         const std::size_t target_pages =
@@ -729,6 +751,21 @@ void Scheduler::admit_waiting() {
         running_.emplace(req_id, std::move(req));
         prefilling_.push_back(req_id);
     }
+}
+
+std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
+    std::uint32_t limit = static_cast<std::uint32_t>(config_.prefill_chunk_size);
+    if (!decoding_.empty()) {
+        if (static_cast<int>(decoding_.size()) >= config_.high_load_decode_threshold &&
+            config_.high_load_mixed_prefill_chunk_size > 0) {
+            limit = std::min<std::uint32_t>(
+                limit, static_cast<std::uint32_t>(config_.high_load_mixed_prefill_chunk_size));
+        } else if (config_.mixed_prefill_chunk_size > 0) {
+            limit = std::min<std::uint32_t>(
+                limit, static_cast<std::uint32_t>(config_.mixed_prefill_chunk_size));
+        }
+    }
+    return limit;
 }
 
 std::int32_t Scheduler::alloc_ckpt_slot_with_eviction() {
@@ -935,6 +972,8 @@ StepPlan Scheduler::build_prefill_step() {
     }
 
     const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
+    const std::uint32_t full_chunk_cap = static_cast<std::uint32_t>(config_.prefill_chunk_size);
+    const std::uint32_t long_chunk_cap = effective_long_prefill_chunk_size();
     struct ChunkBounds {
         std::uint32_t start_pos = 0;
         std::uint32_t remaining = 0;
@@ -947,16 +986,20 @@ StepPlan Scheduler::build_prefill_step() {
         std::size_t target_pages = 0;
         std::size_t needed_pages = 0;
     };
-    auto compute_bounds = [&](const RunningRequest& req) -> ChunkBounds {
+    auto compute_bounds = [&](const RunningRequest& req,
+                              std::uint32_t chunk_cap) -> ChunkBounds {
         ChunkBounds b;
         const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
+        const std::uint32_t total_uncached =
+            (prompt_len > req.matched_tokens) ? (prompt_len - req.matched_tokens) : 0u;
         b.start_pos = req.prefill_pos;
         b.remaining = prompt_len - b.start_pos;
         b.aligned_prompt_end = (prompt_len / static_cast<std::uint32_t>(kPageSize)) *
                                static_cast<std::uint32_t>(kPageSize);
         const bool allow_prompt_split =
             req.allow_prefix_reuse &&
-            prompt_len >= static_cast<std::uint32_t>(config_.min_prompt_split_tokens);
+            prompt_len >= static_cast<std::uint32_t>(config_.min_prompt_split_tokens) &&
+            total_uncached >= static_cast<std::uint32_t>(config_.min_uncached_prompt_split_tokens);
         b.pre_prompt_end_ckpt =
             (allow_prompt_split &&
              b.aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
@@ -964,8 +1007,7 @@ StepPlan Scheduler::build_prefill_step() {
                 ? (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
                 : 0u;
 
-        b.chunk_len = std::min<std::uint32_t>(
-            b.remaining, static_cast<std::uint32_t>(config_.prefill_chunk_size));
+        b.chunk_len = std::min<std::uint32_t>(b.remaining, chunk_cap);
         const std::uint32_t next_ckpt_boundary = ((b.start_pos / interval) + 1u) * interval;
         if (b.start_pos + b.chunk_len > next_ckpt_boundary) {
             b.chunk_len = next_ckpt_boundary - b.start_pos;
@@ -1069,12 +1111,16 @@ StepPlan Scheduler::build_prefill_step() {
     };
 
     // Packed Multi-Request Short Prefill: when >= 2 text-only short prefilling requests are ready
-    // (each remaining <= 512, finishing in one chunk, cumulative tokens <= prefill_chunk_size,
+    // (each remaining <= 512, finishing in one chunk, cumulative tokens <= full_chunk_cap,
     // max 32 requests), pack all of them into one StepPlan::Kind::PrefillBatch!
+    // Never shrink this cap by mixed_prefill_chunk_size: adaptive chunk shrinking is only for
+    // multi-chunk long prefills; capping short PrefillBatch shatters c=16/24 burst waves into
+    // multiple forward passes and hurts both TTFT and aggregate throughput.
     {
+        const std::uint32_t batch_token_cap = full_chunk_cap;
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
-            const ChunkBounds front_b = compute_bounds(front_it->second);
+            const ChunkBounds front_b = compute_bounds(front_it->second, full_chunk_cap);
             if (is_short_packable(front_it->second, front_b)) {
                 struct BatchCandidate {
                     std::uint64_t req_id = 0;
@@ -1087,11 +1133,10 @@ StepPlan Scheduler::build_prefill_step() {
                 for (std::uint64_t cid : prefilling_) {
                     auto cit = running_.find(cid);
                     if (cit == running_.end()) continue;
-                    const ChunkBounds cb = compute_bounds(cit->second);
+                    const ChunkBounds cb = compute_bounds(cit->second, full_chunk_cap);
                     if (!is_short_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
-                    if (total_tokens + cb.chunk_len >
-                        static_cast<std::uint32_t>(config_.prefill_chunk_size)) {
+                    if (total_tokens + cb.chunk_len > batch_token_cap) {
                         continue;
                     }
                     total_tokens += cb.chunk_len;
@@ -1156,7 +1201,13 @@ StepPlan Scheduler::build_prefill_step() {
             continue;
         }
         RunningRequest& req = it->second;
-        const ChunkBounds b = compute_bounds(req);
+        const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
+        const std::uint32_t total_uncached =
+            (prompt_len > req.matched_tokens) ? (prompt_len - req.matched_tokens) : 0u;
+        const bool is_short =
+            config_.short_prefill_threshold > 0 &&
+            total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
+        const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap);
 
         if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) {
             // Single request exceeded physical KV pool capacity.

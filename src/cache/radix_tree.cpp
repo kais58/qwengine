@@ -35,7 +35,73 @@ inline std::uint64_t vision_hash_at(std::span<const std::uint64_t> hashes,
     return hashes.empty() ? 0ULL : hashes[page_idx];
 }
 
+// Request-level staleness window before a previously hot prefix demotes back to probationary.
+// Measured in distinct requests (not chunk insertions), so one 1M-token cold scan only adds +1.
+constexpr std::uint64_t kHotIdleRequestWindow = 256ULL;
+
+constexpr std::array<std::uint64_t, 4> kTinyLfuSalts = {
+    0x243f6a8885a308d3ULL,
+    0x13198a2e03707344ULL,
+    0xa4093822299f31d0ULL,
+    0x082efa98ec4e6c89ULL,
+};
+
 }  // namespace
+
+void RadixTree::TinyLfuSketch::increment(std::uint64_t key) noexcept {
+    if (key == 0ULL) {
+        return;
+    }
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const std::size_t col =
+            static_cast<std::size_t>(splitmix64(key ^ kTinyLfuSalts[r])) & (kCols - 1u);
+        const std::size_t byte_idx = r * kBytesPerRow + (col >> 1);
+        const bool high_nibble = (col & 1u) != 0u;
+        std::uint8_t& cell = table_[byte_idx];
+        if (high_nibble) {
+            const std::uint8_t val = static_cast<std::uint8_t>((cell >> 4) & 0x0Fu);
+            if (val < 15u) {
+                cell = static_cast<std::uint8_t>((cell & 0x0Fu) | ((val + 1u) << 4));
+            }
+        } else {
+            const std::uint8_t val = static_cast<std::uint8_t>(cell & 0x0Fu);
+            if (val < 15u) {
+                cell = static_cast<std::uint8_t>((cell & 0xF0u) | (val + 1u));
+            }
+        }
+    }
+    if (++samples_ >= kDecayThreshold) {
+        for (std::uint8_t& cell : table_) {
+            cell = static_cast<std::uint8_t>((cell >> 1) & 0x77u);
+        }
+        samples_ >>= 1;
+    }
+}
+
+std::uint8_t RadixTree::TinyLfuSketch::estimate(std::uint64_t key) const noexcept {
+    if (key == 0ULL) {
+        return 0u;
+    }
+    std::uint8_t best = 15u;
+    for (std::size_t r = 0; r < kRows; ++r) {
+        const std::size_t col =
+            static_cast<std::size_t>(splitmix64(key ^ kTinyLfuSalts[r])) & (kCols - 1u);
+        const std::size_t byte_idx = r * kBytesPerRow + (col >> 1);
+        const std::uint8_t cell = table_[byte_idx];
+        const std::uint8_t val =
+            ((col & 1u) != 0u) ? static_cast<std::uint8_t>((cell >> 4) & 0x0Fu)
+                               : static_cast<std::uint8_t>(cell & 0x0Fu);
+        if (val < best) {
+            best = val;
+        }
+    }
+    return best;
+}
+
+void RadixTree::TinyLfuSketch::reset() noexcept {
+    table_.fill(0u);
+    samples_ = 0;
+}
 
 PageKey PageKey::make(std::span<const TokenId> page_tokens, std::uint64_t vision_hash) {
     if (page_tokens.size() != static_cast<std::size_t>(kPageSize)) {
@@ -132,6 +198,53 @@ PageKey RadixTree::make_node_page_key(const RadixNode& node, std::size_t page_id
     return PageKey::make(tok_span, node.page_vision_hashes[page_idx]);
 }
 
+std::uint64_t RadixTree::compute_node_signature(std::uint64_t parent_sig,
+                                                const RadixNode& node) const {
+    const std::size_t pages = node.num_pages();
+    if (pages == 0u) {
+        return parent_sig;
+    }
+    const std::uint64_t first_h = make_node_page_key(node, 0u).hash;
+    const std::uint64_t last_h = (pages > 1u) ? make_node_page_key(node, pages - 1u).hash : first_h;
+    std::uint64_t sig = splitmix64(parent_sig ^ first_h ^ (static_cast<std::uint64_t>(pages) << 32));
+    sig = splitmix64(sig ^ last_h ^ static_cast<std::uint64_t>(node.depth_tokens));
+    return sig == 0ULL ? 1ULL : sig;
+}
+
+RadixTree::ReuseProfile RadixTree::reuse_profile(const RadixNode* node) const noexcept {
+    ReuseProfile profile{};
+    if (node == nullptr || node->id == kRootNodeId) {
+        return profile;
+    }
+
+    std::uint32_t eff_hits = node->hit_count;
+    std::uint64_t last_hit = node->last_hit_epoch;
+    const std::uint8_t sketch_hits = lfu_sketch_.estimate(node->prefix_signature);
+
+    // Protect the active turn tip of a continuing multi-turn hot session: a short linear suffix
+    // (<= checkpoint_interval_tokens_) attached directly below an already-hit parent inherits hot
+    // status, whereas a multi-chunk cold scan creates descendants whose parents have hit_count == 0.
+    if (eff_hits == 0u && node->is_leaf() && node->parent != kRootNodeId &&
+        node->parent != kInvalidNodeId && node->tokens.size() <= checkpoint_interval_tokens_) {
+        const RadixNode* parent = find_node(node->parent);
+        if (parent != nullptr && parent->hit_count > 0u && parent->children.size() == 1u) {
+            eff_hits = 1u;
+            last_hit = std::max(last_hit, parent->last_hit_epoch);
+        }
+    }
+
+    const std::uint64_t idle_reqs =
+        (request_epoch_ >= last_hit) ? (request_epoch_ - last_hit) : 0ULL;
+    const bool reused = (eff_hits >= 1u) || (sketch_hits >= 2u);
+    if (reused && idle_reqs <= kHotIdleRequestWindow) {
+        profile.is_hot = true;
+        profile.freq_weight =
+            1.0 + 4.0 * std::log2(1.0 + static_cast<double>(eff_hits) +
+                                  0.5 * static_cast<double>(sketch_hits));
+    }
+    return profile;
+}
+
 void RadixTree::touch_path(RadixNodeId node_id, std::uint64_t seq) {
     RadixNodeId cur = node_id;
     while (cur != kInvalidNodeId) {
@@ -189,6 +302,7 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
     const std::size_t matchable_pages = matchable_tokens / static_cast<std::size_t>(kPageSize);
 
     if (record_metrics) {
+        ++request_epoch_;
         prompt_tokens_total_ += prompt_tokens.size();
     }
 
@@ -265,10 +379,13 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
     root->last_access_seq = now;
     ++root->lock_ref;
 
+    const std::uint64_t hit_epoch = record_metrics ? request_epoch_ : (request_epoch_ + 1ULL);
     for (RadixNode* node : matched_nodes) {
         node->last_access_seq = now;
+        node->last_hit_epoch = hit_epoch;
         ++node->hit_count;
         ++node->lock_ref;
+        lfu_sketch_.increment(node->prefix_signature);
         result.matched_kv_pages.insert(result.matched_kv_pages.end(), node->kv_pages.begin(),
                                        node->kv_pages.end());
     }
@@ -283,6 +400,7 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
 
 void RadixTree::record_match_metrics(std::size_t prompt_tokens,
                                      std::size_t matched_tokens) noexcept {
+    ++request_epoch_;
     prompt_tokens_total_ += prompt_tokens;
     cached_tokens_total_ += matched_tokens;
 }
@@ -353,6 +471,10 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
             kv_alloc_.incref_many(child->kv_pages);
             child->depth_tokens = cur->depth_tokens + static_cast<std::uint32_t>(add_tokens);
             child->last_access_seq = now;
+            child->prefix_signature = compute_node_signature(cur->prefix_signature, *child);
+            if (lfu_sketch_.estimate(child->prefix_signature) >= 2u) {
+                child->last_hit_epoch = request_epoch_;
+            }
 
             RadixNode* child_ptr = child.get();
             nodes_.emplace(child_id, std::move(child));
@@ -414,8 +536,10 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         split->direct_locks = 0;
         split->subtree_ckpts = child->subtree_ckpts;
         split->last_access_seq = std::max(child->last_access_seq, now);
+        split->last_hit_epoch = child->last_hit_epoch;
         split->hit_count = child->hit_count;
         split->depth_tokens = cur->depth_tokens + static_cast<std::uint32_t>(split_tokens);
+        split->prefix_signature = compute_node_signature(cur->prefix_signature, *split);
 
         // Trim `child` to its remaining suffix.
         child->tokens.erase(child->tokens.begin(),
@@ -426,6 +550,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         child->kv_pages.erase(child->kv_pages.begin(),
                               child->kv_pages.begin() + static_cast<std::ptrdiff_t>(common_pages));
         child->parent = split_id;
+        child->prefix_signature = compute_node_signature(split->prefix_signature, *child);
 
         const PageKey child_suffix_key = make_node_page_key(*child, 0);
         split->children.emplace(child_suffix_key, child->id);
@@ -461,6 +586,10 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         kv_alloc_.incref_many(branch->kv_pages);
         branch->depth_tokens = split_ptr->depth_tokens + static_cast<std::uint32_t>(branch_tokens);
         branch->last_access_seq = now;
+        branch->prefix_signature = compute_node_signature(split_ptr->prefix_signature, *branch);
+        if (lfu_sketch_.estimate(branch->prefix_signature) >= 2u) {
+            branch->last_hit_epoch = request_epoch_;
+        }
 
         const PageKey branch_key = make_node_page_key(*branch, 0);
         RadixNode* branch_ptr = branch.get();
@@ -570,6 +699,7 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
     std::size_t freed = 0;
     while (gdn_pool_.free_slots() < target_free) {
         RadixNode* best = nullptr;
+        int best_band = -1;
         double best_score = -1.0;
 
         for (const auto& [id, uptr] : nodes_) {
@@ -584,20 +714,32 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
                 static_cast<double>((access_clock_ >= node->last_access_seq)
                                         ? (access_clock_ - node->last_access_seq + 1)
                                         : 1ULL);
+            const bool is_interior = node->has_descendant_checkpoint() || !node->is_leaf();
             double protected_recompute_tokens = 0.0;
-            if (node->has_descendant_checkpoint() || !node->is_leaf()) {
+            if (is_interior) {
                 const std::uint32_t anc_depth = nearest_ancestor_ckpt_depth(node);
                 protected_recompute_tokens =
                     static_cast<double>(node->depth_tokens - anc_depth);
             } else {
                 protected_recompute_tokens = static_cast<double>(node->depth_tokens);
             }
-            const double score = age / std::max(1.0, protected_recompute_tokens);
-            if (best == nullptr || score > best_score ||
-                (score == best_score &&
-                 (node->last_access_seq < best->last_access_seq ||
-                  (node->last_access_seq == best->last_access_seq && node->id < best->id)))) {
+            const ReuseProfile profile = reuse_profile(node);
+            // 4-band scan-resistant priority (higher band = evict first):
+            //   3: cold interior checkpoints (one-shot scan interior)
+            //   2: cold leaf tips (one-shot scan tip; cascades unreachable cold KV pages)
+            //   1: hot interior checkpoints (preserves hot session tips & KV pages)
+            //   0: hot leaf tips (protected last)
+            const int band = (profile.is_hot ? 0 : 2) + (is_interior ? 1 : 0);
+            const double score =
+                age / (std::max(1.0, protected_recompute_tokens) * profile.freq_weight);
+            if (best == nullptr || band > best_band ||
+                (band == best_band &&
+                 (score > best_score ||
+                  (score == best_score &&
+                   (node->last_access_seq < best->last_access_seq ||
+                    (node->last_access_seq == best->last_access_seq && node->id < best->id)))))) {
                 best = node;
+                best_band = band;
                 best_score = score;
             }
         }
@@ -631,6 +773,7 @@ std::size_t RadixTree::evict_kv_pages(std::size_t target_free) {
     const std::size_t free_before = kv_alloc_.free_pages();
     while (kv_alloc_.free_pages() < target_free) {
         RadixNode* best = nullptr;
+        int best_band = -1;
         double best_score = -1.0;
 
         for (const auto& [id, uptr] : nodes_) {
@@ -645,13 +788,21 @@ std::size_t RadixTree::evict_kv_pages(std::size_t target_free) {
                 static_cast<double>((access_clock_ >= node->last_access_seq)
                                         ? (access_clock_ - node->last_access_seq + 1)
                                         : 1ULL);
+            const ReuseProfile profile = reuse_profile(node);
+            // 2-band scan-resistant KV eviction:
+            //   1: cold/one-shot leaves (never reused or stale beyond kHotIdleRequestWindow)
+            //   0: hot/reused leaves (frequency-weighted state_cost)
+            const int band = profile.is_hot ? 0 : 1;
             const double score =
-                age / std::max(1.0, static_cast<double>(node->depth_tokens));
-            if (best == nullptr || score > best_score ||
-                (score == best_score &&
-                 (node->last_access_seq < best->last_access_seq ||
-                  (node->last_access_seq == best->last_access_seq && node->id < best->id)))) {
+                age / (std::max(1.0, static_cast<double>(node->depth_tokens)) * profile.freq_weight);
+            if (best == nullptr || band > best_band ||
+                (band == best_band &&
+                 (score > best_score ||
+                  (score == best_score &&
+                   (node->last_access_seq < best->last_access_seq ||
+                    (node->last_access_seq == best->last_access_seq && node->id < best->id)))))) {
                 best = node;
+                best_band = band;
                 best_score = score;
             }
         }
