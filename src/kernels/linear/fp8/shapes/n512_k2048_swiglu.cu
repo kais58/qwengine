@@ -24,11 +24,22 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>;
     return launch_fp8_simt<Geometry, kKind, 16, C16>;
 }
+void launch_a16(const Fp8Call& call) {
+    constexpr auto small = launch_fp8_a16_chunks<16, select_a16, Geometry>;
+#ifdef QWENGINE_GB10_SHARED_GATE_TILE
+    // At 17–32 tokens, the standard tile launches just 16 CTAs on 48 SMs.
+    if (call.tokens > 16 && call.tokens <= 32) {
+        using Tile = Fp8A16GemmSchedule<16, 16, 128, 16, 8, 2, 4>;
+        return launch_fp8_a16_gemm<Geometry, kKind, Tile>(call);
+    }
+#endif
+    launch_fp8_a16_narrow<Geometry, kKind, small>(call);
+}
 } // namespace
 
 const Fp8ShapeEntry kFp8N512K2048SwiGlu{
     512, 2048, kKind,
-    launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>>,
+    launch_a16,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8DefaultSchedule>,
     256};
 } // namespace qwengine::kernels::detail

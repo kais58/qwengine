@@ -26,6 +26,10 @@ add_library(qwengine_kernels_linear STATIC
   fp8/shapes/n2048_k256.cu
   fp8/shapes/n124160_k2048.cu
 )
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
+  set_source_files_properties(fp8/shapes/n512_k2048_swiglu.cu PROPERTIES
+    COMPILE_DEFINITIONS QWENGINE_GB10_SHARED_GATE_TILE=1)
+endif()
 qwengine_cuda_target(qwengine_kernels_linear)
 qwengine_internal_includes(qwengine_kernels_linear)
 target_link_libraries(qwengine_kernels_linear PUBLIC qwengine_core CUDA::cublasLt)

@@ -114,6 +114,7 @@ __device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer, s
     }
 }
 
+template <bool SmallBf16 = false>
 __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
                                                        std::uint32_t slot,
                                                        std::uint32_t bytes) {
@@ -128,7 +129,9 @@ __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& h
     cmd->bytes   = bytes;
     cmd->flags   = split.use_dual_rail ? kRingFlagDualRail : 0u;
 
-    __threadfence_system();
+    // The proxy acquires seq before reading these fields. Small BF16 copy-in
+    // kernels already system-fence each payload writer before the CTA barrier.
+    if constexpr (!SmallBf16) __threadfence_system();
     st_release_sys_u64(&cmd->seq, seq);
 
     wait_for_trailer(&handle.d_rx_trailer_a[slot].seq, seq);
@@ -172,7 +175,7 @@ __global__ void tp2_allreduce_bf16_fused_cta_kernel(DeviceCommHandle handle,
     }
 
     if (tid == 0) {
-        signal_and_wait_device(handle, slot,
+        signal_and_wait_device<true>(handle, slot,
                                static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
     }
     __syncthreads();
@@ -343,7 +346,7 @@ __global__ void tp2_allreduce_bf16_add_scale_fused_cta_kernel(
     }
 
     if (tid == 0) {
-        signal_and_wait_device(handle, slot,
+        signal_and_wait_device<true>(handle, slot,
                                static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
     }
     __syncthreads();
@@ -573,7 +576,7 @@ __global__ __launch_bounds__(kFusedThreads) void tp2_allreduce_gr_write_fused_ct
     }
 
     if (tid == 0) {
-        signal_and_wait_device(handle, slot,
+        signal_and_wait_device<true>(handle, slot,
                                static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
     }
     __syncthreads();
