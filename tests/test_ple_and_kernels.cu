@@ -59,6 +59,16 @@ void test_verify_penalty_order() {
     }
 }
 
+void test_tp2_dense_bf16_registry() {
+    using E = LinearEpilogue;
+    for (int rows : {6144, 4608})
+        require(linear_bf16_registered(rows, 2048, E::StoreBf16), "TP=2 attention projection");
+    require(linear_bf16_registered(512, 2048, E::SwiGlu), "TP=2 shared gate/up");
+    require(linear_bf16_registered(2048, 256, E::SharedScale), "TP=2 shared down");
+    for (int rows : {124160, 49152, 32768})
+        require(linear_bf16_registered(rows, 2048, E::StoreF32), "BF16 vocabulary projection");
+}
+
 void test_filtered_penalty_logits() {
     // IDs 0..27 outrank the allowed tokens before masking. Exercise both TP offsets
     // and prompt membership independent of generated multiplicity.
@@ -481,6 +491,7 @@ int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_verify_penalty_order();
+    test_tp2_dense_bf16_registry();
     test_filtered_penalty_logits();
     test_replay_sample();
     test_ple_dequant();

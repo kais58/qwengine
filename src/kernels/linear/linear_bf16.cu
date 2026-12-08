@@ -135,11 +135,18 @@ constexpr auto F = LinearEpilogue::StoreF32;
 const std::array kEntries{
     Bf16Entry{12288, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{9216, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{6144, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
+    Bf16Entry{4608, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{2048, 4096, LinearEpilogue::GrWrite, launch_gemv<2, 2, 2, LinearEpilogue::GrWrite>,
               launch_epilogue<LinearEpilogue::GrWrite>},
     Bf16Entry{1024, 2048, LinearEpilogue::SwiGlu, launch_gemv<2, 2, 2, LinearEpilogue::SwiGlu>,
               launch_epilogue<LinearEpilogue::SwiGlu>},
+    Bf16Entry{512, 2048, LinearEpilogue::SwiGlu, launch_gemv<2, 2, 2, LinearEpilogue::SwiGlu>,
+              launch_epilogue<LinearEpilogue::SwiGlu>},
     Bf16Entry{2048, 512, LinearEpilogue::SharedScale,
+              launch_gemv<2, 4, 1, LinearEpilogue::SharedScale>,
+              launch_epilogue<LinearEpilogue::SharedScale>},
+    Bf16Entry{2048, 256, LinearEpilogue::SharedScale,
               launch_gemv<2, 4, 1, LinearEpilogue::SharedScale>,
               launch_epilogue<LinearEpilogue::SharedScale>},
     Bf16Entry{256, 8192, LinearEpilogue::SiluQuarter,
@@ -150,6 +157,9 @@ const std::array kEntries{
     Bf16Entry{8192, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
     Bf16Entry{2048, 2048, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{248320, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{124160, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{32768, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
+    Bf16Entry{49152, 2048, F, launch_gemv<2, 4, 1, F>, nullptr},
     // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
     // reuse, identical KS=8 FP32 reduction).
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
