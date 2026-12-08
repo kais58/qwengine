@@ -43,19 +43,28 @@ PoolLayout plan_pool(std::int32_t slots, std::int32_t tp_size) {
     return layout;
 }
 
-PoolLayout plan_checkpoint_pool(std::int32_t num_slots, std::int32_t tp_size) {
+void require_layer_count(std::int32_t num_layers) {
+    if (num_layers <= 0 || num_layers > kLayers) {
+        throw std::invalid_argument("GDN checkpoint: num_layers must be in [1, kLayers]");
+    }
+}
+
+PoolLayout plan_checkpoint_pool(std::int32_t num_slots, std::int32_t tp_size,
+                                std::int32_t num_layers) {
     require_tp_size(tp_size);
+    require_layer_count(num_layers);
     if (num_slots <= 0) {
         throw std::invalid_argument("GDN checkpoint pool: slot count must be positive");
     }
     gdn::LayoutBuilder builder;
     PoolLayout layout;
     layout.recurrent = builder.add(
-        static_cast<std::size_t>(num_slots) * gdn_checkpoint_slot_recurrent_bytes(tp_size), kAlign,
-        "GDN checkpoint recurrent BF16");
+        static_cast<std::size_t>(num_slots) *
+            gdn_checkpoint_slot_recurrent_bytes(tp_size, num_layers),
+        kAlign, "GDN checkpoint recurrent BF16");
     layout.conv = builder.add(
-        static_cast<std::size_t>(num_slots) * gdn_checkpoint_slot_conv_bytes(tp_size), kAlign,
-        "GDN checkpoint conv BF16");
+        static_cast<std::size_t>(num_slots) * gdn_checkpoint_slot_conv_bytes(tp_size, num_layers),
+        kAlign, "GDN checkpoint conv BF16");
     layout.total = builder.finish(kAlign, "GDN checkpoint pool");
     return layout;
 }
@@ -140,30 +149,35 @@ __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::
                conv_layer_elems(pool.tp_size);
 }
 
-std::size_t gdn_checkpoint_slot_recurrent_bytes(std::int32_t tp_size) {
+std::size_t gdn_checkpoint_slot_recurrent_bytes(std::int32_t tp_size, std::int32_t num_layers) {
     require_tp_size(tp_size);
-    return static_cast<std::size_t>(kLayers) * recurrent_layer_elems(tp_size) *
+    require_layer_count(num_layers);
+    return static_cast<std::size_t>(num_layers) * recurrent_layer_elems(tp_size) *
            sizeof(__nv_bfloat16);
 }
 
-std::size_t gdn_checkpoint_slot_conv_bytes(std::int32_t tp_size) {
+std::size_t gdn_checkpoint_slot_conv_bytes(std::int32_t tp_size, std::int32_t num_layers) {
     require_tp_size(tp_size);
-    return static_cast<std::size_t>(kLayers) * conv_layer_elems(tp_size) * sizeof(__nv_bfloat16);
+    require_layer_count(num_layers);
+    return static_cast<std::size_t>(num_layers) * conv_layer_elems(tp_size) * sizeof(__nv_bfloat16);
 }
 
-std::size_t gdn_checkpoint_pool_bytes(std::int32_t num_slots, std::int32_t tp_size) {
-    return plan_checkpoint_pool(num_slots, tp_size).total;
+std::size_t gdn_checkpoint_pool_bytes(std::int32_t num_slots, std::int32_t tp_size,
+                                      std::int32_t num_layers) {
+    return plan_checkpoint_pool(num_slots, tp_size, num_layers).total;
 }
 
 GdnCheckpointPool gdn_checkpoint_pool_bind(void* backing, std::size_t backing_bytes,
-                                           std::int32_t num_slots, std::int32_t tp_size) {
-    const PoolLayout layout = plan_checkpoint_pool(num_slots, tp_size);
+                                           std::int32_t num_slots, std::int32_t tp_size,
+                                           std::int32_t num_layers) {
+    const PoolLayout layout = plan_checkpoint_pool(num_slots, tp_size, num_layers);
     GdnCheckpointPool pool;
     pool.recurrent_bf16 = static_cast<__nv_bfloat16*>(layout.recurrent.bind(backing, backing_bytes));
     pool.conv_bf16      = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
     pool.num_slots      = num_slots;
     pool.v_heads        = value_heads(tp_size);
     pool.conv_channels  = conv_channels(tp_size);
+    pool.num_layers     = num_layers;
     return pool;
 }
 

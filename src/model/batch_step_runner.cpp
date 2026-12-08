@@ -81,6 +81,22 @@ bool has_penalties(const k::SamplingConfig& cfg) noexcept {
     return cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
 }
 
+int32_t cd_mode_for(const ResolvedLoopParameters& p) noexcept {
+    if (p.depth < 2 || p.cd_omega == 0.0f) return 0;
+    return (p.cd_ref_first || p.depth == 2) ? 1 : 2;
+}
+
+ResolvedLoopParameters resolve_entry_loop(const ModelRuntime& rt,
+                                          const ResolvedLoopParameters& p) {
+    if (p.depth <= 0) return rt.default_loop_params();
+    const ResolvedLoopParameters n = p.normalized();
+    const int32_t max_p            = rt.has_loop() ? rt.loop_weights().num_passes() : 1;
+    if (n.depth > max_p) {
+        throw std::invalid_argument("BatchStepRunner: entry loop_depth exceeds loaded adapter");
+    }
+    return n;
+}
+
 }  // namespace
 
 BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
@@ -380,19 +396,24 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
 
 void BatchStepRunner::reset_graphs() { graphs_.clear(); }
 
-void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs) {
+void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs,
+                                         int32_t loop_depth, int32_t cd_mode) {
     if (!use_graphs_ || pairs.empty()) return;
     cudaStream_t s   = rt_.stream();
     const bool df_en = rt_.has_dflash();
+    const ResolvedLoopParameters def_lp = rt_.default_loop_params();
+    const int32_t eff_depth = (loop_depth > 0) ? loop_depth : def_lp.depth;
+    const int32_t eff_cd =
+        (eff_depth < 2) ? 0 : (cd_mode >= 0 ? cd_mode : cd_mode_for(def_lp));
     for (const auto& [B, T] : pairs) {
         if (B < 1 || B > max_running_) continue;
         if (B > 1 && T != 1 && T != 2 && T != 4 && T != 8) continue;
         if (T < 1 || T > kStepMaxTokens) continue;
         if (T > 1 && !df_en) continue;
-        const GraphKey key{B, T, df_en ? 1 : 0};
+        const GraphKey key{B, T, df_en ? 1 : 0, eff_depth, eff_cd};
         if (graphs_.count(key)) continue;
         DecodeGraphDefinition def;
-        def.capture(s, [&] { enqueue_batch_step(B, T, df_en, s); });
+        def.capture(s, [&] { enqueue_batch_step(B, T, df_en, eff_depth, eff_cd, s); });
         auto g = std::make_unique<DecodeGraphExecutable>();
         g->instantiate(def);
         g->upload(s);
@@ -402,7 +423,8 @@ void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int3
 }
 
 void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
-                                    std::span<const int32_t> width_buckets) {
+                                    std::span<const int32_t> width_buckets,
+                                    int32_t loop_depth, int32_t cd_mode) {
     if (!use_graphs_) return;
     std::vector<int32_t> bs;
     if (batch_buckets.empty()) {
@@ -426,6 +448,11 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
         ts.assign(width_buckets.begin(), width_buckets.end());
     }
 
+    const ResolvedLoopParameters def_lp = rt_.default_loop_params();
+    const int32_t eff_depth = (loop_depth > 0) ? loop_depth : def_lp.depth;
+    const int32_t eff_cd =
+        (eff_depth < 2) ? 0 : (cd_mode >= 0 ? cd_mode : cd_mode_for(def_lp));
+
     cudaStream_t s = rt_.stream();
     for (const int32_t B : bs) {
         std::vector<int32_t> b_ts = ts;
@@ -436,10 +463,10 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
             if (B > 1 && T != 1 && T != 2 && T != 4 && T != 8) continue;
             if (T < 1 || T > kStepMaxTokens) continue;
             const bool df_en = rt_.has_dflash();
-            const GraphKey key{B, T, df_en ? 1 : 0};
+            const GraphKey key{B, T, df_en ? 1 : 0, eff_depth, eff_cd};
             if (graphs_.count(key)) continue;
             DecodeGraphDefinition def;
-            def.capture(s, [&] { enqueue_batch_step(B, T, df_en, s); });
+            def.capture(s, [&] { enqueue_batch_step(B, T, df_en, eff_depth, eff_cd, s); });
             auto g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(s);
@@ -450,7 +477,7 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
 }
 
 void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, bool dflash_en,
-                                         cudaStream_t s) {
+                                         int32_t loop_depth, int32_t cd_mode, cudaStream_t s) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
     ModelState& st = rt_.state();
@@ -474,6 +501,16 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
     bio.ple_rows          = rt_.ple_in_vram() ? nullptr : rt_.ple_staging_device();
     bio.is_verify         = (T_bucket > 1);
     bio.capture_dflash    = dflash_en && rt_.has_dflash();
+    bio.loop_depth        = loop_depth;
+    if (loop_depth >= 2 && cd_mode != 0) {
+        bio.loop_cd_omega     = 1.0f;
+        bio.loop_cd_ref_first = (cd_mode == 1) ? 1 : 0;
+        bio.loop_cd_omega_dev = &in_dev_->loop_cd_omega;
+    } else {
+        bio.loop_cd_omega     = 0.0f;
+        bio.loop_cd_ref_first = 1;
+        bio.loop_cd_omega_dev = nullptr;
+    }
 
     fwd.batched_step(bio, s);
 
@@ -501,6 +538,16 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
             bg ? ((B_bucket == 1) ? bg_fold_ctas_b1_ : bg_fold_ctas_batch_) : 0;
         k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket, T_bucket,
                             in_dev_->active_slots, out_dev_->licensed_count, fs, fold_ctas);
+        if (loop_depth > 1 && rt_.has_loop() && st.core_gdn_count() > 0) {
+            const int32_t core_lo  = st.core_gdn_first();
+            const int32_t core_hi  = core_lo + st.core_gdn_count();
+            const int32_t n_passes = std::min(loop_depth, st.num_loop_passes());
+            for (int32_t p = 1; p < n_passes; ++p) {
+                k::gdn_fold_batched(st.gdn_pool(p), st.gdn_records(p), B_bucket, T_bucket,
+                                    in_dev_->active_slots, out_dev_->licensed_count, fs, fold_ctas,
+                                    core_lo, core_hi);
+            }
+        }
         k::ple_fold_batched(st.ple_conv_state_pool(), ws.c_record, in_dev_->active_slots,
                             out_dev_->licensed_count, B_bucket, T_bucket, fs, T_bucket);
     }
@@ -524,9 +571,12 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
 
 void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
                                      int32_t T_bucket, const std::vector<std::size_t>& orig_indices,
+                                     const ResolvedLoopParameters& loop_cfg,
                                      std::vector<BatchDecodeOutput>& outputs) {
     const int32_t B_actual = static_cast<int32_t>(group.size());
     const int32_t B_bucket = select_batch_bucket(B_actual);
+    const int32_t cd_mode  = cd_mode_for(loop_cfg);
+    in_host_->loop_cd_omega = (cd_mode != 0) ? loop_cfg.cd_omega : 0.0f;
     bool any_dflash        = false;
     if (rt_.has_dflash()) {
         for (const auto* e : group) {
@@ -658,13 +708,15 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
     }
 
-    const GraphKey key{B_bucket, T_bucket, any_dflash ? 1 : 0};
+    const GraphKey key{B_bucket, T_bucket, any_dflash ? 1 : 0, loop_cfg.depth, cd_mode};
     DecodeGraphExecutable* graph_ptr = nullptr;
     if (use_graphs_) {
         auto it = graphs_.find(key);
         if (it == graphs_.end()) {
             DecodeGraphDefinition def;
-            def.capture(s, [&] { enqueue_batch_step(B_bucket, T_bucket, any_dflash, s); });
+            def.capture(s, [&] {
+                enqueue_batch_step(B_bucket, T_bucket, any_dflash, loop_cfg.depth, cd_mode, s);
+            });
             auto g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(s);
@@ -678,7 +730,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
     if (graph_ptr != nullptr) {
         graph_ptr->launch(s);
     } else {
-        enqueue_batch_step(B_bucket, T_bucket, any_dflash, s);
+        enqueue_batch_step(B_bucket, T_bucket, any_dflash, loop_cfg.depth, cd_mode, s);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =
@@ -729,19 +781,16 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
     }
 }
 
-std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecodeEntry> entries) {
-    if (entries.empty()) return {};
-    if (static_cast<int32_t>(entries.size()) > max_running_) {
-        throw std::invalid_argument("BatchStepRunner::step: batch exceeds max_running");
-    }
-
-    std::vector<BatchDecodeOutput> outputs(entries.size());
+void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntry*>& entries,
+                                         const std::vector<std::size_t>& orig_indices,
+                                         const ResolvedLoopParameters& loop_cfg,
+                                         std::vector<BatchDecodeOutput>& outputs) {
     const int32_t max_ctx = rt_.options().max_context;
 
     // Fast path for B == 1 with causal confidence-based verify width (QWENGINE_SPEC_CONF):
     // chooses exact T_bucket in [1 .. min(8, spec_width)] without padding to 8.
     if (entries.size() == 1u && spec_conf_tau_ > 0.0) {
-        const auto& e      = entries[0];
+        const auto& e      = *entries[0];
         const int32_t slot = e.active_slot;
         if (slot < 0 || slot >= max_running_) {
             throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
@@ -773,23 +822,19 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             } else {
                 kd = std::clamp(e.forced_count, 1, max_kd);
             }
-            const std::vector<const BatchDecodeEntry*> single{&e};
-            const std::vector<std::size_t> idx{0u};
-            execute_bucket(single, kd + 1, idx, outputs);
-            return outputs;
+            execute_bucket(entries, kd + 1, orig_indices, loop_cfg, outputs);
+            return;
         }
         if (e.max_valid_drafts == 0 && e.forced_count == 0) {
-            const std::vector<const BatchDecodeEntry*> single{&e};
-            const std::vector<std::size_t> idx{0u};
-            execute_bucket(single, 1, idx, outputs);
-            return outputs;
+            execute_bucket(entries, 1, orig_indices, loop_cfg, outputs);
+            return;
         }
     }
 
     int32_t primary_T = 1;
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        const auto& e      = entries[i];
+        const auto& e      = *entries[i];
         const int32_t slot = e.active_slot;
         if (slot < 0 || slot >= max_running_) {
             throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
@@ -816,18 +861,59 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     g_main.reserve(entries.size());
     i_main.reserve(entries.size());
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        const auto& e = entries[i];
+        const auto& e = *entries[i];
         if (primary_T == 1 || (std::int64_t(e.position) + primary_T <= max_ctx)) {
             g_main.push_back(&e);
-            i_main.push_back(i);
+            i_main.push_back(orig_indices[i]);
         } else {
             g_fallback.push_back(&e);
-            i_fallback.push_back(i);
+            i_fallback.push_back(orig_indices[i]);
         }
     }
 
-    if (!g_main.empty()) execute_bucket(g_main, primary_T, i_main, outputs);
-    if (!g_fallback.empty()) execute_bucket(g_fallback, 1, i_fallback, outputs);
+    if (!g_main.empty()) execute_bucket(g_main, primary_T, i_main, loop_cfg, outputs);
+    if (!g_fallback.empty()) execute_bucket(g_fallback, 1, i_fallback, loop_cfg, outputs);
+}
+
+std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecodeEntry> entries) {
+    if (entries.empty()) return {};
+    if (static_cast<int32_t>(entries.size()) > max_running_) {
+        throw std::invalid_argument("BatchStepRunner::step: batch exceeds max_running");
+    }
+
+    std::vector<BatchDecodeOutput> outputs(entries.size());
+
+    // Partition entries by normalized loop config (depth, cd_omega, cd_ref_first) in deterministic
+    // order of first appearance so Rank 0 and Rank 1 execute identical sub-batches.
+    struct LoopGroup {
+        std::uint64_t key = 0;
+        ResolvedLoopParameters cfg{};
+        std::vector<const BatchDecodeEntry*> ptrs;
+        std::vector<std::size_t> orig_indices;
+    };
+    std::vector<LoopGroup> groups;
+    groups.reserve(4);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const ResolvedLoopParameters lp = resolve_entry_loop(rt_, entries[i].loop);
+        const std::uint64_t key         = lp.cache_key();
+        LoopGroup* target               = nullptr;
+        for (auto& g : groups) {
+            if (g.key == key) {
+                target = &g;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            groups.push_back(LoopGroup{key, lp, {}, {}});
+            target = &groups.back();
+        }
+        target->ptrs.push_back(&entries[i]);
+        target->orig_indices.push_back(i);
+    }
+
+    for (const auto& g : groups) {
+        step_uniform_group(g.ptrs, g.orig_indices, g.cfg, outputs);
+    }
     return outputs;
 }
 

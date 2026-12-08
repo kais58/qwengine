@@ -113,6 +113,46 @@ std::vector<std::uint16_t> read_bf16_transposed(const SafetensorsFile& sf, const
 
 }  // namespace
 
+LoopConfig LoopWeights::probe_config(const std::filesystem::path& loop_dir,
+                                     const LoopLoadOptions& opt) {
+    const auto bundle  = resolve_bundle_dir(loop_dir, opt.depth_override);
+    const auto js_path = bundle / "loop_adapter_mlx.json";
+    std::ifstream in(js_path);
+    if (!in) throw std::runtime_error("loop: cannot open " + js_path.string());
+    const json meta = json::parse(in);
+
+    LoopConfig c;
+    const int file_pass = meta.at("num_passes").get<int32_t>();
+    c.num_passes        = opt.depth_override > 0 ? opt.depth_override : file_pass;
+    c.core_start        = meta.value("core_start", 12);
+    c.core_end          = meta.value("core_end", 28);
+    c.hc_count          = meta.value("hc_count", dims::kStreams);
+    c.hidden_size       = meta.value("hidden_size", dims::kHidden);
+    c.delta_rms_match   = meta.value("delta_rms_match", false);
+    c.sushi_compat      = meta.value("sushi_compat", false);
+    const std::string s_hat_mode = meta.value("s_hat_mode", std::string("rms_match"));
+    if (s_hat_mode == "rms_match") c.mul_ref_rms = false;
+    else if (s_hat_mode == "mul_ref_rms") c.mul_ref_rms = true;
+    else throw std::runtime_error("loop: unsupported s_hat_mode: " + s_hat_mode);
+
+    const std::string mixer_src = meta.value("mixer_source", std::string("core_exit"));
+    if (mixer_src == "core_exit") c.mixer_from_core_exit = true;
+    else throw std::runtime_error("loop: unsupported mixer_source (qwengine requires core_exit): " +
+                                  mixer_src);
+
+    c.loop_cd_omega = opt.cd_omega_override.has_value()
+                          ? *opt.cd_omega_override
+                          : meta.value("loop_cd_omega", 0.0f);
+    const std::string cd_ref = meta.value("loop_cd_ref", std::string("first"));
+    c.loop_cd_ref_first      = opt.cd_ref_first_override.has_value()
+                                   ? *opt.cd_ref_first_override
+                                   : (cd_ref == "first");
+    const std::string cd_rms = meta.value("loop_cd_rms_mode", std::string("per_stream"));
+    c.loop_cd_rms_global     = (cd_rms == "global");
+    c.mixer_layers           = meta.value("mixer_layers", std::vector<std::int32_t>{});
+    return c;
+}
+
 LoopWeights LoopWeights::load(const std::filesystem::path& loop_dir, cudaStream_t stream,
                               const LoopLoadOptions& opt) {
     const auto t0      = std::chrono::steady_clock::now();

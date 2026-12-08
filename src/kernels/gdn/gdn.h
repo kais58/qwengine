@@ -103,30 +103,36 @@ float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int
 __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 
 // ---------------------------------------------------------------------------------------------
-// BF16 Radix Checkpoint Pool (all 30 layers):
-//   recurrent_bf16 BF16 [num_slots][30][v_heads][128][128]  (tp=2: 15.00 MiB/slot/rank)
-//   conv_bf16      BF16 [num_slots][30][3][conv_channels]   (tp=2:  0.70 MiB/slot/rank)
+// BF16 Radix Checkpoint Pool (all 30 layers for pass 0, or `num_layers` core layers for loop passes):
+//   recurrent_bf16 BF16 [num_slots][num_layers][v_heads][128][128]  (tp=2, 30L: 15.00 MiB/slot/rank)
+//   conv_bf16      BF16 [num_slots][num_layers][3][conv_channels]   (tp=2, 30L:  0.70 MiB/slot/rank)
 struct GdnCheckpointPool {
     __nv_bfloat16* recurrent_bf16 = nullptr;
     __nv_bfloat16* conv_bf16      = nullptr;
     std::int32_t num_slots        = 0;
     std::int32_t v_heads          = gdn_dims::kValueHeads;
     std::int32_t conv_channels    = gdn_dims::kConvChannels;
+    std::int32_t num_layers       = gdn_dims::kLayers;
 };
 
-std::size_t gdn_checkpoint_slot_recurrent_bytes(std::int32_t tp_size = 1);
-std::size_t gdn_checkpoint_slot_conv_bytes(std::int32_t tp_size = 1);
-std::size_t gdn_checkpoint_pool_bytes(std::int32_t num_slots, std::int32_t tp_size = 1);
+std::size_t gdn_checkpoint_slot_recurrent_bytes(std::int32_t tp_size = 1,
+                                                std::int32_t num_layers = gdn_dims::kLayers);
+std::size_t gdn_checkpoint_slot_conv_bytes(std::int32_t tp_size = 1,
+                                           std::int32_t num_layers = gdn_dims::kLayers);
+std::size_t gdn_checkpoint_pool_bytes(std::int32_t num_slots, std::int32_t tp_size = 1,
+                                      std::int32_t num_layers = gdn_dims::kLayers);
 GdnCheckpointPool gdn_checkpoint_pool_bind(void* backing, std::size_t backing_bytes,
-                                           std::int32_t num_slots, std::int32_t tp_size = 1);
+                                           std::int32_t num_slots, std::int32_t tp_size = 1,
+                                           std::int32_t num_layers = gdn_dims::kLayers);
 
-// Single vectorized GPU kernel converting all 30 layers' FP32 recurrent <-> BF16 + copying conv.
+// Single vectorized GPU kernel converting `ckpt_pool.num_layers` layers starting at `layer_begin`
+// between FP32 recurrent <-> BF16 + copying conv.
 void gdn_checkpoint_save_bf16(const GdnStatePool& active_pool, std::int32_t active_slot,
                               const GdnCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
-                              cudaStream_t stream);
+                              cudaStream_t stream, std::int32_t layer_begin = 0);
 void gdn_checkpoint_restore_bf16(const GdnCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
                                  const GdnStatePool& active_pool, std::int32_t active_slot,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream, std::int32_t layer_begin = 0);
 
 // Device-resident per-step control, read by decode kernels at graph replay.
 struct alignas(16) GdnStepControl {

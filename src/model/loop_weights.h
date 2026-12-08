@@ -64,6 +64,10 @@ struct LoopLoadOptions {
 
 class LoopWeights {
 public:
+    // Lightweight host-only metadata probe (no GPU allocation) for memory auto-sizing before load.
+    static LoopConfig probe_config(const std::filesystem::path& loop_dir,
+                                   const LoopLoadOptions& opt = {});
+
     static LoopWeights load(const std::filesystem::path& loop_dir, cudaStream_t stream,
                             const LoopLoadOptions& opt = {});
 

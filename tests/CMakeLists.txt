@@ -61,6 +61,7 @@ qwengine_internal_includes(test_loop)
 target_link_libraries(test_loop PRIVATE
   qwengine_model
   qwengine_kernels_loop
+  qwengine_kernels_gdn
   qwengine_kernels_linear
   qwengine_core
   CUDA::cudart)

@@ -39,6 +39,7 @@ struct BatchDecodeEntry {
     kernels::SamplingConfig sampling{};  // per-seq sampling params (token_counts managed per-slot)
     uint32_t seq_step   = 0;        // optional monotonic RNG counter (0 => runtime.next_seq())
     int32_t rope_delta  = 0;        // vision 3D mRoPE delta (0 for text)
+    ResolvedLoopParameters loop{0, 0.0F, true};  // depth == 0 => runtime default
 };
 
 struct BatchDecodeOutput {
@@ -99,10 +100,12 @@ public:
 
     // Pre-captures CUDA graphs for the specified (or default) batch x width buckets.
     void warmup_graphs(std::span<const int32_t> batch_buckets = {},
-                       std::span<const int32_t> width_buckets = {});
+                       std::span<const int32_t> width_buckets = {},
+                       int32_t loop_depth = 0, int32_t cd_mode = -1);
 
     // Pre-captures CUDA graphs for exact (B, T) bucket pairs.
-    void warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs);
+    void warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs,
+                            int32_t loop_depth = 0, int32_t cd_mode = -1);
 
     void reset_graphs();
 
@@ -119,14 +122,21 @@ public:
     }
 
 private:
-    using GraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (B_bucket, T_bucket, dflash_en)
+    // (B_bucket, T_bucket, dflash_en, loop_depth, cd_mode) where cd_mode: 0=off, 1=first, 2=prev.
+    using GraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
 
     int32_t select_batch_bucket(int32_t actual_b) const;
     int32_t draft_slots_for(int32_t B_bucket, int32_t T_bucket) const noexcept;
-    void enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, bool dflash_en, cudaStream_t s);
+    void enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, bool dflash_en, int32_t loop_depth,
+                            int32_t cd_mode, cudaStream_t s);
     void execute_bucket(const std::vector<const BatchDecodeEntry*>& group, int32_t T_bucket,
                         const std::vector<std::size_t>& orig_indices,
+                        const ResolvedLoopParameters& loop_cfg,
                         std::vector<BatchDecodeOutput>& outputs);
+    void step_uniform_group(const std::vector<const BatchDecodeEntry*>& entries,
+                            const std::vector<std::size_t>& orig_indices,
+                            const ResolvedLoopParameters& loop_cfg,
+                            std::vector<BatchDecodeOutput>& outputs);
 
     ModelRuntime& rt_;
     bool use_graphs_           = true;

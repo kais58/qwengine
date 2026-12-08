@@ -70,6 +70,11 @@ struct StepIo {
     bool cold_start                     = false;    // Prefill at pos 0: skip reading zero GDN state
     bool capture_dflash                 = true;     // capture 5 target taps when DFlash2 is active
     cudaEvent_t near_done               = nullptr;  // optional event recorded near end of all_layers
+    // Optional per-step loop override (0/-1/null => adapter default; loop_depth=1 => skip loop).
+    int32_t loop_depth                  = 0;
+    float loop_cd_omega                 = -1.0f;
+    int8_t loop_cd_ref_first            = -1;
+    const float* loop_cd_omega_dev      = nullptr;
 };
 
 struct BatchStepIo {
@@ -85,6 +90,11 @@ struct BatchStepIo {
     const uint8_t* ple_rows        = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
     bool is_verify                 = false;    // true when T_per_seq > 1 (record, fold after accept)
     bool capture_dflash            = false;    // capture 5 target taps for batched DFlash2
+    // Optional per-step loop override (0/-1/null => adapter default; loop_depth=1 => skip loop).
+    int32_t loop_depth             = 0;
+    float loop_cd_omega            = -1.0f;
+    int8_t loop_cd_ref_first       = -1;
+    const float* loop_cd_omega_dev = nullptr;
 };
 
 struct PackedPrefillSeq {
@@ -106,6 +116,10 @@ struct PackedPrefillIo {
     const PackedPrefillSeq* seqs = nullptr;
     int32_t num_seqs             = 0;        // K (1..32)
     bool capture_dflash          = false;    // capture 5 target taps when M_total <= dflash_max_ctx_rows
+    // Optional per-batch loop override (all sequences in pio share one loop config).
+    int32_t loop_depth           = 0;
+    float loop_cd_omega          = -1.0f;
+    int8_t loop_cd_ref_first     = -1;
 };
 
 struct ForwardContext {
@@ -220,9 +234,9 @@ private:
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
     void batched_ple(const BatchStepIo& bio, cudaStream_t s);
-    void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+    void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass = 0,
                      const GrWeights* next_mlp_gr = nullptr);
-    void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+    void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass = 0,
                      const GrWeights* next_mlp_gr = nullptr);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,

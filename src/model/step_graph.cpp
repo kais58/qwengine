@@ -41,6 +41,11 @@ DevLayout dev_layout() {
 
 constexpr int32_t kDraftPositionOffset = 2;
 
+int32_t step_cd_mode(const ResolvedLoopParameters& p) noexcept {
+    if (p.depth < 2 || p.cd_omega == 0.0f) return 0;
+    return (p.cd_ref_first || p.depth == 2) ? 1 : 2;
+}
+
 }  // namespace
 
 StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics,
@@ -85,7 +90,17 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     in_mapped_    = static_cast<const StepInDev*>(host_.device_ptr());
     out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
                                                 align_up(sizeof(StepInDev)));
+    loop_cfg_     = rt_.default_loop_params();
     set_sampling(k::SamplingConfig{});
+}
+
+void StepRunner::set_loop_config(const ResolvedLoopParameters& config) {
+    const ResolvedLoopParameters n = (config.depth > 0) ? config.normalized() : rt_.default_loop_params();
+    const int32_t max_p            = rt_.has_loop() ? rt_.loop_weights().num_passes() : 1;
+    if (n.depth > max_p) {
+        throw std::invalid_argument("StepRunner::set_loop_config: depth exceeds loaded adapter");
+    }
+    loop_cfg_ = n;
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config, std::span<const int32_t> prompt) {
@@ -111,17 +126,15 @@ void StepRunner::update_sampling(const k::SamplingConfig& config) {
     CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
-void StepRunner::reset_graphs() {
-    for (auto& bank : graphs_) {
-        for (auto& g : bank) g.reset();
-    }
-}
+void StepRunner::reset_graphs() { graphs_.clear(); }
 
 void StepRunner::warmup_graphs() {
     if (!use_graphs_) return;
     cudaStream_t s = rt_.stream();
     const bool saved_raw_greedy = raw_greedy_;
     const bool draft_en         = mtp_ || dflash_;
+    const int32_t l_depth       = loop_cfg_.depth;
+    const int32_t l_cd          = step_cd_mode(loop_cfg_);
     std::vector<int32_t> widths;
     if (dflash_) {
         widths = {1, 8};
@@ -133,15 +146,16 @@ void StepRunner::warmup_graphs() {
     try {
         for (const bool greedy_mode : {false, true}) {
             raw_greedy_ = greedy_mode;
-            auto& bank  = graphs_[greedy_mode ? 1u : 0u];
             for (const int32_t T : widths) {
-                if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
+                if (T > dims::kMaxGraphWidth) continue;
+                const GraphKey key{greedy_mode ? 1 : 0, T, l_depth, l_cd};
+                if (graphs_.count(key)) continue;
                 DecodeGraphDefinition def;
-                def.capture(s, [&] { enqueue_step(T, s, draft_en); });
+                def.capture(s, [&] { enqueue_step(T, s, draft_en, l_depth, l_cd); });
                 auto g = std::make_unique<DecodeGraphExecutable>();
                 g->instantiate(def);
                 g->upload(s);
-                bank[std::size_t(T)] = std::move(g);
+                graphs_.emplace(key, std::move(g));
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(s));
@@ -230,7 +244,8 @@ void StepRunner::draft_and_advance(const int32_t* position, int32_t slot,
                               dst_hidden, out_dev_, scratch_, dist, slot, s);
 }
 
-void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
+void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, int32_t loop_depth,
+                              int32_t cd_mode) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
     ModelState& st = rt_.state();
@@ -242,6 +257,16 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
     io.rope_delta_dev  = &in_dev_->rope_delta;
+    io.loop_depth      = loop_depth;
+    if (loop_depth >= 2 && cd_mode != 0) {
+        io.loop_cd_omega     = 1.0f;
+        io.loop_cd_ref_first = (cd_mode == 1) ? 1 : 0;
+        io.loop_cd_omega_dev = &in_dev_->loop_cd_omega;
+    } else {
+        io.loop_cd_omega     = 0.0f;
+        io.loop_cd_ref_first = 1;
+        io.loop_cd_omega_dev = nullptr;
+    }
     fwd.embed(io, s);
     fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -291,13 +316,13 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     if (T > 1) {
         const bool overlap_fold = draft || dflash_;
         const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
-        int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
-        if (rt_.has_loop()) {
-            const auto& lw = rt_.loop_weights();
-            core_gdn_lo    = dims::gdn_index(lw.core_start());
-            core_gdn_hi    = dims::gdn_index(lw.core_end());
-        }
-        for (int32_t p = 0; p < st.num_loop_passes(); ++p) {
+        const int32_t core_gdn_lo = st.core_gdn_first();
+        const int32_t core_gdn_hi = core_gdn_lo + st.core_gdn_count();
+        const int32_t fold_passes =
+            (loop_depth > 1 && rt_.has_loop() && st.core_gdn_count() > 0)
+                ? std::min(loop_depth, st.num_loop_passes())
+                : 1;
+        for (int32_t p = 0; p < fold_passes; ++p) {
             const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
             const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
             k::gdn_fold(st.gdn_pool(p), st.gdn_records(p), st.gdn_control(), T, bg ? bg : s,
@@ -431,15 +456,24 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
     in_host_->rope_delta     = rt_.rope_delta();
+    const int32_t l_depth    = loop_cfg_.depth;
+    const int32_t l_cd       = step_cd_mode(loop_cfg_);
+    in_host_->loop_cd_omega  = (l_cd != 0) ? loop_cfg_.cd_omega : 0.0f;
 
-    auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
-    if (graph && !graph_slot) {
-        DecodeGraphDefinition def;
-        def.capture(s, [&] { enqueue_step(T, s, draft); });
-        graph_slot = std::make_unique<DecodeGraphExecutable>();
-        graph_slot->instantiate(def);
-        graph_slot->upload(s);
-        CUDA_CHECK(cudaStreamSynchronize(s));
+    const GraphKey gkey{raw_greedy_ ? 1 : 0, T, l_depth, l_cd};
+    DecodeGraphExecutable* graph_ptr = nullptr;
+    if (graph) {
+        auto it = graphs_.find(gkey);
+        if (it == graphs_.end()) {
+            DecodeGraphDefinition def;
+            def.capture(s, [&] { enqueue_step(T, s, draft, l_depth, l_cd); });
+            auto g = std::make_unique<DecodeGraphExecutable>();
+            g->instantiate(def);
+            g->upload(s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            it = graphs_.emplace(gkey, std::move(g)).first;
+        }
+        graph_ptr = it->second.get();
     }
     const auto t0 = std::chrono::steady_clock::now();
     // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch
@@ -453,10 +487,10 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
-    if (graph) {
-        graph_slot->launch(s);
+    if (graph_ptr != nullptr) {
+        graph_ptr->launch(s);
     } else {
-        enqueue_step(T, s, draft);
+        enqueue_step(T, s, draft, l_depth, l_cd);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =

@@ -879,6 +879,34 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     output.reasoning_effort = *parsed;
 }
 
+void parse_loop_options(const Json& body, GenerationRequest& output) {
+    if (const std::optional<int> depth = optional_int(body, "loop_depth")) {
+        if (*depth < 1 || *depth > 8) {
+            bad_request("loop_depth must be an integer in [1, 8]", "loop_depth");
+        }
+        output.loop_depth = *depth;
+    }
+    if (const std::optional<double> omega = get_number(body, "loop_cd_omega")) {
+        if (!std::isfinite(*omega) || *omega < 0.0 || *omega > 2.0) {
+            bad_request("loop_cd_omega must be a finite number in [0, 2]", "loop_cd_omega");
+        }
+        output.loop_cd_omega = *omega;
+    }
+    if (body.contains("loop_cd_ref") && !body.at("loop_cd_ref").is_null()) {
+        if (!body.at("loop_cd_ref").is_string()) {
+            bad_request("loop_cd_ref must be 'first' or 'prev'", "loop_cd_ref");
+        }
+        const std::string ref = body.at("loop_cd_ref").get<std::string>();
+        if (ref == "first") {
+            output.loop_cd_ref_first = true;
+        } else if (ref == "prev") {
+            output.loop_cd_ref_first = false;
+        } else {
+            bad_request("loop_cd_ref must be 'first' or 'prev'", "loop_cd_ref");
+        }
+    }
+}
+
 void parse_stream_options(const Json& body, OpenAIChatRequest& output) {
     output.stream = get_bool(body, "stream", false);
     if (!body.contains("stream_options") || body.at("stream_options").is_null()) { return; }
@@ -938,6 +966,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_output_limit(body, limits, output);
     parse_response_format(body, output.generation);
     parse_reasoning_effort(body, output.generation);
+    parse_loop_options(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;

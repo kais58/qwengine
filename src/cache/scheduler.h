@@ -62,6 +62,8 @@ struct StepPlan {
         std::int32_t ckpt_slot = -1;
         // Optional DFlash2 tip ring slot (>= 0 only for warm leaf restore / leaf gen-end save).
         std::int32_t dflash_tip_slot = -1;
+        // Number of loop passes to save/restore (0 = all allocated passes, 1 = pass 0 only).
+        std::int32_t loop_passes = 0;
 
         [[nodiscard]] bool operator==(const CheckpointOp&) const noexcept = default;
     };
@@ -89,6 +91,7 @@ struct StepPlan {
         std::int32_t rope_delta = 0;
         bool enable_dflash = false;
         ResolvedSamplingParameters sampling;
+        ResolvedLoopParameters loop;
         TokenId forced_token = -1;
         TokenFilter token_filter;
         bool has_logit_mask = false;
@@ -105,6 +108,7 @@ struct StepPlan {
         std::uint32_t block_table_offset = 0;
         std::vector<std::int32_t> kv_pages_delta;
         ResolvedSamplingParameters sampling;
+        ResolvedLoopParameters loop;
         bool enable_dflash = false;
         std::uint32_t seq_step = 0;
         std::int32_t rope_delta = 0;
@@ -146,6 +150,7 @@ struct RequestSpec {
     std::vector<std::uint64_t> page_vision_hashes;
     std::uint32_t max_new_tokens = 256;
     ResolvedSamplingParameters sampling;
+    ResolvedLoopParameters loop;
     std::vector<TokenId> stop_tokens{dims::kEosToken};
     bool allow_prefix_reuse = true;
     bool enable_dflash = true;
@@ -253,6 +258,7 @@ private:
         std::uint32_t original_prompt_tokens = 0;
         std::uint32_t max_new_tokens = 0;
         ResolvedSamplingParameters sampling;
+        ResolvedLoopParameters loop;
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
@@ -274,6 +280,7 @@ private:
         std::uint32_t original_prompt_tokens = 0;
         std::uint32_t max_new_tokens = 0;
         ResolvedSamplingParameters sampling;
+        ResolvedLoopParameters loop;
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;

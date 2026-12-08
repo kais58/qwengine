@@ -476,7 +476,8 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token, const VisionPrefillInput* vision) {
+                           std::optional<int32_t> next_token, const VisionPrefillInput* vision,
+                           const ResolvedLoopParameters* loop) {
     if (tokens.empty()) return;
     if (position_ + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
@@ -494,7 +495,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision);
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision, loop);
         done += std::size_t(T);
     }
     if (vision != nullptr) {
@@ -504,7 +505,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks, const VisionPrefillInput* vision) {
+                                 const PrefillHooks* hooks, const VisionPrefillInput* vision,
+                                 const ResolvedLoopParameters* loop) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -544,6 +546,12 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.last_position = p0 + T - 1;
     io.ple_prev1     = history_.prev1;
     io.ple_prev2     = history_.prev2;
+    if (loop != nullptr && loop->depth > 0) {
+        const ResolvedLoopParameters nl = loop->normalized();
+        io.loop_depth        = nl.depth;
+        io.loop_cd_omega     = nl.cd_omega;
+        io.loop_cd_ref_first = nl.cd_ref_first ? 1 : 0;
+    }
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
         if (async_pipe) io.ple_done = stage_done_[slot];
@@ -653,7 +661,8 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                        bool cold_start,
                                        const std::function<void(int32_t)>& on_first_token,
                                        bool sync_after_dflash, int32_t block_table_offset,
-                                       bool async_overlap, const uint32_t* local_logit_mask) {
+                                       bool async_overlap, const uint32_t* local_logit_mask,
+                                       const ResolvedLoopParameters* loop) {
     if (tokens.empty()) return;
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
@@ -728,6 +737,12 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     io.cold_start     = cold_start;
     io.capture_dflash = do_dflash;
     io.near_done      = use_async ? prefill_near_done_ : nullptr;
+    if (loop != nullptr && loop->depth > 0) {
+        const ResolvedLoopParameters nl = loop->normalized();
+        io.loop_depth        = nl.depth;
+        io.loop_cd_omega     = nl.cd_omega;
+        io.loop_cd_ref_first = nl.cd_ref_first ? 1 : 0;
+    }
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
         if (use_async) io.ple_done = stage_done_[slot];
@@ -944,14 +959,28 @@ void ModelRuntime::prefill_packed_batch(
     const bool do_dflash =
         dflash_weights_.loaded() && any_dflash && (M_total <= w.dflash_max_ctx_rows);
 
+    const auto resolve_req_loop = [&](const PackedPrefillRequest& r) -> ResolvedLoopParameters {
+        return (r.loop.depth > 0) ? r.loop.normalized() : default_loop_params();
+    };
+    const ResolvedLoopParameters batch_loop = resolve_req_loop(reqs[0]);
+    const std::uint64_t batch_loop_key      = batch_loop.cache_key();
+    for (int32_t i = 1; i < K; ++i) {
+        if (resolve_req_loop(reqs[std::size_t(i)]).cache_key() != batch_loop_key) {
+            throw std::invalid_argument("prefill_packed_batch: mixed loop configurations in batch");
+        }
+    }
+
     PackedPrefillIo pio;
-    pio.M_total        = M_total;
-    pio.tokens         = w.tokens;
-    pio.positions      = w.positions;
-    pio.ple_rows       = ple_in_vram() ? nullptr : static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
-    pio.seqs           = seqs.data();
-    pio.num_seqs       = K;
-    pio.capture_dflash = do_dflash;
+    pio.M_total           = M_total;
+    pio.tokens            = w.tokens;
+    pio.positions         = w.positions;
+    pio.ple_rows          = ple_in_vram() ? nullptr : static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
+    pio.seqs              = seqs.data();
+    pio.num_seqs          = K;
+    pio.capture_dflash    = do_dflash;
+    pio.loop_depth        = batch_loop.depth;
+    pio.loop_cd_omega     = batch_loop.cd_omega;
+    pio.loop_cd_ref_first = batch_loop.cd_ref_first ? 1 : 0;
 
     forward_->packed_prefill(pio, stream_);
 

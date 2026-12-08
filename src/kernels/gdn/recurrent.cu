@@ -132,7 +132,7 @@ void launch_staged(const dim3& grid, const StagedParams& p, cudaStream_t stream)
 template <bool Save>
 void launch_checkpoint_bf16(const GdnStatePool& active_pool, std::int32_t active_slot,
                             const GdnCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
-                            cudaStream_t stream, const char* op) {
+                            cudaStream_t stream, std::int32_t layer_begin, const char* op) {
     require(active_pool.tp_size == 1 || active_pool.tp_size == 2, op, "tp_size must be 1 or 2");
     require(aligned(active_pool.recurrent, 16) && aligned(active_pool.conv, 16) &&
                 active_pool.slots > 0,
@@ -142,28 +142,36 @@ void launch_checkpoint_bf16(const GdnStatePool& active_pool, std::int32_t active
             op, "invalid checkpoint pool");
     require(active_slot >= 0 && active_slot < active_pool.slots, op, "active_slot out of range");
     require(ckpt_slot >= 0 && ckpt_slot < ckpt_pool.num_slots, op, "ckpt_slot out of range");
+    require(ckpt_pool.num_layers > 0 && layer_begin >= 0 &&
+                layer_begin + ckpt_pool.num_layers <= gdn_dims::kLayers,
+            op, "invalid checkpoint layer slice");
     const std::int32_t expected_vh = gdn_dims::value_heads(active_pool.tp_size);
     const std::int32_t expected_cc = gdn_dims::conv_channels(active_pool.tp_size);
     require(ckpt_pool.v_heads == expected_vh && ckpt_pool.conv_channels == expected_cc, op,
             "checkpoint pool geometry mismatch");
 
-    const std::size_t rec_elems =
-        static_cast<std::size_t>(gdn_dims::kLayers) *
-        gdn_dims::recurrent_layer_elems(active_pool.tp_size);
-    const std::size_t conv_elems =
-        static_cast<std::size_t>(gdn_dims::kLayers) *
-        gdn_dims::conv_layer_elems(active_pool.tp_size);
-    const std::int64_t rec_vec8  = static_cast<std::int64_t>(rec_elems / 8);
-    const std::int64_t conv_vec8 = static_cast<std::int64_t>(conv_elems / 8);
+    const std::size_t rec_layer_elems  = gdn_dims::recurrent_layer_elems(active_pool.tp_size);
+    const std::size_t conv_layer_elems = gdn_dims::conv_layer_elems(active_pool.tp_size);
+    const std::size_t slice_rec_elems =
+        static_cast<std::size_t>(ckpt_pool.num_layers) * rec_layer_elems;
+    const std::size_t slice_conv_elems =
+        static_cast<std::size_t>(ckpt_pool.num_layers) * conv_layer_elems;
+    const std::int64_t rec_vec8  = static_cast<std::int64_t>(slice_rec_elems / 8);
+    const std::int64_t conv_vec8 = static_cast<std::int64_t>(slice_conv_elems / 8);
     const std::int64_t total     = rec_vec8 + conv_vec8;
     constexpr int kCkptThreads   = 256;
     const unsigned grid =
         static_cast<unsigned>(std::min<std::int64_t>((total + kCkptThreads - 1) / kCkptThreads,
                                                      2048));
-    float* active_rec          = active_pool.recurrent + static_cast<std::size_t>(active_slot) * rec_elems;
-    __nv_bfloat16* active_conv = active_pool.conv + static_cast<std::size_t>(active_slot) * conv_elems;
-    __nv_bfloat16* ckpt_rec    = ckpt_pool.recurrent_bf16 + static_cast<std::size_t>(ckpt_slot) * rec_elems;
-    __nv_bfloat16* ckpt_conv   = ckpt_pool.conv_bf16 + static_cast<std::size_t>(ckpt_slot) * conv_elems;
+    const std::size_t active_layer_idx =
+        static_cast<std::size_t>(active_slot) * static_cast<std::size_t>(gdn_dims::kLayers) +
+        static_cast<std::size_t>(layer_begin);
+    float* active_rec          = active_pool.recurrent + active_layer_idx * rec_layer_elems;
+    __nv_bfloat16* active_conv = active_pool.conv + active_layer_idx * conv_layer_elems;
+    __nv_bfloat16* ckpt_rec =
+        ckpt_pool.recurrent_bf16 + static_cast<std::size_t>(ckpt_slot) * slice_rec_elems;
+    __nv_bfloat16* ckpt_conv =
+        ckpt_pool.conv_bf16 + static_cast<std::size_t>(ckpt_slot) * slice_conv_elems;
     gdn_checkpoint_bf16_kernel<Save><<<grid, kCkptThreads, 0, stream>>>(
         active_rec, active_conv, ckpt_rec, ckpt_conv, rec_vec8, conv_vec8);
     CUDA_CHECK(cudaGetLastError());
@@ -347,15 +355,15 @@ void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream) {
 
 void gdn_checkpoint_save_bf16(const GdnStatePool& active_pool, std::int32_t active_slot,
                               const GdnCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, std::int32_t layer_begin) {
     launch_checkpoint_bf16<true>(active_pool, active_slot, ckpt_pool, ckpt_slot, stream,
-                                 "gdn_checkpoint_save_bf16");
+                                 layer_begin, "gdn_checkpoint_save_bf16");
 }
 
 void gdn_checkpoint_restore_bf16(const GdnCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
                                  const GdnStatePool& active_pool, std::int32_t active_slot,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, std::int32_t layer_begin) {
     launch_checkpoint_bf16<false>(active_pool, active_slot, ckpt_pool, ckpt_slot, stream,
-                                  "gdn_checkpoint_restore_bf16");
+                                  layer_begin, "gdn_checkpoint_restore_bf16");
 }
 } // namespace qwengine::kernels
