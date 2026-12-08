@@ -68,6 +68,8 @@ struct StepIo {
     const int32_t* vision_chunk_pos     = nullptr;  // device [vision_count]
     int32_t vision_count                = 0;
     bool cold_start                     = false;    // Prefill at pos 0: skip reading zero GDN state
+    bool capture_dflash                 = true;     // capture 5 target taps when DFlash2 is active
+    cudaEvent_t near_done               = nullptr;  // optional event recorded near end of all_layers
 };
 
 struct BatchStepIo {

@@ -580,6 +580,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_bucket) * T_bucket *
                                      io::kNgramHeads);
     } else {
+        rt_.sync_stage_slot(0);
         const std::size_t row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
         uint8_t* ple_dst            = rt_.ple_staging_host();
         for (int32_t b = 0; b < B_actual; ++b) {
