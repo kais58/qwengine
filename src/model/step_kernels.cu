@@ -806,10 +806,21 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
       }
     }
   } else {
+    int32_t forced_cnt = in->forced_count[b];
+    if (forced_cnt < 0) forced_cnt = 0;
+    if (forced_cnt > extent) forced_cnt = extent;
     const bool use_dists = (slot_draft_dists != nullptr && in->draft_kind[b] != 0);
     const kernels::DraftDistribution* dd_base =
         use_dists ? (slot_draft_dists + static_cast<std::size_t>(slot) * kStepMaxTokens) : nullptr;
     for (int32_t col = 0; col <= extent; ++col) {
+      if (col < forced_cnt) {
+        if (lane == 0) {
+          seq_licensed[col] = seq_drafts[col];
+          ++accepted;
+        }
+        __syncwarp();
+        continue;
+      }
       const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg,
                                         lane, cand_val, cand_idx);
       if (lane == 0 && !s_stop) {
@@ -968,14 +979,16 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
   const int tid = static_cast<int>(threadIdx.x);
   const int M   = B * T_per_seq;
   for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
-    dst->tokens[i]    = src->tokens[i];
-    dst->positions[i] = src->positions[i];
-    dst->drafts[i]    = src->drafts[i];
+    dst->tokens[i]       = src->tokens[i];
+    dst->positions[i]    = src->positions[i];
+    dst->drafts[i]       = src->drafts[i];
+    dst->mask_row_idx[i] = src->mask_row_idx[i];
   }
   if (tid < B) {
     dst->active_slots[tid]  = src->active_slots[tid];
     dst->pos0[tid]          = src->pos0[tid];
     dst->forced_tokens[tid] = src->forced_tokens[tid];
+    dst->forced_count[tid]  = src->forced_count[tid];
     dst->draft_counts[tid]  = src->draft_counts[tid];
     dst->draft_kind[tid]    = src->draft_kind[tid];
     dst->enable_dflash[tid] = src->enable_dflash[tid];

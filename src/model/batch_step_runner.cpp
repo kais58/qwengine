@@ -132,6 +132,13 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
     out_mapped_ = reinterpret_cast<BatchStepOutDev*>(
         static_cast<unsigned char*>(host_.device_ptr()) + align_up(sizeof(BatchStepInDev)));
 
+    local_mask_words_ = (static_cast<std::size_t>(dims::kVocab / rt_.tp_size()) + 31u) / 32u;
+    const std::size_t mask_pool_bytes =
+        static_cast<std::size_t>(kMaxBatchTokens) * local_mask_words_ * sizeof(uint32_t);
+    logit_masks_dev_   = DeviceBuffer(mask_pool_bytes);
+    logit_masks_stage_ = std::make_unique<PinnedHostBuffer>(mask_pool_bytes);
+    logit_masks_dev_.fill(0xFF);
+
     slot_drafts_.assign(std::size_t(max_running_), {});
     slot_draft_conf_.assign(std::size_t(max_running_), {});
     slot_draft_expected_.assign(std::size_t(max_running_), {});
@@ -165,6 +172,13 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
         spdlog::info("BatchStepRunner B=1 causal spec conf: tau={:.3f}, kmin={}", spec_conf_tau_,
                      spec_conf_kmin_);
     }
+}
+
+std::span<const int32_t> BatchStepRunner::peek_slot_drafts(int32_t active_slot) const noexcept {
+    if (active_slot < 0 || active_slot >= max_running_) return {};
+    const int32_t n = slot_draft_count_[std::size_t(active_slot)];
+    if (n <= 0) return {};
+    return {slot_drafts_[std::size_t(active_slot)].data(), static_cast<std::size_t>(n)};
 }
 
 int32_t BatchStepRunner::select_batch_bucket(int32_t actual_b) const {
@@ -466,7 +480,9 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
     const int32_t v_off   = rt_.tp_rank() * v_local;
     constexpr int32_t kK  = 20;
     k::head_local_topk_batched(ws.logits, M, v_local, v_off, kK, row_cfgs_dev_, nullptr,
-                               ws.local_topk, s, in_dev_->drafts, T_bucket);
+                               ws.local_topk, s, in_dev_->drafts, T_bucket,
+                               static_cast<const uint32_t*>(logit_masks_dev_.p),
+                               in_dev_->mask_row_idx, static_cast<int32_t>(local_mask_words_));
     if (rt_.tp_size() > 1) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
@@ -519,6 +535,9 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
     }
 
+    int32_t num_masked_rows = 0;
+    auto* mask_stage_u32    = static_cast<uint32_t*>(logit_masks_stage_->data());
+
     for (int32_t b = 0; b < B_actual; ++b) {
         const BatchDecodeEntry& e = *group[std::size_t(b)];
         const int32_t slot        = e.active_slot;
@@ -527,7 +546,12 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
         in_host_->active_slots[b]  = slot;
         in_host_->pos0[b]          = e.position;
-        in_host_->forced_tokens[b] = e.forced_token;
+        in_host_->forced_tokens[b] =
+            (e.forced_token >= 0)
+                ? e.forced_token
+                : ((T_bucket == 1 && e.forced_count > 0 && e.has_override_drafts)
+                       ? e.override_drafts[0]
+                       : -1);
         in_host_->enable_dflash[b] = (any_dflash && e.enable_dflash) ? 1 : 0;
         in_host_->seq_steps[b]     = e.seq_step != 0 ? e.seq_step : rt_.next_seq();
         in_host_->rope_deltas[b]   = e.rope_delta;
@@ -536,20 +560,36 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
             slot_counts_dirty_[std::size_t(slot)] = true;
         }
 
-        const int32_t avail_drafts =
-            (T_bucket > 1 && e.enable_dflash)
-                ? std::min({slot_draft_count_[std::size_t(slot)],
-                            std::max<int32_t>(0, e.spec_width - 1), T_bucket - 1})
-                : 0;
+        int32_t avail_drafts = 0;
+        int32_t forced_cnt   = 0;
+        if (T_bucket > 1 && e.forced_token < 0) {
+            if (e.has_override_drafts) {
+                const int32_t cap = (e.max_valid_drafts >= 0) ? e.max_valid_drafts : e.forced_count;
+                avail_drafts = std::min({cap, std::max<int32_t>(0, e.spec_width - 1), T_bucket - 1,
+                                         static_cast<int32_t>(k::kDflashDraftSlots)});
+                forced_cnt   = std::clamp(e.forced_count, 0, avail_drafts);
+            } else if (e.enable_dflash) {
+                avail_drafts = std::min({slot_draft_count_[std::size_t(slot)],
+                                         std::max<int32_t>(0, e.spec_width - 1), T_bucket - 1});
+                if (e.max_valid_drafts >= 0) {
+                    avail_drafts = std::min(avail_drafts, e.max_valid_drafts);
+                }
+            }
+        }
+        in_host_->forced_count[b] = forced_cnt;
         in_host_->draft_counts[b] = avail_drafts;
-        in_host_->draft_kind[b]   = (avail_drafts > 0) ? 1 : 0;
+        in_host_->draft_kind[b] =
+            (avail_drafts > 0 && (!e.has_override_drafts || e.override_keep_dflash_dists)) ? 1 : 0;
 
         in_host_->tokens[b * T_bucket + 0]    = e.anchor;
         in_host_->positions[b * T_bucket + 0] = e.position;
         in_host_->drafts[b * T_bucket + 0]    = 0;
         for (int32_t j = 1; j < T_bucket; ++j) {
             const int32_t tok =
-                (j <= avail_drafts) ? slot_drafts_[std::size_t(slot)][std::size_t(j - 1)] : e.anchor;
+                (j <= avail_drafts)
+                    ? (e.has_override_drafts ? e.override_drafts[std::size_t(j - 1)]
+                                             : slot_drafts_[std::size_t(slot)][std::size_t(j - 1)])
+                    : e.anchor;
             in_host_->tokens[b * T_bucket + j]       = tok;
             in_host_->drafts[b * T_bucket + (j - 1)] = tok;
             in_host_->positions[b * T_bucket + j]    = e.position + j;
@@ -557,11 +597,25 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         if (T_bucket > 1) {
             in_host_->drafts[b * T_bucket + (T_bucket - 1)] = 0;
         }
+        for (int32_t col = 0; col < T_bucket; ++col) {
+            const uint32_t* cmask =
+                (e.forced_token < 0 && col >= forced_cnt && col <= avail_drafts)
+                    ? e.column_masks[std::size_t(col)]
+                    : nullptr;
+            if (cmask != nullptr) {
+                std::memcpy(mask_stage_u32 + std::size_t(num_masked_rows) * local_mask_words_,
+                            cmask, local_mask_words_ * sizeof(uint32_t));
+                in_host_->mask_row_idx[b * T_bucket + col] = num_masked_rows++;
+            } else {
+                in_host_->mask_row_idx[b * T_bucket + col] = -1;
+            }
+        }
     }
     for (int32_t b = B_actual; b < B_bucket; ++b) {
         in_host_->active_slots[b]  = -1;
         in_host_->pos0[b]          = -1;
         in_host_->forced_tokens[b] = -1;
+        in_host_->forced_count[b]  = 0;
         in_host_->draft_counts[b]  = 0;
         in_host_->draft_kind[b]    = 0;
         in_host_->enable_dflash[b] = 0;
@@ -569,13 +623,20 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         in_host_->rope_deltas[b]   = 0;
         in_host_->cfgs[b]          = k::SamplingConfig{};
         for (int32_t j = 0; j < T_bucket; ++j) {
-            in_host_->tokens[b * T_bucket + j]    = 0;
-            in_host_->positions[b * T_bucket + j] = -1;
-            in_host_->drafts[b * T_bucket + j]    = 0;
+            in_host_->tokens[b * T_bucket + j]       = 0;
+            in_host_->positions[b * T_bucket + j]    = -1;
+            in_host_->drafts[b * T_bucket + j]       = 0;
+            in_host_->mask_row_idx[b * T_bucket + j] = -1;
         }
     }
 
     cudaStream_t s = rt_.stream();
+    if (num_masked_rows > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            logit_masks_dev_.p, logit_masks_stage_->data(),
+            static_cast<std::size_t>(num_masked_rows) * local_mask_words_ * sizeof(uint32_t),
+            cudaMemcpyHostToDevice, s));
+    }
     if (rt_.ple_in_vram()) {
         rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_bucket) * T_bucket *
                                      io::kNgramHeads);
@@ -675,33 +736,49 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     const int32_t max_ctx = rt_.options().max_context;
 
     // Fast path for B == 1 with causal confidence-based verify width (QWENGINE_SPEC_CONF):
-    // chooses exact T_bucket in [kmin + 1 .. min(8, spec_width)] without padding to 8.
+    // chooses exact T_bucket in [1 .. min(8, spec_width)] without padding to 8.
     if (entries.size() == 1u && spec_conf_tau_ > 0.0) {
         const auto& e      = entries[0];
         const int32_t slot = e.active_slot;
         if (slot < 0 || slot >= max_running_) {
             throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
         }
+        const int32_t base_avail = e.has_override_drafts
+                                       ? ((e.max_valid_drafts >= 0) ? e.max_valid_drafts : e.forced_count)
+                                       : ((e.max_valid_drafts >= 0)
+                                              ? std::min(slot_draft_count_[std::size_t(slot)], e.max_valid_drafts)
+                                              : slot_draft_count_[std::size_t(slot)]);
         const bool can_verify =
-            rt_.has_dflash() && e.enable_dflash && e.spec_width > 1 &&
-            slot_draft_count_[std::size_t(slot)] > 0 &&
+            rt_.has_dflash() && e.forced_token < 0 && e.spec_width > 1 &&
+            (e.enable_dflash || e.forced_count > 0) && base_avail > 0 &&
             (std::int64_t(e.position) + e.spec_width <= max_ctx);
-        if (can_verify && e.spec_width > 2) {
-            const int32_t max_kd = std::min({slot_draft_count_[std::size_t(slot)],
-                                             e.spec_width - 1,
+        if (can_verify && (e.spec_width > 2 || e.forced_count > 0 || e.max_valid_drafts >= 0)) {
+            const int32_t max_kd = std::min({base_avail, e.spec_width - 1,
                                              static_cast<int32_t>(k::kDflashDraftSlots)});
-            const auto& conf = slot_draft_conf_[std::size_t(slot)];
-            const auto& expc = slot_draft_expected_[std::size_t(slot)];
-            double run = 1.0;
-            int32_t k  = 0;
-            while (k < max_kd && run * double(expc[std::size_t(k)]) >= spec_conf_tau_) {
-                run *= double(conf[std::size_t(k)]);
-                ++k;
+            int32_t kd = max_kd;
+            if (!e.has_override_drafts || e.override_keep_dflash_dists) {
+                const auto& conf = slot_draft_conf_[std::size_t(slot)];
+                const auto& expc = slot_draft_expected_[std::size_t(slot)];
+                double run       = 1.0;
+                int32_t k        = 0;
+                while (k < max_kd && (k < e.forced_count ||
+                                      run * double(expc[std::size_t(k)]) >= spec_conf_tau_)) {
+                    run *= (k < e.forced_count) ? 1.0 : double(conf[std::size_t(k)]);
+                    ++k;
+                }
+                kd = std::min(max_kd, std::max({k, spec_conf_kmin_, e.forced_count}));
+            } else {
+                kd = std::clamp(e.forced_count, 1, max_kd);
             }
-            const int32_t kd = std::min(max_kd, std::max(k, spec_conf_kmin_));
             const std::vector<const BatchDecodeEntry*> single{&e};
             const std::vector<std::size_t> idx{0u};
             execute_bucket(single, kd + 1, idx, outputs);
+            return outputs;
+        }
+        if (e.max_valid_drafts == 0 && e.forced_count == 0) {
+            const std::vector<const BatchDecodeEntry*> single{&e};
+            const std::vector<std::size_t> idx{0u};
+            execute_bucket(single, 1, idx, outputs);
             return outputs;
         }
     }
@@ -714,10 +791,16 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
         if (slot < 0 || slot >= max_running_) {
             throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
         }
-        const int32_t req_T = (e.spec_width <= 2) ? 2 : (e.spec_width <= 4 ? 4 : 8);
+        const int32_t base_avail = e.has_override_drafts
+                                       ? ((e.max_valid_drafts >= 0) ? e.max_valid_drafts : e.forced_count)
+                                       : ((e.max_valid_drafts >= 0)
+                                              ? std::min(slot_draft_count_[std::size_t(slot)], e.max_valid_drafts)
+                                              : slot_draft_count_[std::size_t(slot)]);
+        const int32_t eff_w = std::min(e.spec_width, base_avail + 1);
+        const int32_t req_T = (eff_w <= 1) ? 1 : (eff_w <= 2 ? 2 : (eff_w <= 4 ? 4 : 8));
         const bool can_verify =
-            rt_.has_dflash() && e.enable_dflash && e.spec_width > 1 &&
-            slot_draft_count_[std::size_t(slot)] > 0 &&
+            rt_.has_dflash() && e.forced_token < 0 && eff_w > 1 &&
+            (e.enable_dflash || e.forced_count > 0) && base_avail > 0 &&
             (std::int64_t(e.position) + req_T <= max_ctx);
         if (!can_verify) continue;
         if (req_T > primary_T) primary_T = req_T;

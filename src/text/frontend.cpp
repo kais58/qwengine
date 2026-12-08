@@ -228,6 +228,18 @@ public:
             }
         }
         thinking_control = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
+
+        std::vector<TokenId> compact = tokenizer->encode(kThinkingCloseCompact);
+        const std::string compact_exact =
+            tokenizer->decode(compact, DecodeOptions{.skip_special_tokens = false});
+        if (!compact.empty() && compact_exact == kThinkingCloseCompact &&
+            compact_exact.find(kThinkClose) != std::string::npos) {
+            thinking_close_compact = std::make_shared<const std::vector<TokenId>>(std::move(compact));
+        } else {
+            thinking_close_compact = thinking_control;
+        }
+
+        vocab_index = VocabIndex::build(tokenizer, defaults.token_ids);
     }
 
     RenderedChat render(const PromptInput& input, const PreparationControl& control) const {
@@ -245,10 +257,12 @@ public:
     std::string tokenizer_config_json;
     std::string generation_config_json;
     std::shared_ptr<const Tokenizer> tokenizer;
+    std::shared_ptr<const VocabIndex> vocab_index;
     std::unique_ptr<CompiledChatTemplate> chat_template;
     StopPolicy defaults;
     ModelSamplingDefaults sampling = kQwen4SamplingDefaults;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
+    std::shared_ptr<const std::vector<TokenId>> thinking_close_compact;
     std::uint32_t max_context = 0;
     bool compat_medium_effort = false;
 };
@@ -444,7 +458,7 @@ OutputSession Frontend::make_output_session(const PreparedText& prompt,
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(impl_->tokenizer, std::move(policy), output, prompt.starts_in_reasoning,
-                         thinking, impl_->thinking_control, prompt.tool_call_output);
+                         thinking, impl_->thinking_close_compact, prompt.tool_call_output);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
@@ -485,8 +499,23 @@ std::shared_ptr<const Tokenizer> Frontend::shared_tokenizer() const noexcept {
     return impl_->tokenizer;
 }
 
+std::shared_ptr<const VocabIndex> Frontend::vocab_index() const noexcept {
+    return impl_->vocab_index;
+}
+
+StructuredOutputMatcher Frontend::make_structured_matcher(const ResponseFormat& format,
+                                                          bool starts_in_reasoning) const {
+    if (!format.is_constrained()) return {};
+    auto compiled = CompiledSchema::from_response_format(format);
+    return StructuredOutputMatcher(impl_->vocab_index, std::move(compiled), starts_in_reasoning);
+}
+
 std::span<const TokenId> Frontend::thinking_control_tokens() const noexcept {
     return *impl_->thinking_control;
+}
+
+std::span<const TokenId> Frontend::thinking_close_compact_tokens() const noexcept {
+    return *impl_->thinking_close_compact;
 }
 
 } // namespace qwengine::text

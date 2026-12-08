@@ -140,10 +140,55 @@ bool compile_direct_types(const Json& type_definition, TypeSet& types) {
     return types.bits != 0;
 }
 
-bool compile_schema_types(const Json& schema, TypeSet& types) {
-    if (!schema.is_object()) { return false; }
+bool compile_schema_types(const Json& schema, TypeSet& types, const Json& root, int depth = 0) {
+    if (!schema.is_object() || depth > 16) { return false; }
+
+    if (const auto ref = schema.find("$ref"); ref != schema.end() && ref->is_string()) {
+        const std::string_view ptr = ref->get_ref<const std::string&>();
+        if (ptr.starts_with("#/")) {
+            const Json* cur = &root;
+            std::size_t pos = 2;
+            while (cur != nullptr && pos <= ptr.size()) {
+                const std::size_t slash = ptr.find('/', pos);
+                const std::string seg(slash == std::string_view::npos
+                                          ? ptr.substr(pos)
+                                          : ptr.substr(pos, slash - pos));
+                if (cur->is_object() && cur->contains(seg)) {
+                    cur = &cur->at(seg);
+                } else {
+                    cur = nullptr;
+                }
+                if (slash == std::string_view::npos) break;
+                pos = slash + 1;
+            }
+            if (cur != nullptr) { return compile_schema_types(*cur, types, root, depth + 1); }
+        }
+        return false;
+    }
+
     const auto direct = schema.find("type");
     if (direct != schema.end()) { return compile_direct_types(*direct, types); }
+
+    // Infer types from enum / const when "type" is omitted.
+    auto add_json_val_type = [](const Json& v, TypeSet& ts) {
+        if (v.is_null()) ts.bits |= type_bit(SchemaType::Null);
+        else if (v.is_boolean()) ts.bits |= type_bit(SchemaType::Boolean);
+        else if (v.is_number_integer()) ts.bits |= type_bit(SchemaType::Integer);
+        else if (v.is_number()) ts.bits |= type_bit(SchemaType::Number);
+        else if (v.is_string()) ts.bits |= type_bit(SchemaType::String);
+        else if (v.is_object()) ts.bits |= type_bit(SchemaType::Object);
+        else if (v.is_array()) ts.bits |= type_bit(SchemaType::Array);
+    };
+    if (const auto c = schema.find("const"); c != schema.end()) {
+        types = {};
+        add_json_val_type(*c, types);
+        return types.bits != 0;
+    }
+    if (const auto e = schema.find("enum"); e != schema.end() && e->is_array() && !e->empty()) {
+        types = {};
+        for (const Json& v : *e) { add_json_val_type(v, types); }
+        return types.bits != 0;
+    }
 
     const auto any_of     = schema.find("anyOf");
     const auto one_of     = schema.find("oneOf");
@@ -157,7 +202,7 @@ bool compile_schema_types(const Json& schema, TypeSet& types) {
     TypeSet combined;
     for (const Json& alternative : alternatives) {
         TypeSet branch;
-        if (!compile_schema_types(alternative, branch)) { return false; }
+        if (!compile_schema_types(alternative, branch, root, depth + 1)) { return false; }
         combined.bits |= branch.bits;
     }
     if (combined.bits == 0) { return false; }
@@ -183,7 +228,7 @@ Contract::Tool compile_tool_contract(const Json& definition) {
     for (const auto& [parameter_name, property] : properties->items()) {
         Contract::Parameter parameter;
         parameter.name = parameter_name;
-        if (compile_schema_types(property, parameter.types)) {
+        if (compile_schema_types(property, parameter.types, *schema)) {
             parameter.policy = NormalizationPolicy::DeclaredTypes;
         }
         contract.parameters.push_back(std::move(parameter));
@@ -371,27 +416,59 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
     return false;
 }
 
-std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
+std::string encode_json_string(std::string_view value) {
+    return Json(std::string(value)).dump(-1, ' ', false, Json::error_handler_t::replace);
+}
 
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
-    if (admits_type(types, SchemaType::String)) {
+    const bool admits_string      = admits_type(types, SchemaType::String);
+    const bool admits_non_string  = (types.bits & ~type_bit(SchemaType::String)) != 0;
+
+    // Pure string parameter: preserve raw text verbatim (escaped as JSON string).
+    if (admits_string && !admits_non_string) {
         return {.json_value = encode_json_string(framed)};
     }
 
     const std::string_view value = trim_format_whitespace(framed);
-    if (value.empty()) { return {.disposition = ParameterNormalization::Omitted}; }
+    if (value.empty()) {
+        if (admits_string) { return {.json_value = "\"\""}; }
+        return {.disposition = ParameterNormalization::Omitted};
+    }
 
     JsonValueKind kind;
     if (classify_json_value(value, kind)) {
-        return {.disposition = admits_value(types, kind) ? ParameterNormalization::Emitted
-                                                         : ParameterNormalization::SchemaMismatch,
+        if (admits_value(types, kind)) {
+            // For union types like ["string", "null"] or ["string", "integer"], honor non-string
+            // JSON literals when valid; for quoted JSON string literals on a union type, keep the
+            // raw framed text unless it is already a clean JSON string.
+            if (kind != JsonValueKind::String) {
+                return {.disposition = ParameterNormalization::Emitted,
+                        .json_value  = std::string(value)};
+            }
+            if (admits_string) {
+                return {.disposition = ParameterNormalization::Emitted,
+                        .json_value  = encode_json_string(framed)};
+            }
+        }
+        if (admits_string) {
+            return {.disposition = ParameterNormalization::Emitted,
+                    .json_value  = encode_json_string(framed)};
+        }
+        return {.disposition = ParameterNormalization::SchemaMismatch,
                 .json_value  = std::string(value)};
     }
 
     if (admits_type(types, SchemaType::Boolean)) {
         if (ascii_case_equal(value, "true")) { return {.json_value = "true"}; }
         if (ascii_case_equal(value, "false")) { return {.json_value = "false"}; }
+    }
+    if (admits_type(types, SchemaType::Null) && ascii_case_equal(value, "none")) {
+        return {.json_value = "null"};
+    }
+    if (admits_string) {
+        return {.disposition = ParameterNormalization::Emitted,
+                .json_value  = encode_json_string(framed)};
     }
     return {.disposition = ParameterNormalization::SchemaMismatch,
             .json_value  = encode_json_string(framed)};
@@ -426,10 +503,8 @@ public:
                                      : FallbackReason::TrailingContent;
             }
 
-            RawToolCall call;
-            const FallbackReason failure = parse_tool_call(pos, call);
+            const FallbackReason failure = parse_tool_call(pos, calls);
             if (failure != FallbackReason::None) { return failure; }
-            calls.push_back(std::move(call));
         }
     }
 
@@ -440,13 +515,25 @@ private:
         return true;
     }
 
-    FallbackReason parse_tool_call(std::size_t& pos, RawToolCall& call) const {
+    FallbackReason parse_tool_call(std::size_t& pos, std::vector<RawToolCall>& calls) const {
         if (!consume(pos, kToolOpen)) { return FallbackReason::MalformedStructure; }
         skip_format_whitespace(text_, pos);
-        const FallbackReason failure = parse_function(pos, call);
-        if (failure != FallbackReason::None) { return failure; }
-        skip_format_whitespace(text_, pos);
-        return consume(pos, kToolClose) ? FallbackReason::None : FallbackReason::MalformedStructure;
+
+        // Support one or more <function=...> blocks inside a single <tool_call>...</tool_call>
+        // container (parallel multi-tool calls).
+        std::size_t parsed_in_block = 0;
+        for (;;) {
+            skip_format_whitespace(text_, pos);
+            if (consume(pos, kToolClose)) {
+                return parsed_in_block > 0 ? FallbackReason::None
+                                           : FallbackReason::MalformedStructure;
+            }
+            RawToolCall call;
+            const FallbackReason failure = parse_function(pos, call);
+            if (failure != FallbackReason::None) { return failure; }
+            calls.push_back(std::move(call));
+            ++parsed_in_block;
+        }
     }
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) const {
@@ -518,7 +605,7 @@ private:
         std::size_t scan  = value_begin;
         for (;;) {
             const std::size_t close = text_.find(kParamClose, scan);
-            if (close == std::string_view::npos) { return false; }
+            if (close == std::string_view::npos) { break; }
 
             std::size_t nested_open_end = 0;
             if (find_parameter_open_before(scan, close, nested_open_end)) {
@@ -533,6 +620,22 @@ private:
                 return true;
             }
             scan = close + kParamClose.size();
+        }
+        // Fallback for string arguments containing an unbalanced literal "<parameter=x>" snippet
+        // (e.g. code/HTML/XML examples): accept the earliest </parameter> immediately followed by
+        // structural XML (<parameter= or </function>).
+        std::size_t fallback_scan = value_begin;
+        for (;;) {
+            const std::size_t close = text_.find(kParamClose, fallback_scan);
+            if (close == std::string_view::npos) { return false; }
+            std::size_t after = close + kParamClose.size();
+            skip_format_whitespace(text_, after);
+            if (starts_with_at(text_, after, kParamOpen) ||
+                starts_with_at(text_, after, kFunctionClose)) {
+                value_end = close;
+                return true;
+            }
+            fallback_scan = close + kParamClose.size();
         }
     }
 
@@ -599,30 +702,35 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  std::size_t max_tool_name_length,
                                                  const ToolCallOutputContract& contract) {
-    const std::size_t first = text.find(kToolOpen);
-    if (first == std::string::npos) { return fallback(text); }
+    std::size_t search_pos = text.find(kToolOpen);
+    if (search_pos == std::string::npos) { return fallback(text); }
 
-    ParsedToolCallOutput out;
-    out.content                 = rtrim_format_whitespace(std::string_view(text).substr(0, first));
-    out.diagnostics.marker_seen = true;
-
-    std::vector<RawToolCall> raw_calls;
-    const std::string_view tool_region = std::string_view(text).substr(first);
-    const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
-    const FallbackReason failure = parser.parse(raw_calls);
-    if (failure != FallbackReason::None) {
-        out.diagnostics.fallback_reason = failure;
-        return fallback(text, out.diagnostics);
+    FallbackReason first_failure = FallbackReason::None;
+    while (search_pos != std::string::npos) {
+        std::vector<RawToolCall> raw_calls;
+        const std::string_view tool_region = std::string_view(text).substr(search_pos);
+        const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
+        const FallbackReason failure = parser.parse(raw_calls);
+        if (failure == FallbackReason::None) {
+            ParsedToolCallOutput out;
+            out.content = rtrim_format_whitespace(std::string_view(text).substr(0, search_pos));
+            out.diagnostics.marker_seen = true;
+            out.tool_calls.reserve(raw_calls.size());
+            for (const RawToolCall& raw : raw_calls) {
+                out.tool_calls.push_back(normalize_raw_tool_call(raw, contract, out.diagnostics));
+            }
+            out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
+            out.is_tool_call_response             = true;
+            return out;
+        }
+        if (first_failure == FallbackReason::None) { first_failure = failure; }
+        search_pos = text.find(kToolOpen, search_pos + kToolOpen.size());
     }
 
-    out.tool_calls.reserve(raw_calls.size());
-    for (const RawToolCall& raw : raw_calls) {
-        out.tool_calls.push_back(normalize_raw_tool_call(raw, contract, out.diagnostics));
-    }
-
-    out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
-    out.is_tool_call_response             = true;
-    return out;
+    ToolCallParseDiagnostics diag;
+    diag.marker_seen     = true;
+    diag.fallback_reason = first_failure;
+    return fallback(text, diag);
 }
 
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
@@ -685,7 +793,7 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
         trailing_whitespace_.clear();
         tool_region_.clear();
         marker_prefix_bytes_ = 0;
-        return Terminal{.content     = {},
+        return Terminal{.content     = std::move(parsed.content),
                         .tool_calls  = std::move(parsed.tool_calls),
                         .diagnostics = parsed.diagnostics};
     }

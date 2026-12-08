@@ -236,6 +236,7 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
     }
+    options.execution.response_format      = request.response_format;
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;
     options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();

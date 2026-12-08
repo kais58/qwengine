@@ -42,7 +42,8 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     const std::uint32_t* __restrict__ token_counts_single,
     const std::uint32_t* const* __restrict__ token_counts_per_row,
     LocalTopKEntry* __restrict__ out_topk, const std::int32_t* __restrict__ drafts,
-    std::int32_t verify_width) {
+    std::int32_t verify_width, const std::uint32_t* __restrict__ logit_masks,
+    const std::int32_t* __restrict__ mask_row_indices, std::int32_t mask_stride_words) {
     const int t    = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -65,16 +66,25 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
         }
     }
 
+    const std::int32_t mask_idx =
+        (logit_masks == nullptr) ? -1 : (mask_row_indices != nullptr ? mask_row_indices[t] : t);
+    const std::uint32_t* row_mask =
+        (mask_idx >= 0 && mask_stride_words > 0)
+            ? (logit_masks + static_cast<std::size_t>(mask_idx) * mask_stride_words)
+            : nullptr;
+
     const int col = drafts && penalties ? t % verify_width : 0;
     const int cap          = V_local < K ? V_local : K;
     const std::int64_t row = static_cast<std::int64_t>(t) * V_local;
 
     unsigned long long top20 = 0ull;
     for (int chunk = warp * 32; chunk < V_local; chunk += kLocalTopKThreads) {
+        const std::uint32_t word_mask = (row_mask != nullptr) ? row_mask[chunk >> 5] : 0xFFFFFFFFu;
+        if (word_mask == 0u) continue;
         const int v            = chunk + lane;
         unsigned long long key = 0ull;
-        if (v < V_local) {
-            float x            = logits[row + v];
+        if (v < V_local && ((word_mask >> lane) & 1u) != 0u) {
+            float x             = logits[row + v];
             const int global_id = vocab_offset + v;
             if (::isnan(x)) {
                 x = -CUDART_INF_F;
@@ -255,11 +265,14 @@ void validate_merge_args(const LocalTopKEntry* local_topk, const LocalTopKEntry*
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
-                     cudaStream_t stream, const std::int32_t* drafts) {
+                     cudaStream_t stream, const std::int32_t* drafts,
+                     const std::uint32_t* logit_masks, const std::int32_t* mask_row_indices,
+                     std::int32_t mask_stride_words) {
     validate_topk_args(logits, T, V_local, vocab_offset, K, out_topk, "head_local_topk");
     if (T == 0) return;
     head_local_topk_kernel<false><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
-        logits, V_local, vocab_offset, K, cfg_dev, token_counts, nullptr, out_topk, drafts, T);
+        logits, V_local, vocab_offset, K, cfg_dev, token_counts, nullptr, out_topk, drafts, T,
+        logit_masks, mask_row_indices, mask_stride_words);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -267,12 +280,17 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              std::int32_t vocab_offset, std::int32_t K,
                              const SamplingConfig* cfgs_per_row,
                              const std::uint32_t* const* token_counts_per_row,
-                             LocalTopKEntry* out_topk, cudaStream_t stream, const std::int32_t* drafts, std::int32_t verify_width) {
+                             LocalTopKEntry* out_topk, cudaStream_t stream,
+                             const std::int32_t* drafts, std::int32_t verify_width,
+                             const std::uint32_t* logit_masks,
+                             const std::int32_t* mask_row_indices,
+                             std::int32_t mask_stride_words) {
     validate_topk_args(logits, T, V_local, vocab_offset, K, out_topk, "head_local_topk_batched");
     if (verify_width < 1 || T % verify_width != 0) throw std::invalid_argument("invalid top-k row layout");
     if (T == 0) return;
     head_local_topk_kernel<true><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
-        logits, V_local, vocab_offset, K, cfgs_per_row, nullptr, token_counts_per_row, out_topk, drafts, verify_width);
+        logits, V_local, vocab_offset, K, cfgs_per_row, nullptr, token_counts_per_row, out_topk,
+        drafts, verify_width, logit_masks, mask_row_indices, mask_stride_words);
     CUDA_CHECK(cudaGetLastError());
 }
 

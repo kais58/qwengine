@@ -4,6 +4,7 @@
 
 #include "text/image_processor.h"
 #include "text/output_session.h"
+#include "text/structured_output.h"
 
 #include <qwengine/types.h>
 
@@ -20,10 +21,13 @@ namespace qwengine::text {
 class Tokenizer;
 struct ToolCallOutputContract;
 
-// "\n\n Considering the limited time ...\n</think>\n\n": forced close for thinking budgets.
+// "\n\n Considering the limited time ...\n</think>\n\n": verbose forced close for thinking budgets.
 inline constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
+
+// Compact soft-landing forced close when a thinking budget is reached.
+inline constexpr std::string_view kThinkingCloseCompact = "\n</think>\n";
 
 struct FrontendOptions {
     // Empty selects <tokenizer_dir>/chat_template.jinja.
@@ -99,7 +103,11 @@ public:
                                                               std::uint64_t default_seed) const;
     [[nodiscard]] const Tokenizer& tokenizer() const noexcept;
     [[nodiscard]] std::shared_ptr<const Tokenizer> shared_tokenizer() const noexcept;
+    [[nodiscard]] std::shared_ptr<const VocabIndex> vocab_index() const noexcept;
+    [[nodiscard]] StructuredOutputMatcher
+    make_structured_matcher(const ResponseFormat& format, bool starts_in_reasoning) const;
     [[nodiscard]] std::span<const TokenId> thinking_control_tokens() const noexcept;
+    [[nodiscard]] std::span<const TokenId> thinking_close_compact_tokens() const noexcept;
 
 private:
     class Impl;

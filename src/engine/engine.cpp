@@ -24,6 +24,7 @@
 #include "text/frontend.h"
 #include "text/output_session.h"
 #include "text/prompt_lookup.h"
+#include "text/structured_output.h"
 
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
@@ -378,6 +379,110 @@ std::vector<std::uint8_t> recv_control_frame(comm::RdmaTransport* comm) {
     return buf;
 }
 
+// Per-step local-shard logit bitmasks for structured outputs.
+// Untouched (zero allocations, zero wire traffic) when no request in the step is constrained.
+struct StepMasks {
+    std::size_t local_mask_words = 0;
+    std::vector<std::vector<std::uint32_t>> prefill_masks;
+    std::vector<std::array<std::vector<std::uint32_t>, model::kStepMaxTokens>> decode_masks;
+};
+
+bool any_logit_mask(const cache::StepPlan& plan) noexcept {
+    if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+        return plan.prefill.has_logit_mask;
+    }
+    if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+        for (const auto& pf : plan.prefill_batch) {
+            if (pf.has_logit_mask) return true;
+        }
+        return false;
+    }
+    if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+        for (const auto& e : plan.decode_entries) {
+            if (e.has_logit_mask) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void append_compact_mask(std::vector<std::uint8_t>& buf, const text::CompactBitmask& cm) {
+    buf.push_back(static_cast<std::uint8_t>(cm.mode));
+    const std::uint32_t count = static_cast<std::uint32_t>(cm.data.size());
+    const auto* cp            = reinterpret_cast<const std::uint8_t*>(&count);
+    buf.insert(buf.end(), cp, cp + sizeof(count));
+    if (count > 0) {
+        const auto* dp = reinterpret_cast<const std::uint8_t*>(cm.data.data());
+        buf.insert(buf.end(), dp, dp + static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    }
+}
+
+void read_compact_mask(std::span<const std::uint8_t> bytes, std::size_t& off,
+                       std::vector<std::uint32_t>& local_out, std::size_t v_local) {
+    if (bytes.size() - off < 1u + sizeof(std::uint32_t)) {
+        throw std::runtime_error("deserialize_step_masks: truncated mask header");
+    }
+    text::CompactBitmask cm;
+    const std::uint8_t raw_mode = bytes[off++];
+    if (raw_mode > static_cast<std::uint8_t>(text::CompactBitmask::Mode::RawBitset)) {
+        throw std::runtime_error("deserialize_step_masks: invalid mask mode");
+    }
+    cm.mode = static_cast<text::CompactBitmask::Mode>(raw_mode);
+    std::uint32_t count = 0;
+    std::memcpy(&count, bytes.data() + off, sizeof(count));
+    off += sizeof(count);
+    const std::size_t local_words = (v_local + 31u) / 32u;
+    if (count > local_words || count > (bytes.size() - off) / sizeof(std::uint32_t)) {
+        throw std::runtime_error("deserialize_step_masks: truncated mask payload");
+    }
+    cm.data.resize(count);
+    if (count > 0) {
+        std::memcpy(cm.data.data(), bytes.data() + off,
+                    static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+        off += static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+    }
+    local_out.resize(local_words);
+    cm.decode_into(local_out.data(), v_local);
+}
+
+StepMasks deserialize_step_masks(std::span<const std::uint8_t> bytes, const cache::StepPlan& plan,
+                                 std::size_t v_local) {
+    StepMasks out;
+    out.local_mask_words = (v_local + 31u) / 32u;
+    std::size_t off      = 0;
+    if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+        if (plan.prefill.has_logit_mask) {
+            out.prefill_masks.resize(1);
+            read_compact_mask(bytes, off, out.prefill_masks[0], v_local);
+        }
+    } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+        out.prefill_masks.resize(plan.prefill_batch.size());
+        for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
+            if (plan.prefill_batch[i].has_logit_mask) {
+                read_compact_mask(bytes, off, out.prefill_masks[i], v_local);
+            }
+        }
+    } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+        out.decode_masks.resize(plan.decode_entries.size());
+        for (std::size_t i = 0; i < plan.decode_entries.size(); ++i) {
+            if (!plan.decode_entries[i].has_logit_mask) continue;
+            if (off >= bytes.size()) {
+                throw std::runtime_error("deserialize_step_masks: missing decode col bitset");
+            }
+            const std::uint8_t col_bits = bytes[off++];
+            for (std::size_t col = 0; col < model::kStepMaxTokens; ++col) {
+                if ((col_bits & (1u << col)) != 0u) {
+                    read_compact_mask(bytes, off, out.decode_masks[i][col], v_local);
+                }
+            }
+        }
+    }
+    if (off != bytes.size()) {
+        throw std::runtime_error("deserialize_step_masks: trailing bytes");
+    }
+    return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -509,6 +614,7 @@ private:
         double decode_accum_s    = 0.0;
         std::vector<TokenId> control_tokens_full;
         std::size_t control_cursor = 0;
+        text::StructuredOutputMatcher matcher;
     };
 
     void run(std::promise<void>* ready);
@@ -520,6 +626,7 @@ private:
                                 const io::NgramHistory* restore_history, cudaStream_t s);
     double execute_step_plan(
         const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
+        const StepMasks* step_masks,
         std::int32_t* first_token_out, std::vector<model::BatchDecodeOutput>* decode_outputs_out,
         std::vector<std::int32_t>* batch_first_tokens_out = nullptr,
         const std::function<void(std::int32_t)>& on_first_token = {},
@@ -834,6 +941,7 @@ void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::Check
 
 double Engine::Impl::execute_step_plan(
     const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
+    const StepMasks* step_masks,
     std::int32_t* first_token_out, std::vector<model::BatchDecodeOutput>* decode_outputs_out,
     std::vector<std::int32_t>* batch_first_tokens_out,
     const std::function<void(std::int32_t)>& on_first_token,
@@ -921,11 +1029,16 @@ double Engine::Impl::execute_step_plan(
                 on_first_token(tok);
             };
         }
+        const std::uint32_t* local_prefill_mask =
+            (step_masks != nullptr && !step_masks->prefill_masks.empty() &&
+             !step_masks->prefill_masks[0].empty())
+                ? step_masks->prefill_masks[0].data()
+                : nullptr;
         rt_->prefill_paged_chunk(
             pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos), {}, hist,
             &batch_runner_->slot_history(pf.active_slot), pf.is_final_chunk, &sc, sc.seed,
             pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr, cold_start, on_chunk_first,
-            /*sync_after_dflash=*/!pf.is_final_chunk);
+            /*sync_after_dflash=*/!pf.is_final_chunk, local_prefill_mask);
 
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
@@ -961,7 +1074,8 @@ double Engine::Impl::execute_step_plan(
 
         std::vector<model::PackedPrefillRequest> preqs;
         preqs.reserve(plan.prefill_batch.size());
-        for (const auto& pf : plan.prefill_batch) {
+        for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
+            const auto& pf        = plan.prefill_batch[i];
             const bool cold_start = pf.reset_active_slot && (pf.start_pos == 0u) && pf.is_final_chunk;
             if (pf.reset_active_slot) {
                 if (!cold_start) {
@@ -988,6 +1102,10 @@ double Engine::Impl::execute_step_plan(
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
             pr.cold_start    = cold_start;
+            if (step_masks != nullptr && i < step_masks->prefill_masks.size() &&
+                !step_masks->prefill_masks[i].empty()) {
+                pr.local_logit_mask = step_masks->prefill_masks[i].data();
+            }
             preqs.push_back(pr);
         }
 
@@ -1049,16 +1167,34 @@ double Engine::Impl::execute_step_plan(
         execute_checkpoint_ops(plan.pre_ops, nullptr, s);
         std::vector<model::BatchDecodeEntry> entries;
         entries.reserve(plan.decode_entries.size());
-        for (const auto& e : plan.decode_entries) {
+        for (std::size_t i = 0; i < plan.decode_entries.size(); ++i) {
+            const auto& e = plan.decode_entries[i];
             if (!e.kv_pages_delta.empty()) {
                 rt_->state().upload_block_table(e.active_slot, e.kv_pages_delta,
                                                 static_cast<std::int32_t>(e.block_table_offset), s);
             }
             model::BatchDecodeEntry bde;
-            bde.active_slot   = e.active_slot;
-            bde.position      = static_cast<std::int32_t>(e.pos);
-            bde.anchor        = e.last_token;
-            bde.forced_token  = e.forced_token;
+            bde.active_slot                = e.active_slot;
+            bde.position                   = static_cast<std::int32_t>(e.pos);
+            bde.anchor                     = e.last_token;
+            bde.forced_token               = e.forced_token;
+            bde.forced_count               = e.forced_count;
+            bde.max_valid_drafts           = e.max_valid_drafts;
+            bde.has_override_drafts        = e.has_override_drafts;
+            bde.override_keep_dflash_dists = e.override_keep_dflash_dists;
+            if (e.has_override_drafts) {
+                for (std::size_t k = 0; k < e.override_drafts.size() && k < bde.override_drafts.size();
+                     ++k) {
+                    bde.override_drafts[k] = e.override_drafts[k];
+                }
+            }
+            if (step_masks != nullptr && i < step_masks->decode_masks.size()) {
+                for (std::size_t col = 0; col < model::kStepMaxTokens; ++col) {
+                    if (!step_masks->decode_masks[i][col].empty()) {
+                        bde.column_masks[col] = step_masks->decode_masks[i][col].data();
+                    }
+                }
+            }
             bde.spec_width    = e.spec_width;
             bde.enable_dflash = e.enable_dflash;
             bde.sampling      = to_sampling_config(e.sampling);
@@ -1159,6 +1295,10 @@ void Engine::Impl::run_batched_rank0() {
 
     const std::int32_t capacity     = rt_->options().max_context;
     comm::RdmaTransport* const comm = (rt_->tp_size() > 1) ? rt_->comm() : nullptr;
+    const std::size_t local_vocab   = static_cast<std::size_t>(batch_runner_->local_vocab_size());
+    const std::size_t local_words   = batch_runner_->local_mask_words();
+    std::vector<std::uint32_t> full_mask_buf(
+        (static_cast<std::size_t>(dims::kVocab) + 31u) / 32u, 0u);
 
     auto publish_ctx_output = [](BatchedRequestContext& ctx, text::PublishedOutput output) {
         for (OutputDelta& delta : output) {
@@ -1200,6 +1340,7 @@ void Engine::Impl::run_batched_rank0() {
     auto compute_next_spec_cap = [&](const BatchedRequestContext& ctx,
                                      std::uint32_t pos_after) -> int {
         if (!ctx.control_tokens_full.empty()) return 1;
+        if (ctx.matcher.valid() && ctx.matcher.is_root_done()) return 1;
         const std::uint32_t rem =
             ctx.effective_max_tokens > ctx.generated.size()
                 ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
@@ -1228,6 +1369,11 @@ void Engine::Impl::run_batched_rank0() {
             ctx.generated.insert(ctx.generated.end(),
                                  ctx.control_tokens_full.begin(),
                                  ctx.control_tokens_full.end());
+            if (ctx.matcher.valid()) {
+                for (TokenId tid : ctx.control_tokens_full) {
+                    (void)ctx.matcher.advance_token(tid);
+                }
+            }
             push_ctx_timing(ctx);
             ctx.control_tokens_full.clear();
             ctx.control_cursor = 0;
@@ -1279,6 +1425,9 @@ void Engine::Impl::run_batched_rank0() {
             publish_ctx_output(ctx, ctx.session.commit_preview());
             if (dec.accepted_tokens > 0) {
                 ctx.generated.push_back(first_token);
+                if (ctx.matcher.valid()) {
+                    (void)ctx.matcher.advance_token(first_token);
+                }
             }
             push_ctx_timing(ctx);
 
@@ -1401,14 +1550,37 @@ void Engine::Impl::run_batched_rank0() {
                 const FinishReason limit_reason =
                     requested <= room ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
 
+                ThinkingControlOptions thinking_opts = rq->options.execution.thinking;
+                if (rq->options.execution.response_format.is_constrained() &&
+                    rq->prompt.starts_in_reasoning && !thinking_opts.budget.has_value() &&
+                    effective >= 16u) {
+                    // Auto soft-landing: reserve room for compact \n</think>\n plus JSON payload
+                    // so thinking-enabled structured requests never burn all max_tokens in <think>.
+                    const std::uint32_t reserve = std::min<std::uint32_t>(
+                        effective / 2u, std::clamp<std::uint32_t>(effective / 3u, 32u, 512u));
+                    thinking_opts.budget = effective - reserve;
+                }
+
                 text::OutputSession session = frontend.make_output_session(
-                    rq->prompt, rq->options.stop, rq->options.output, rq->options.execution.thinking);
+                    rq->prompt, rq->options.stop, rq->options.output, thinking_opts);
                 try {
                     session.validate_generation_capacity(effective);
                 } catch (const std::invalid_argument& error) {
                     rq->fail(std::make_exception_ptr(RequestError(
                         RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what())));
                     continue;
+                }
+
+                text::StructuredOutputMatcher matcher;
+                if (rq->options.execution.response_format.is_constrained()) {
+                    try {
+                        matcher = frontend.make_structured_matcher(
+                            rq->options.execution.response_format, rq->prompt.starts_in_reasoning);
+                    } catch (const std::invalid_argument& error) {
+                        rq->fail(std::make_exception_ptr(
+                            RequestError(RequestErrorKind::InvalidRequest, error.what())));
+                        continue;
+                    }
                 }
 
                 cache::RequestSpec spec;
@@ -1426,11 +1598,12 @@ void Engine::Impl::run_batched_rank0() {
                 BatchedRequestContext ctx;
                 ctx.rq                                 = rq;
                 ctx.session                            = std::move(session);
+                ctx.matcher                            = std::move(matcher);
                 ctx.effective_max_tokens               = effective;
                 ctx.limit_reason                       = limit_reason;
                 ctx.t_begin                            = now;
                 ctx.result.prompt                      = ctx.rq->summary;
-                ctx.result.thinking.configured_budget  = ctx.rq->options.execution.thinking.budget;
+                ctx.result.thinking.configured_budget  = thinking_opts.budget;
                 ctx.result.speculative.backend         = options.speculative.backend;
                 ctx.result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
                 ctx.result.timings.prepare_seconds     = ctx.rq->preparation.seconds;
@@ -1565,18 +1738,266 @@ void Engine::Impl::run_batched_rank0() {
                 const auto& ctx = active_requests.at(id);
                 return ctx.control_tokens_full.empty() ? -1 : ctx.control_tokens_full.at(ctx.control_cursor);
             };
+            StepMasks step_masks;
+            std::vector<std::uint8_t> peer_mask_buf;
+            auto fill_and_slice_mask = [&](const text::StructuredOutputMatcher& m,
+                                           std::vector<std::uint32_t>& local_out,
+                                           std::vector<std::uint8_t>* peer_out) {
+                m.fill_token_mask(full_mask_buf.data(), full_mask_buf.size());
+                local_out.resize(local_words);
+                std::memcpy(local_out.data(), full_mask_buf.data(),
+                            local_words * sizeof(std::uint32_t));
+                if (peer_out != nullptr) {
+                    const auto cm = text::CompactBitmask::encode_shard(full_mask_buf.data(),
+                                                                       local_vocab, local_vocab);
+                    append_compact_mask(*peer_out, cm);
+                }
+            };
+
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk) {
                 plan.prefill.forced_token = forced_token(plan.prefill.request_id);
+                if (plan.prefill.forced_token < 0) {
+                    const auto& ctx = active_requests.at(plan.prefill.request_id);
+                    if (ctx.matcher.valid() && ctx.matcher.is_active()) {
+                        const auto forced = ctx.matcher.compute_forced_tokens(1);
+                        if (!forced.empty()) {
+                            plan.prefill.forced_token = forced[0];
+                        } else {
+                            plan.prefill.has_logit_mask = true;
+                            step_masks.local_mask_words = local_words;
+                            step_masks.prefill_masks.resize(1);
+                            fill_and_slice_mask(ctx.matcher, step_masks.prefill_masks[0],
+                                                comm ? &peer_mask_buf : nullptr);
+                        }
+                    }
+                }
             }
-            for (auto& pf : plan.prefill_batch) {
-                if (pf.is_final_chunk) pf.forced_token = forced_token(pf.request_id);
+            for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
+                auto& pf = plan.prefill_batch[i];
+                if (!pf.is_final_chunk) continue;
+                pf.forced_token = forced_token(pf.request_id);
+                if (pf.forced_token >= 0) continue;
+                const auto& ctx = active_requests.at(pf.request_id);
+                if (!ctx.matcher.valid() || !ctx.matcher.is_active()) continue;
+                const auto forced = ctx.matcher.compute_forced_tokens(1);
+                if (!forced.empty()) {
+                    pf.forced_token = forced[0];
+                } else {
+                    pf.has_logit_mask = true;
+                    if (step_masks.prefill_masks.empty()) {
+                        step_masks.local_mask_words = local_words;
+                        step_masks.prefill_masks.resize(plan.prefill_batch.size());
+                    }
+                    fill_and_slice_mask(ctx.matcher, step_masks.prefill_masks[i],
+                                        comm ? &peer_mask_buf : nullptr);
+                }
             }
-            for (auto& entry : plan.decode_entries) {
+            for (std::size_t i = 0; i < plan.decode_entries.size(); ++i) {
+                auto& entry        = plan.decode_entries[i];
                 entry.forced_token = forced_token(entry.request_id);
-                if (entry.forced_token >= 0) entry.spec_width = 1;
+                if (entry.forced_token >= 0) {
+                    entry.spec_width = 1;
+                    continue;
+                }
+                const auto& ctx = active_requests.at(entry.request_id);
+                if (!ctx.matcher.valid()) continue;
+
+                const std::uint32_t rem =
+                    ctx.effective_max_tokens > ctx.generated.size()
+                        ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
+                        : 0u;
+                const std::uint32_t model_rem = ctx.session.model_token_budget_remaining(rem);
+                const std::int32_t ctx_rem =
+                    (static_cast<std::int64_t>(capacity) > static_cast<std::int64_t>(entry.pos))
+                        ? static_cast<std::int32_t>(capacity - static_cast<std::int32_t>(entry.pos))
+                        : 0;
+                const int max_drafts_allowed = std::max<int>(
+                    0, std::min<int>({entry.spec_width - 1,
+                                      model_rem > 0u ? static_cast<int>(model_rem) - 1 : 0,
+                                      ctx_rem > 0 ? ctx_rem - 1 : 0,
+                                      static_cast<int>(kernels::kDflashDraftSlots)}));
+
+                if (ctx.matcher.is_waiting_for_think_close()) {
+                    if (!entry.enable_dflash || !rt_->has_dflash() || max_drafts_allowed == 0) {
+                        continue;
+                    }
+                    const auto drafts = batch_runner_->peek_slot_drafts(entry.active_slot);
+                    const int avail =
+                        std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
+                    if (avail <= 0) continue;
+
+                    text::StructuredOutputMatcher scratch = ctx.matcher;
+                    int close_idx                         = -1;
+                    for (int j = 0; j < avail; ++j) {
+                        if (scratch.token_closes_thinking(drafts[j])) {
+                            close_idx = j;
+                            break;
+                        }
+                        (void)scratch.advance_token(drafts[j]);
+                    }
+                    if (close_idx < 0) continue;
+
+                    (void)scratch.advance_token(drafts[close_idx]);
+                    if (step_masks.decode_masks.empty()) {
+                        step_masks.local_mask_words = local_words;
+                        step_masks.decode_masks.resize(plan.decode_entries.size());
+                    }
+                    std::uint8_t col_bits = 0u;
+                    std::vector<std::uint8_t> entry_peer_masks;
+                    int valid_drafts = avail;
+                    for (int col = close_idx + 1; col <= avail; ++col) {
+                        col_bits |= static_cast<std::uint8_t>(1u << col);
+                        fill_and_slice_mask(
+                            scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
+                            comm ? &entry_peer_masks : nullptr);
+                        if (col < avail) {
+                            if (scratch.is_root_done() || !scratch.is_token_allowed(drafts[col])) {
+                                valid_drafts = col;
+                                break;
+                            }
+                            (void)scratch.advance_token(drafts[col]);
+                        }
+                    }
+                    entry.has_logit_mask   = true;
+                    entry.max_valid_drafts = valid_drafts;
+                    if (comm != nullptr) {
+                        peer_mask_buf.push_back(col_bits);
+                        peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
+                                             entry_peer_masks.end());
+                    }
+                    continue;
+                }
+
+                if (!ctx.matcher.is_active()) continue;
+
+                if (ctx.matcher.is_root_done()) {
+                    const auto eos_forced = ctx.matcher.compute_forced_tokens(1);
+                    if (!eos_forced.empty()) {
+                        entry.forced_token = eos_forced[0];
+                        entry.spec_width   = 1;
+                        continue;
+                    }
+                }
+
+                const auto forced = ctx.matcher.compute_forced_tokens(
+                    static_cast<std::size_t>(std::max<int>(1, max_drafts_allowed)));
+                if (!forced.empty()) {
+                    if (!rt_->has_dflash() || max_drafts_allowed == 0 || ctx_rem < 8) {
+                        entry.forced_token = forced[0];
+                        entry.spec_width   = 1;
+                        continue;
+                    }
+                    const int m = static_cast<int>(
+                        std::min<std::size_t>(forced.size(), static_cast<std::size_t>(max_drafts_allowed)));
+                    const auto drafts = entry.enable_dflash
+                                            ? batch_runner_->peek_slot_drafts(entry.active_slot)
+                                            : std::span<const std::int32_t>{};
+                    const int dflash_avail =
+                        std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
+                    bool dflash_matches = (dflash_avail >= m);
+                    if (dflash_matches) {
+                        for (int j = 0; j < m; ++j) {
+                            if (drafts[j] != forced[static_cast<std::size_t>(j)]) {
+                                dflash_matches = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    text::StructuredOutputMatcher scratch = ctx.matcher;
+                    entry.override_drafts.clear();
+                    entry.override_drafts.reserve(static_cast<std::size_t>(max_drafts_allowed));
+                    for (int j = 0; j < m; ++j) {
+                        entry.override_drafts.push_back(forced[static_cast<std::size_t>(j)]);
+                        (void)scratch.advance_token(forced[static_cast<std::size_t>(j)]);
+                    }
+
+                    if (step_masks.decode_masks.empty()) {
+                        step_masks.local_mask_words = local_words;
+                        step_masks.decode_masks.resize(plan.decode_entries.size());
+                    }
+                    std::uint8_t col_bits = 0u;
+                    std::vector<std::uint8_t> entry_peer_masks;
+                    int valid_drafts = m;
+                    if (dflash_matches) {
+                        for (int col = m; col <= dflash_avail; ++col) {
+                            col_bits |= static_cast<std::uint8_t>(1u << col);
+                            fill_and_slice_mask(
+                                scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
+                                comm ? &entry_peer_masks : nullptr);
+                            if (col < dflash_avail) {
+                                if (scratch.is_root_done() ||
+                                    !scratch.is_token_allowed(drafts[col])) {
+                                    valid_drafts = col;
+                                    break;
+                                }
+                                entry.override_drafts.push_back(drafts[col]);
+                                (void)scratch.advance_token(drafts[col]);
+                                valid_drafts = col + 1;
+                            }
+                        }
+                    } else {
+                        col_bits |= static_cast<std::uint8_t>(1u << m);
+                        fill_and_slice_mask(
+                            scratch, step_masks.decode_masks[i][static_cast<std::size_t>(m)],
+                            comm ? &entry_peer_masks : nullptr);
+                    }
+
+                    entry.has_logit_mask             = true;
+                    entry.forced_count               = m;
+                    entry.max_valid_drafts           = valid_drafts;
+                    entry.has_override_drafts        = true;
+                    entry.override_keep_dflash_dists = dflash_matches;
+                    if (comm != nullptr) {
+                        peer_mask_buf.push_back(col_bits);
+                        peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
+                                             entry_peer_masks.end());
+                    }
+                    continue;
+                }
+
+                // Active constrained decode with DFlash2 verification across valid draft prefix.
+                const auto drafts = (entry.enable_dflash && rt_->has_dflash())
+                                        ? batch_runner_->peek_slot_drafts(entry.active_slot)
+                                        : std::span<const std::int32_t>{};
+                const int avail =
+                    std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
+                if (step_masks.decode_masks.empty()) {
+                    step_masks.local_mask_words = local_words;
+                    step_masks.decode_masks.resize(plan.decode_entries.size());
+                }
+                text::StructuredOutputMatcher scratch = ctx.matcher;
+                std::uint8_t col_bits                 = 0u;
+                std::vector<std::uint8_t> entry_peer_masks;
+                int valid_drafts = avail;
+                for (int col = 0; col <= avail; ++col) {
+                    col_bits |= static_cast<std::uint8_t>(1u << col);
+                    fill_and_slice_mask(
+                        scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
+                        comm ? &entry_peer_masks : nullptr);
+                    if (col < avail) {
+                        if (scratch.is_root_done() || !scratch.is_token_allowed(drafts[col])) {
+                            valid_drafts = col;
+                            break;
+                        }
+                        (void)scratch.advance_token(drafts[col]);
+                    }
+                }
+                entry.has_logit_mask   = true;
+                entry.max_valid_drafts = valid_drafts;
+                if (comm != nullptr) {
+                    peer_mask_buf.push_back(col_bits);
+                    peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
+                                         entry_peer_masks.end());
+                }
             }
+
+            const bool has_step_masks = any_logit_mask(plan);
             if (comm != nullptr) {
                 send_control_frame(comm, plan.serialize());
+                if (has_step_masks) {
+                    send_control_frame(comm, peer_mask_buf);
+                }
             }
 
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
@@ -1630,7 +2051,8 @@ void Engine::Impl::run_batched_rank0() {
 
                 std::int32_t first_token = 0;
                 const double secs = execute_step_plan(
-                    plan, vision_sb ? &(*vision_sb) : nullptr, &first_token, nullptr, nullptr,
+                    plan, vision_sb ? &(*vision_sb) : nullptr,
+                    has_step_masks ? &step_masks : nullptr, &first_token, nullptr, nullptr,
                     plan.prefill.is_final_chunk ? std::function<void(std::int32_t)>(publish_chunk_first)
                                                 : std::function<void(std::int32_t)>{});
                 ctx.prefill_accum_s += secs;
@@ -1701,7 +2123,8 @@ void Engine::Impl::run_batched_rank0() {
 
                 std::vector<std::int32_t> batch_first_tokens;
                 const double secs = execute_step_plan(
-                    plan, nullptr, nullptr, nullptr, &batch_first_tokens, {}, publish_batch_first);
+                    plan, nullptr, has_step_masks ? &step_masks : nullptr, nullptr, nullptr,
+                    &batch_first_tokens, {}, publish_batch_first);
                 local_.prefill_seconds += secs;
 
                 if (!early_published) {
@@ -1719,7 +2142,8 @@ void Engine::Impl::run_batched_rank0() {
                 drain_completed();
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 std::vector<model::BatchDecodeOutput> outputs;
-                const double wall_secs = execute_step_plan(plan, nullptr, nullptr, &outputs);
+                const double wall_secs = execute_step_plan(
+                    plan, nullptr, has_step_masks ? &step_masks : nullptr, nullptr, &outputs);
                 ++local_.decode_steps;
                 local_.decode_seconds += wall_secs;
 
@@ -1775,6 +2199,11 @@ void Engine::Impl::run_batched_rank0() {
                         ctx.generated.insert(
                             ctx.generated.end(), out.accepted_tokens,
                             out.accepted_tokens + static_cast<std::ptrdiff_t>(dec.accepted_tokens));
+                        if (ctx.matcher.valid()) {
+                            for (std::uint32_t t = 0; t < dec.accepted_tokens; ++t) {
+                                (void)ctx.matcher.advance_token(out.accepted_tokens[t]);
+                            }
+                        }
                         push_ctx_timing(ctx);
 
                         dsr.accepted_tokens.assign(
@@ -1905,6 +2334,14 @@ void Engine::Impl::run_batched_rank1() {
                 continue;
             }
 
+            std::optional<StepMasks> step_masks;
+            if (any_logit_mask(plan)) {
+                const auto mask_bytes = recv_control_frame(comm);
+                step_masks            = deserialize_step_masks(
+                    mask_bytes, plan, static_cast<std::size_t>(batch_runner_->local_vocab_size()));
+            }
+            const StepMasks* step_masks_ptr = step_masks ? &(*step_masks) : nullptr;
+
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
                 std::uint8_t has_vis = 0u;
                 comm->recv_control(&has_vis, sizeof(has_vis));
@@ -1913,11 +2350,12 @@ void Engine::Impl::run_batched_rank1() {
                     const auto sb_bytes = recv_control_frame(comm);
                     vision_sb           = deserialize_vision_sideband(sb_bytes, plan.prefill.tokens.size());
                 }
-                (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, nullptr, nullptr);
+                (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, step_masks_ptr,
+                                        nullptr, nullptr);
             } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
-                (void)execute_step_plan(plan, nullptr, nullptr, nullptr, nullptr);
+                (void)execute_step_plan(plan, nullptr, step_masks_ptr, nullptr, nullptr, nullptr);
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
-                (void)execute_step_plan(plan, nullptr, nullptr, nullptr);
+                (void)execute_step_plan(plan, nullptr, step_masks_ptr, nullptr, nullptr);
             }
         } catch (const std::exception& error) {
             spdlog::error("rank 1 step execution failed: {}", error.what());
@@ -2033,6 +2471,10 @@ void Engine::Impl::process(RequestState& rq) {
                            "inference request expired while waiting in the queue");
     }
 
+    if (rq.options.execution.response_format.is_constrained()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "structured outputs require multi-request batched engine mode");
+    }
     const std::vector<std::int32_t>& prompt = rq.prompt.token_ids;
     const auto n                            = static_cast<std::int32_t>(prompt.size());
     const std::int32_t capacity             = rt_->options().max_context;

@@ -17,13 +17,14 @@ namespace qwengine::kernels {
 namespace {
 
 struct DraftArgs {
-    const std::int32_t* id_map   = nullptr;
-    const std::int32_t* overlay  = nullptr;
-    std::int32_t overlay_len     = 0;
-    std::int32_t position_offset = 0;
-    const std::uint32_t* draw    = nullptr;
-    DraftDistribution* dist      = nullptr;
-    std::int32_t count_tokens    = 1;
+    const std::int32_t* id_map      = nullptr;
+    const std::int32_t* overlay     = nullptr;
+    std::int32_t overlay_len        = 0;
+    std::int32_t position_offset    = 0;
+    const std::uint32_t* draw       = nullptr;
+    DraftDistribution* dist         = nullptr;
+    std::int32_t count_tokens       = 1;
+    const std::uint32_t* logit_mask = nullptr;
 };
 
 __launch_bounds__(kSamplerBlock) __global__
@@ -46,6 +47,10 @@ __launch_bounds__(kSamplerBlock) __global__
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
         unsigned long long best = 0ull;
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
+            if (draft.logit_mask != nullptr &&
+                (((draft.logit_mask[v >> 5] >> (v & 31)) & 1u) == 0u)) {
+                continue;
+            }
             const float raw = logits[base + v];
             const float x =
                 penalties ? sampling_adjusted_logit(raw, draft.id_map ? draft.id_map[v] : v, cfg,
@@ -68,12 +73,16 @@ __launch_bounds__(kSamplerBlock) __global__
         const int v            = chunk + lane;
         unsigned long long key = 0ull;
         if (v < t_end) {
-            const float raw = logits[base + v];
-            const float x =
-                penalties ? sampling_adjusted_logit(raw, draft.id_map ? draft.id_map[v] : v, cfg,
-                                                    draft.overlay, draft.overlay_len)
-                          : raw;
-            key = sampling_sort_key(x, v);
+            const bool allowed = (draft.logit_mask == nullptr) ||
+                                 (((draft.logit_mask[v >> 5] >> (v & 31)) & 1u) != 0u);
+            if (allowed) {
+                const float raw = logits[base + v];
+                const float x =
+                    penalties ? sampling_adjusted_logit(raw, draft.id_map ? draft.id_map[v] : v,
+                                                        cfg, draft.overlay, draft.overlay_len)
+                              : raw;
+                key = sampling_sort_key(x, v);
+            }
         }
         top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
     }
@@ -152,13 +161,20 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_k
             merged                        = sampling_warp_merge_top20(merged, cand, lane);
         }
         if (lane < cap) {
-            cand_val[lane] = sampling_key_float(merged);
-            cand_idx[lane] = sampling_key_index(merged);
+            if (merged != 0ull) {
+                cand_val[lane] = sampling_key_float(merged);
+                cand_idx[lane] = sampling_key_index(merged);
+            } else {
+                cand_val[lane] = -CUDART_INF_F;
+                cand_idx[lane] = -1;
+            }
         }
     }
     __syncthreads();
 
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    int valid_cap = cap;
+    while (valid_cap > 1 && cand_idx[valid_cap - 1] < 0) --valid_cap;
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, valid_cap);
     if (tid == 0) {
         const int support = n_support;
         const float u     = sampling_uniform(cfg.seed, logical_positions[col] + draft.position_offset,
@@ -235,9 +251,11 @@ std::size_t sampling_workspace_bytes(std::int32_t token_domain, std::int32_t max
 void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes,
-            cudaStream_t stream) {
+            cudaStream_t stream, const std::uint32_t* logit_mask) {
     if (T == 0) { return; }
-    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, DraftArgs{},
+    DraftArgs args{};
+    args.logit_mask = logit_mask;
+    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, args,
                   workspace, workspace_bytes, stream, "sample");
 }
 

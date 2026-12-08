@@ -3,6 +3,7 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "text/structured_output.h"
 
 #include <algorithm>
 #include <cmath>
@@ -138,10 +139,11 @@ void validate_standard_output_controls(const Json& body) {
         if (!format.is_object() || !format.contains("type") || !format.at("type").is_string()) {
             bad_request("response_format must contain a string type", "response_format");
         }
-        if (format.at("type").get<std::string>() != "text") {
+        const std::string type = format.at("type").get<std::string>();
+        if (type != "text" && type != "json_object" && type != "json_schema") {
             bad_request(
-                "this response_format requires constrained output, which qwengine cannot guarantee; "
-                "only {\"type\":\"text\"} is available",
+                "unsupported response_format type '" + type +
+                    "'; supported types are 'text', 'json_object', and 'json_schema'",
                 "response_format", "response_format_not_supported");
         }
     }
@@ -758,7 +760,78 @@ struct TemplateOptions {
     std::string kwargs_json;
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
+    std::optional<std::uint32_t> thinking_budget;
 };
+
+std::optional<std::uint32_t> parse_optional_thinking_budget(const Json& object, const char* param) {
+    if (!object.contains("thinking_budget") || object.at("thinking_budget").is_null()) {
+        return std::nullopt;
+    }
+    const Json& value = object.at("thinking_budget");
+    if (!value.is_number_integer()) {
+        bad_request("thinking_budget must be a positive integer", param);
+    }
+    if (value.is_number_unsigned()) {
+        const std::uint64_t u = value.get<std::uint64_t>();
+        if (u == 0 || u > std::numeric_limits<std::uint32_t>::max()) {
+            bad_request("thinking_budget must be a positive 32-bit integer", param);
+        }
+        return static_cast<std::uint32_t>(u);
+    }
+    const std::int64_t s = value.get<std::int64_t>();
+    if (s <= 0 || s > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        bad_request("thinking_budget must be a positive 32-bit integer", param);
+    }
+    return static_cast<std::uint32_t>(s);
+}
+
+void parse_response_format(const Json& body, GenerationRequest& output) {
+    if (!body.contains("response_format") || body.at("response_format").is_null()) { return; }
+    const Json& format     = body.at("response_format");
+    const std::string type = format.at("type").get<std::string>();
+    if (type == "text") {
+        output.response_format.type = qwengine::ResponseFormatType::Text;
+        return;
+    }
+    if (type == "json_object") {
+        output.response_format.type = qwengine::ResponseFormatType::JsonObject;
+        return;
+    }
+    if (type == "json_schema") {
+        if (!format.contains("json_schema") || !format.at("json_schema").is_object()) {
+            bad_request("response_format.json_schema must be an object", "response_format",
+                        "invalid_json_schema");
+        }
+        const Json& js = format.at("json_schema");
+        if (js.contains("name") && !js.at("name").is_null()) {
+            if (!js.at("name").is_string() || js.at("name").get_ref<const std::string&>().empty()) {
+                bad_request("response_format.json_schema.name must be a non-empty string",
+                            "response_format", "invalid_json_schema");
+            }
+            output.response_format.name = js.at("name").get<std::string>();
+        }
+        if (js.contains("strict") && !js.at("strict").is_null()) {
+            if (!js.at("strict").is_boolean()) {
+                bad_request("response_format.json_schema.strict must be a boolean",
+                            "response_format", "invalid_json_schema");
+            }
+            output.response_format.strict = js.at("strict").get<bool>();
+        }
+        if (!js.contains("schema") || !js.at("schema").is_object()) {
+            bad_request("response_format.json_schema.schema must be a JSON object",
+                        "response_format", "invalid_json_schema");
+        }
+        output.response_format.type        = qwengine::ResponseFormatType::JsonSchema;
+        output.response_format.schema_json = js.at("schema").dump();
+        try {
+            qwengine::text::CompiledSchema::validate_response_format(output.response_format);
+        } catch (const std::invalid_argument& error) {
+            bad_request(std::string("invalid response_format.json_schema.schema: ") + error.what(),
+                        "response_format", "invalid_json_schema");
+        }
+        return;
+    }
+}
 
 TemplateOptions parse_template_options(const Json& body) {
     // Qwen's deployment examples use both top-level aliases and
@@ -767,6 +840,7 @@ TemplateOptions parse_template_options(const Json& body) {
     TemplateOptions output;
     output.enable_thinking   = get_optional_bool(body, "enable_thinking");
     output.preserve_thinking = get_optional_bool(body, "preserve_thinking");
+    output.thinking_budget   = parse_optional_thinking_budget(body, "thinking_budget");
 
     if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
         return output;
@@ -775,17 +849,27 @@ TemplateOptions parse_template_options(const Json& body) {
     if (!kwargs.is_object()) {
         bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
     }
-    output.kwargs_json = kwargs.dump();
-    auto merge         = [&](const char* key, std::optional<bool>& top_level) {
+    Json cleaned_kwargs = kwargs;
+    auto merge          = [&](const char* key, std::optional<bool>& top_level) {
         const std::optional<bool> nested = get_optional_bool(kwargs, key);
         if (top_level && nested && *top_level != *nested) {
             bad_request(std::string("conflicting ") + key + " values", key,
-                                "conflicting_template_option");
+                                 "conflicting_template_option");
         }
         if (nested) { top_level = nested; }
     };
     merge("enable_thinking", output.enable_thinking);
     merge("preserve_thinking", output.preserve_thinking);
+    if (const auto nested_budget =
+            parse_optional_thinking_budget(kwargs, "chat_template_kwargs.thinking_budget")) {
+        if (output.thinking_budget && *output.thinking_budget != *nested_budget) {
+            bad_request("conflicting thinking_budget values", "thinking_budget",
+                        "conflicting_template_option");
+        }
+        output.thinking_budget = nested_budget;
+        cleaned_kwargs.erase("thinking_budget");
+    }
+    output.kwargs_json = cleaned_kwargs.dump();
     return output;
 }
 
@@ -861,10 +945,12 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_stream_options(body, output);
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
+    parse_response_format(body, output.generation);
     parse_reasoning_effort(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;
+    output.generation.thinking_budget           = template_options.thinking_budget;
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
     return output;
 }

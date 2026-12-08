@@ -17,6 +17,7 @@ add_library(qwengine_text STATIC
   chat_template.cpp
   prompt_layout.cpp
   tool_call_parser.cpp
+  structured_output.cpp
   output_session.cpp
   prompt_lookup.cpp
   image_processor.cpp

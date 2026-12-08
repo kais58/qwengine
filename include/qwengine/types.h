@@ -197,11 +197,29 @@ struct ThinkingControlOptions {
     std::optional<std::uint32_t> budget;
 };
 
+enum class ResponseFormatType : std::uint8_t {
+    Text,
+    JsonObject,
+    JsonSchema,
+};
+
+struct ResponseFormat {
+    ResponseFormatType type = ResponseFormatType::Text;
+    std::string name;
+    std::string schema_json;
+    bool strict = true;
+
+    [[nodiscard]] bool is_constrained() const noexcept {
+        return type != ResponseFormatType::Text;
+    }
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
+    ResponseFormat response_format;
 };
 
 struct OutputOptions {

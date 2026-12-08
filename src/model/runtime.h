@@ -123,6 +123,7 @@ struct PackedPrefillRequest {
     uint64_t seed = 0;
     bool enable_dflash = false;
     bool cold_start = false;
+    const uint32_t* local_logit_mask = nullptr;
 };
 
 struct PrefillHooks {
@@ -208,7 +209,8 @@ public:
                              uint64_t seed, int32_t* first_token_out,
                              const VisionChunkInput* vision = nullptr, bool cold_start = false,
                              const std::function<void(int32_t)>& on_first_token = {},
-                             bool sync_after_dflash = true);
+                             bool sync_after_dflash = true,
+                             const uint32_t* local_logit_mask = nullptr);
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
@@ -264,6 +266,9 @@ private:
     cudaEvent_t stage_done_[2] = {nullptr, nullptr};
     int32_t stage_slot_        = 0;
     DeviceBuffer prefill_sample_dev_;  // SamplingConfig + step_counter + token_out
+    DeviceBuffer prefill_mask_dev_;
+    std::unique_ptr<PinnedHostBuffer> prefill_mask_stage_;
+    std::size_t prefill_mask_words_ = 0;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
     int32_t position_   = 0;
