@@ -682,12 +682,25 @@ struct RdmaTransport::Impl {
     }
 
     void init_distributed() {
-        // 1. Allocate page-aligned coherent slab, mlock, and register with CUDA.
-        const int pm_rc = ::posix_memalign(&slab_host, kPageAlign, layout.total_bytes);
+        // 1. Allocate page-aligned coherent slab, advise 2 MiB THP to minimize ConnectX-7 MTT &
+        //    GPU/IOMMU TLB entries across the 320 MiB slab, mlock, and register with CUDA.
+        const char* thp_env     = std::getenv("QWENGINE_RDMA_THP");
+        const bool use_thp      = (thp_env == nullptr || std::strcmp(thp_env, "0") != 0);
+        constexpr std::size_t kHugeAlign = 2ULL * 1024ULL * 1024ULL;
+        const std::size_t alloc_align    = use_thp ? kHugeAlign : kPageAlign;
+        const std::size_t alloc_bytes =
+            use_thp ? align_up(layout.total_bytes, kHugeAlign) : layout.total_bytes;
+
+        const int pm_rc = ::posix_memalign(&slab_host, alloc_align, alloc_bytes);
         if (pm_rc != 0 || slab_host == nullptr) {
-            throw std::runtime_error("posix_memalign(" + std::to_string(layout.total_bytes) +
+            throw std::runtime_error("posix_memalign(" + std::to_string(alloc_bytes) +
                                      ") failed: " + std::strerror(pm_rc));
         }
+#if defined(MADV_HUGEPAGE)
+        if (use_thp) {
+            (void)::madvise(slab_host, alloc_bytes, MADV_HUGEPAGE);
+        }
+#endif
         std::memset(slab_host, 0, layout.total_bytes);
 
         if (::mlock(slab_host, layout.total_bytes) != 0) {

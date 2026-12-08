@@ -228,8 +228,13 @@ private:
     void join_aux(cudaStream_t s);
     bool can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot, const GrWeights* next_gr,
                             bool ablate) const;
-    void tp2_ar_gr_read_pipelined(std::uint32_t slot, const __nv_bfloat16* tx_ptr, float* target_X,
-                                  int32_t T, const GrWeights& next_gr, cudaStream_t s);
+    void tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_t T, int32_t stripe_T,
+                                const GrWeights* next_gr, bool pipe_gr, bool ablate,
+                                cudaStream_t s);
+    void tp2_prefill_attn_proj_and_ar(std::uint32_t slot, const __nv_bfloat16* act_in,
+                                      const Fp8Weight& w_proj, float* target_X, int32_t T,
+                                      Pass pass, const GrWeights* next_gr, bool ablate,
+                                      cudaStream_t s);
 
     ForwardContext ctx_;
     cudaEvent_t bg_fork_  = nullptr;

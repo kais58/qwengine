@@ -93,6 +93,14 @@ struct GrNormNextQuantParams {
     float* Xn_q_scales          = nullptr;  // [128][T_stripe] FP32 block-64 scales (column-major [kb][t])
 };
 
+// Optional in-kernel sub-stripe RDMA completion wait fused into the Phase 2 consumer kernel,
+// eliminating the standalone 1-CTA wait kernel launch and GPU stream-drain barrier per stripe.
+struct StripeWaitParams {
+    std::uint32_t trailer_slot    = 0;
+    std::uint32_t seq_back_offset = 0;
+    std::uint32_t stripe_bytes    = 0;
+};
+
 // Enqueues `num_stripes` contiguous sub-stripe RDMA_WRITE commands (each `stripe_bytes` wide)
 // from `slot` into the proxy ring in FIFO order, signaling distinct trailers
 // `[trailer_slot_base, trailer_slot_base + num_stripes)`.
@@ -103,6 +111,18 @@ void launch_tp2_signal_stripes(cudaStream_t stream,
                                std::uint32_t stripe_bytes,
                                std::uint32_t trailer_slot_base);
 
+// Enqueues `num_stripes` contiguous sub-stripe RDMA_WRITE commands starting at `base_byte_offset`
+// and `trailer_slot_base` with a single __threadfence_system() and one kernel launch.
+// Stripes `0..num_stripes-2` carry `stripe_bytes`; the final stripe carries `last_stripe_bytes`.
+void launch_tp2_signal_stripes_range(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     std::uint32_t slot,
+                                     std::uint32_t base_byte_offset,
+                                     std::uint32_t num_stripes,
+                                     std::uint32_t stripe_bytes,
+                                     std::uint32_t last_stripe_bytes,
+                                     std::uint32_t trailer_slot_base);
+
 // Waits for a single sub-stripe RDMA completion at `trailer_slot` with
 // `expected_seq = (*handle.d_ar_seq) - seq_back_offset`.
 void launch_tp2_wait_stripe(cudaStream_t stream,
@@ -111,10 +131,23 @@ void launch_tp2_wait_stripe(cudaStream_t stream,
                             std::uint32_t seq_back_offset,
                             std::uint32_t stripe_bytes);
 
+// Fused TP=2 MoE prefill combine directly into `tx_buf(slot) + token_offset * 2048` (BF16):
+//   tx[t, d] = bf16(sum_{k=0..7} moe_wts[t, k] * float(moe_down[t, k, d]) + y_shared[t, d])
+// Enables producer-side 2-half MoE combine + RDMA overlap across prefill chunks.
+void launch_tp2_moe_combine_bf16_to_tx_stripe(cudaStream_t stream,
+                                              const DeviceCommHandle& handle,
+                                              std::uint32_t slot,
+                                              const __nv_bfloat16* moe_down,
+                                              const float* moe_wts,
+                                              const float* y_shared,
+                                              std::int32_t token_offset,
+                                              std::int32_t T_stripe);
+
 // Fused TP=2 BF16 sum + 4-stream GR residual write + next-layer gr_norm + optional block-64 A8
 // quantization for one prefill stripe `[token_offset, token_offset + T_stripe)`.
 // `inj` and `X` are pre-offset by the caller to stripe start; `next_norm.Xn` and optional
 // `Xn_q_codes`/`Xn_q_scales` are stripe-sized at offset 0.
+// When `wait != nullptr`, waits for the stripe RDMA trailer(s) inside the kernel before reading RX.
 void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
                                          const DeviceCommHandle& handle,
                                          std::uint32_t slot,
@@ -123,6 +156,18 @@ void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
                                          const float* inj,
                                          float* X,
                                          const GrNormNextQuantParams& next_norm,
-                                         bool stream_x = true);
+                                         bool stream_x = true,
+                                         const StripeWaitParams* wait = nullptr);
+
+// Fused TP=2 BF16 sum + 4-stream GR residual write for one prefill stripe (without next-layer
+// gr_norm, used on layers before PLE / final_mixer / ablation).
+void launch_tp2_sum_gr_write_stripe(cudaStream_t stream,
+                                    const DeviceCommHandle& handle,
+                                    std::uint32_t slot,
+                                    std::int32_t token_offset,
+                                    std::int32_t T_stripe,
+                                    const float* inj,
+                                    float* X,
+                                    const StripeWaitParams* wait = nullptr);
 
 } // namespace qwengine::comm
