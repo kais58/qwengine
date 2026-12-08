@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -22,7 +23,8 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 mx, "device_info", return_value={"device_name": "Apple M4 Max"}
             ),
-            mx.config.scoped_update(**{ops: 73, mb: -1}),
+            patch.dict(os.environ, clear=True),
+            mx.config.scoped_update(**{ops: 73, mb: 50}),
         ):
             engine = QwenEngine(
                 None, None, config=SimpleNamespace(decode_concurrency=1), gpu_ple=True
@@ -30,9 +32,28 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             decoding = SimpleNamespace(decode=limits, add=lambda *args, **kwargs: None)
             engine._worker = SimpleNamespace(_decoding=decoding)
             await engine.start()
-            self.assertEqual(limits(), (73, -1))
+            self.assertEqual(limits(), (73, 50))
             self.assertEqual(decoding.decode(), (73, 1024))
-            self.assertEqual(limits(), (73, -1))
+            self.assertEqual(limits(), (73, 50))
+
+    @unittest.skipUnless(hasattr(mx, "config"), "requires scoped MLX configuration")
+    def test_warmed_device_defaults_and_explicit_environment(self):
+        ops = "MLX_MAX_OPS_PER_BUFFER"
+        mb = "MLX_MAX_MB_PER_BUFFER"
+        with (
+            patch.object(Engine, "__init__", return_value=None),
+            patch.object(
+                mx, "device_info", return_value={"device_name": "Apple M4 Max"}
+            ),
+            patch.dict(os.environ, clear=True),
+            mx.config.scoped_update(**{ops: 50, mb: 50}),
+        ):
+            config = SimpleNamespace(decode_concurrency=1)
+            engine = QwenEngine(None, None, config=config, gpu_ple=True)
+            self.assertEqual(engine._decode_buffers, {ops: 600, mb: 1024})
+            with patch.dict(os.environ, {ops: "50"}):
+                engine = QwenEngine(None, None, config=config, gpu_ple=True)
+                self.assertEqual(engine._decode_buffers, {mb: 1024})
 
     def test_other_profiles_keep_mlx_defaults(self):
         for name, rows, gpu in (

@@ -1,6 +1,7 @@
 """Connect Qwen4's thinking budget to the pinned MLX-LM chat server."""
 
 import dataclasses
+import os
 
 import fastapi
 import mlx.core as mx
@@ -68,10 +69,13 @@ class QwenEngine(Engine):
             and hasattr(mx, "config")
             and mx.device_info()["device_name"] == "Apple M4 Max"
         ):
-            # Respect explicit MLX settings, including environment overrides.
+            # MLX caches the first queried default. Loading the model normally
+            # primes both limits to 50 on a Max GPU before this engine exists.
             defaults = {"MLX_MAX_OPS_PER_BUFFER": 600, "MLX_MAX_MB_PER_BUFFER": 1024}
             self._decode_buffers = {
-                k: v for k, v in defaults.items() if mx.config.get(k, -1) == -1
+                name: value
+                for name, value in defaults.items()
+                if name not in os.environ and mx.config.get(name, 50) == 50
             }
 
     async def start(self):
