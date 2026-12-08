@@ -232,6 +232,7 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
     }
+    options.execution.response_format      = request.response_format;
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.require_tool_call = request.tool_choice.mode == ToolChoiceMode::Required;
     options.output.raw                     = false;

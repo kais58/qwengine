@@ -1165,6 +1165,7 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.history_prev2 = 67890;
         p.prefill.rope_delta = -48;
         p.prefill.forced_token = 42;
+        p.prefill.has_logit_mask = true;
         p.prefill.enable_dflash = true;
         p.prefill.sampling = ResolvedSamplingParameters{0.85F, 40, 0.92F, 0.05F, 1.25F, 0.33F,
                                                         0xDEADBEEFCAFEBABEULL};
@@ -1202,6 +1203,12 @@ void test_7_step_plan_serialization_round_trip() {
             e.seq_step = static_cast<std::uint32_t>(100 + i);
             e.rope_delta = (i == 1) ? -32 : 0;
             e.forced_token = (i == 1) ? 92 : -1;
+            e.has_logit_mask = (i == 0 || i == 2);
+            e.forced_count = (i == 2) ? 3 : 0;
+            e.max_valid_drafts = (i == 0) ? 5 : (i == 2 ? 4 : -1);
+            e.has_override_drafts = (i == 2);
+            e.override_keep_dflash_dists = (i == 2);
+            if (i == 2) e.override_drafts = {4754, 1234, 763, 888};
             d.decode_entries.push_back(std::move(e));
         }
         verify_round_trip(d, "DecodeBatch");

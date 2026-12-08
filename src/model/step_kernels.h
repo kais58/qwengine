@@ -165,9 +165,11 @@ struct alignas(16) BatchStepInDev {
   int32_t tokens[kMaxBatchTokens];                // [B * T], 0 for padded seqs
   int32_t positions[kMaxBatchTokens];             // [B * T], -1 for padded seqs
   int32_t drafts[kMaxBatchTokens];                // [B * T], drafts[b*T + 0..draft_counts[b]-1]
+  int32_t mask_row_idx[kMaxBatchTokens];          // [B * T], -1 for unconstrained, >= 0 mask slot
   int32_t active_slots[kMaxBatchSeqs];            // [B], -1 for padded seqs
   int32_t pos0[kMaxBatchSeqs];                    // [B], -1 for padded seqs
   int32_t forced_tokens[kMaxBatchSeqs];           // -1 for ordinary sampling
+  int32_t forced_count[kMaxBatchSeqs];            // [B], 0..T-1 deterministic fast-forward drafts
   int32_t draft_counts[kMaxBatchSeqs];            // [B], 0..T-1
   int32_t draft_kind[kMaxBatchSeqs];              // [B], 1 if drafts carry DFlash2 dists
   int32_t enable_dflash[kMaxBatchSeqs];           // [B], 1 if seq drafts next block

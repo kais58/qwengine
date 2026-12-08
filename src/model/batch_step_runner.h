@@ -28,6 +28,12 @@ struct BatchDecodeEntry {
     int32_t position    = 0;        // current token position (anchor's pos)
     int32_t anchor      = 0;        // last committed token (fed at col 0)
     int32_t forced_token = -1;
+    int32_t forced_count = 0;       // 0..7 deterministic fast-forward drafts at cols 0..forced_count-1
+    int32_t max_valid_drafts = -1;  // -1 = all available DFlash2 drafts; >= 0 = cap verified drafts
+    bool has_override_drafts = false;
+    bool override_keep_dflash_dists = false;
+    std::array<int32_t, kernels::kDflashDraftSlots> override_drafts{};
+    std::array<const uint32_t*, kStepMaxTokens> column_masks{};  // per-col local vocab shard bitmasks
     int32_t spec_width  = 1;        // requested verify width (1, 4, or 8)
     bool enable_dflash  = false;    // draft next 7-token block with DFlash2
     kernels::SamplingConfig sampling{};  // per-seq sampling params (token_counts managed per-slot)
@@ -103,6 +109,14 @@ public:
     [[nodiscard]] int32_t max_running() const noexcept { return max_running_; }
     [[nodiscard]] bool use_graphs() const noexcept { return use_graphs_; }
     [[nodiscard]] bool spec_conf_enabled() const noexcept { return spec_conf_tau_ > 0.0; }
+    [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot) const noexcept;
+    [[nodiscard]] int32_t local_vocab_size() const noexcept { return dims::kVocab / rt_.tp_size(); }
+    [[nodiscard]] int32_t local_vocab_offset() const noexcept {
+        return rt_.tp_rank() * local_vocab_size();
+    }
+    [[nodiscard]] std::size_t local_mask_words() const noexcept {
+        return (static_cast<std::size_t>(local_vocab_size()) + 31u) / 32u;
+    }
 
 private:
     using GraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (B_bucket, T_bucket, dflash_en)
@@ -124,6 +138,9 @@ private:
 
     DeviceBuffer dev_;
     MappedHostBuffer host_;
+    DeviceBuffer logit_masks_dev_;
+    std::unique_ptr<PinnedHostBuffer> logit_masks_stage_;
+    std::size_t local_mask_words_ = 0;
     BatchStepInDev* in_dev_                            = nullptr;
     BatchStepOutDev* out_dev_                          = nullptr;
     kernels::SamplingConfig* seq_cfgs_dev_             = nullptr;  // [kMaxBatchSeqs]

@@ -91,6 +91,7 @@ struct StepPlan {
         ResolvedSamplingParameters sampling;
         TokenId forced_token = -1;
         TokenFilter token_filter;
+        bool has_logit_mask = false;
 
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
     };
@@ -109,6 +110,12 @@ struct StepPlan {
         std::int32_t rope_delta = 0;
         TokenId forced_token = -1;
         TokenFilter token_filter;
+        bool has_logit_mask = false;
+        std::int32_t forced_count = 0;
+        std::int32_t max_valid_drafts = -1;
+        bool has_override_drafts = false;
+        bool override_keep_dflash_dists = false;
+        std::vector<TokenId> override_drafts;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };

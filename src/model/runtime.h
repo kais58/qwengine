@@ -123,6 +123,7 @@ struct PackedPrefillRequest {
     uint64_t seed = 0;
     bool enable_dflash = false;
     bool cold_start = false;
+    const uint32_t* local_logit_mask = nullptr;
 };
 
 struct PrefillHooks {
@@ -209,7 +210,8 @@ public:
                              const VisionChunkInput* vision = nullptr, bool cold_start = false,
                              const std::function<void(int32_t)>& on_first_token = {},
                              bool sync_after_dflash = true, int32_t block_table_offset = 0,
-                             bool async_overlap = false);
+                             bool async_overlap = false,
+                             const uint32_t* local_logit_mask = nullptr);
 
     // Wait for pinned staging slot `slot` (0 or 1) to finish H2D/PLE reads on GPU.
     void sync_stage_slot(int32_t slot);
@@ -276,6 +278,9 @@ private:
     bool async_tail_pending_         = false;
     int32_t stage_slot_              = 0;
     DeviceBuffer prefill_sample_dev_;  // SamplingConfig + step_counter + token_out
+    DeviceBuffer prefill_mask_dev_;
+    std::unique_ptr<PinnedHostBuffer> prefill_mask_stage_;
+    std::size_t prefill_mask_words_ = 0;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
     int32_t position_   = 0;

@@ -208,6 +208,7 @@ public:
         write_sampling(pf.sampling);
         write_i32(pf.forced_token);
         write_filter(pf.token_filter);
+        write_bool(pf.has_logit_mask);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -324,6 +325,7 @@ public:
         pf.sampling = read_sampling();
         pf.forced_token = read_i32();
         pf.token_filter = read_filter();
+        pf.has_logit_mask = read_bool();
         return pf;
     }
 
@@ -360,7 +362,8 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            reset_active_slot == other.reset_active_slot &&
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
-           token_filter == other.token_filter && forced_token == other.forced_token && sampling_equal(sampling, other.sampling);
+           token_filter == other.token_filter && forced_token == other.forced_token &&
+           has_logit_mask == other.has_logit_mask && sampling_equal(sampling, other.sampling);
 }
 
 bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept {
@@ -369,7 +372,12 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
            enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
-           rope_delta == other.rope_delta && token_filter == other.token_filter && forced_token == other.forced_token;
+           rope_delta == other.rope_delta && token_filter == other.token_filter &&
+           forced_token == other.forced_token && has_logit_mask == other.has_logit_mask &&
+           forced_count == other.forced_count && max_valid_drafts == other.max_valid_drafts &&
+           has_override_drafts == other.has_override_drafts &&
+           override_keep_dflash_dists == other.override_keep_dflash_dists &&
+           override_drafts == other.override_drafts;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -410,6 +418,12 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_i32(e.rope_delta);
             w.write_i32(e.forced_token);
             w.write_filter(e.token_filter);
+            w.write_bool(e.has_logit_mask);
+            w.write_i32(e.forced_count);
+            w.write_i32(e.max_valid_drafts);
+            w.write_bool(e.has_override_drafts);
+            w.write_bool(e.override_keep_dflash_dists);
+            w.write_i32_vec(e.override_drafts);
         }
     }
 
@@ -465,6 +479,12 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.rope_delta = r.read_i32();
             e.forced_token = r.read_i32();
             e.token_filter = r.read_filter();
+            e.has_logit_mask = r.read_bool();
+            e.forced_count = r.read_i32();
+            e.max_valid_drafts = r.read_i32();
+            e.has_override_drafts = r.read_bool();
+            e.override_keep_dflash_dists = r.read_bool();
+            e.override_drafts = r.read_i32_vec();
             plan.decode_entries.push_back(std::move(e));
         }
     }

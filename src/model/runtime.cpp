@@ -37,6 +37,7 @@ struct alignas(16) PrefillBatchSampleScratch {
     uint64_t step_counters[kMaxPackedPrefillSeqs];
     int32_t last_positions[kMaxPackedPrefillSeqs];
     int32_t tokens_out[kMaxPackedPrefillSeqs];
+    int32_t mask_row_idx[kMaxPackedPrefillSeqs];
 };
 
 }  // namespace
@@ -273,6 +274,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : ModelRuntime() {
         prefill_sample_dev_ = DeviceBuffer(
             std::max(sizeof(PrefillSampleScratch), sizeof(PrefillBatchSampleScratch)));
         prefill_sample_dev_.fill(0);
+        prefill_mask_words_ = (static_cast<std::size_t>(dims::kVocab / options_.tp_size) + 31u) / 32u;
+        const std::size_t pmask_bytes =
+            static_cast<std::size_t>(kMaxPackedPrefillSeqs) * prefill_mask_words_ * sizeof(uint32_t);
+        prefill_mask_dev_   = DeviceBuffer(pmask_bytes);
+        prefill_mask_stage_ = std::make_unique<PinnedHostBuffer>(pmask_bytes);
+        prefill_mask_dev_.fill(0xFF);
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -646,7 +653,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                        bool cold_start,
                                        const std::function<void(int32_t)>& on_first_token,
                                        bool sync_after_dflash, int32_t block_table_offset,
-                                       bool async_overlap) {
+                                       bool async_overlap, const uint32_t* local_logit_mask) {
     if (tokens.empty()) return;
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
@@ -787,12 +794,21 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
 
         auto* d_sc = static_cast<PrefillSampleScratch*>(prefill_sample_dev_.p);
         CUDA_CHECK(cudaMemcpyAsync(d_sc, &h_sc, sizeof(h_sc), cudaMemcpyHostToDevice, stream_));
+        const uint32_t* d_mask = nullptr;
+        if (local_logit_mask != nullptr) {
+            const std::size_t mbytes = prefill_mask_words_ * sizeof(uint32_t);
+            std::memcpy(prefill_mask_stage_->data(), local_logit_mask, mbytes);
+            CUDA_CHECK(cudaMemcpyAsync(prefill_mask_dev_.p, prefill_mask_stage_->data(), mbytes,
+                                       cudaMemcpyHostToDevice, stream_));
+            d_mask = static_cast<const uint32_t*>(prefill_mask_dev_.p);
+        }
         if (options_.tp_size > 1) {
             const int32_t v_local = dims::kVocab / options_.tp_size;
             const int32_t v_off   = options_.tp_rank * v_local;
             constexpr int32_t kK  = 20;
             kernels::head_local_topk(w.logits, 1, v_local, v_off, kK, &d_sc->cfg, nullptr,
-                                     w.local_topk, stream_);
+                                     w.local_topk, stream_, nullptr, d_mask, nullptr,
+                                     static_cast<int32_t>(prefill_mask_words_));
             comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
                                            reinterpret_cast<const comm::TopKPair*>(w.local_topk),
                                            reinterpret_cast<comm::TopKPair*>(w.peer_topk), 1, kK);
@@ -802,7 +818,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
         } else {
             kernels::sample(w.logits, 1, dims::kVocab, &d_sc->cfg, w.positions + (T - 1),
                             kernels::kSamplePurposePrefill, &d_sc->token_out, w.sample_ws,
-                            w.sample_ws_bytes, stream_, false);
+                            w.sample_ws_bytes, stream_, false, d_mask);
         }
         CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
@@ -946,6 +962,8 @@ void ModelRuntime::prefill_packed_batch(
     forward_->lm_head(w.mix, K, w.logits, stream_);
 
     PrefillBatchSampleScratch h_bs{};
+    int32_t num_masked = 0;
+    auto* pmask_stage  = static_cast<uint32_t*>(prefill_mask_stage_->data());
     for (int32_t i = 0; i < K; ++i) {
         const auto& r             = reqs[std::size_t(i)];
         const auto& s             = seqs[std::size_t(i)];
@@ -955,17 +973,34 @@ void ModelRuntime::prefill_packed_batch(
         h_bs.step_counters[i]  = static_cast<uint64_t>(s.start_pos + s.length - 1);
         h_bs.last_positions[i] = s.start_pos + s.length - 1;
         h_bs.tokens_out[i]     = 0;
+        if (r.local_logit_mask != nullptr) {
+            std::memcpy(pmask_stage + std::size_t(num_masked) * prefill_mask_words_,
+                        r.local_logit_mask, prefill_mask_words_ * sizeof(uint32_t));
+            h_bs.mask_row_idx[i] = num_masked++;
+        } else {
+            h_bs.mask_row_idx[i] = -1;
+        }
     }
 
     auto* d_bs = static_cast<PrefillBatchSampleScratch*>(prefill_sample_dev_.p);
     CUDA_CHECK(cudaMemcpyAsync(d_bs, &h_bs, sizeof(h_bs), cudaMemcpyHostToDevice, stream_));
+    const uint32_t* d_pmasks = nullptr;
+    if (num_masked > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            prefill_mask_dev_.p, prefill_mask_stage_->data(),
+            static_cast<std::size_t>(num_masked) * prefill_mask_words_ * sizeof(uint32_t),
+            cudaMemcpyHostToDevice, stream_));
+        d_pmasks = static_cast<const uint32_t*>(prefill_mask_dev_.p);
+    }
 
     if (options_.tp_size > 1) {
         const int32_t v_local = dims::kVocab / options_.tp_size;
         const int32_t v_off   = options_.tp_rank * v_local;
         constexpr int32_t kK  = 20;
         kernels::head_local_topk_batched(w.logits, K, v_local, v_off, kK, d_bs->cfgs, nullptr,
-                                         w.local_topk, stream_);
+                                         w.local_topk, stream_, nullptr, 1, d_pmasks,
+                                         d_pmasks ? d_bs->mask_row_idx : nullptr,
+                                         static_cast<int32_t>(prefill_mask_words_));
         comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(w.local_topk),
                                        reinterpret_cast<comm::TopKPair*>(w.peer_topk), K, kK);
@@ -974,10 +1009,14 @@ void ModelRuntime::prefill_packed_batch(
             d_bs->tokens_out, nullptr, stream_);
     } else {
         for (int32_t i = 0; i < K; ++i) {
+            const uint32_t* row_mask =
+                (h_bs.mask_row_idx[i] >= 0)
+                    ? (d_pmasks + static_cast<std::size_t>(h_bs.mask_row_idx[i]) * prefill_mask_words_)
+                    : nullptr;
             kernels::sample(w.logits + std::size_t(i) * dims::kVocab, 1, dims::kVocab,
                             &d_bs->cfgs[i], &d_bs->last_positions[i],
                             kernels::kSamplePurposePrefill, &d_bs->tokens_out[i], w.sample_ws,
-                            w.sample_ws_bytes, stream_, false);
+                            w.sample_ws_bytes, stream_, false, row_mask);
         }
     }
 

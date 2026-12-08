@@ -108,6 +108,7 @@ struct GenerationRequest {
     std::optional<ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
+    qwengine::ResponseFormat response_format;
     SamplingParams sampling;
 
     [[nodiscard]] bool uses_tools() const noexcept {

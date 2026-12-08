@@ -99,7 +99,7 @@ struct SamplingConfig {
 void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
-            bool count_token = true);
+            bool count_token = true, const std::uint32_t* logit_mask = nullptr);
 
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
@@ -222,7 +222,10 @@ static_assert(offsetof(LocalTopKEntry, token_id) == 4);
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
-                     cudaStream_t stream, const std::int32_t* drafts = nullptr);
+                     cudaStream_t stream, const std::int32_t* drafts = nullptr,
+                     const std::uint32_t* logit_masks = nullptr,
+                     const std::int32_t* mask_row_indices = nullptr,
+                     std::int32_t mask_stride_words = 0);
 
 // Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (if non-null) and
 // `token_counts_per_row[t]` (if non-null, else falls back to `cfgs_per_row[t].token_counts`).
@@ -231,7 +234,10 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              const SamplingConfig* cfgs_per_row,
                              const std::uint32_t* const* token_counts_per_row,
                              LocalTopKEntry* out_topk, cudaStream_t stream,
-                             const std::int32_t* drafts = nullptr, std::int32_t verify_width = 1);
+                             const std::int32_t* drafts = nullptr, std::int32_t verify_width = 1,
+                             const std::uint32_t* logit_masks = nullptr,
+                             const std::int32_t* mask_row_indices = nullptr,
+                             std::int32_t mask_stride_words = 0);
 
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies

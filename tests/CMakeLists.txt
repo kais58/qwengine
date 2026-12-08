@@ -39,6 +39,14 @@ target_link_libraries(test_text_and_spec PRIVATE
   qwengine_serve_protocol)
 add_test(NAME text_and_spec COMMAND test_text_and_spec)
 
+add_executable(test_structured_output test_structured_output.cpp)
+qwengine_internal_includes(test_structured_output)
+target_link_libraries(test_structured_output PRIVATE
+  qwengine_text
+  qwengine_serve_protocol
+  qwengine::json)
+add_test(NAME structured_output COMMAND test_structured_output)
+
 add_executable(test_dflash2 test_dflash2.cu)
 qwengine_internal_includes(test_dflash2)
 target_link_libraries(test_dflash2 PRIVATE
