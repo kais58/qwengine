@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwengine-mlx"
+version = "0.1.0"
+description = "Single-Mac Qwen4 inference with MLX and Metal"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-lm[server] @ git+https://github.com/ml-explore/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17",
+]
+
+[project.scripts]
+qwengine-cli = "qwengine_mlx.cli:main"
+qwengine-serve = "qwengine_mlx.server:main"
+
+[tool.setuptools.packages.find]
+where = ["metal"]
+include = ["qwengine_mlx*"]
+
+[tool.setuptools.package-data]
+qwengine_mlx = ["*.metal"]

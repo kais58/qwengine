@@ -55,3 +55,8 @@ Vendored dependencies retain their original copyright and license notices:
 No model weights are included in this source distribution. The Qwen4-35B-A3B
 base weights and the Integral-Inference/Qwen4-35B-A3B-NVFP4 quantization
 carry their own licenses and notices.
+
+Apple Silicon modifications (kais58/qwengine): MLX backend, Metal PLE address
+calculation and gated residual stream reduction, CLI and local HTTP serving.
+MLX-LM (https://github.com/ml-explore/mlx-lm) is a separately installed MIT
+licensed dependency. The Qwen4 model implementation comes from PR 2140.

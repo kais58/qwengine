@@ -1,4 +1,62 @@
-# qwengine for two DGX Sparks
+# qwengine for Apple Silicon
+
+Run Qwen4-35B-A3B locally on a Mac Studio through the terminal or an OpenAI-compatible HTTP endpoint. The Mac backend uses a 4-bit MLX checkpoint. Metal kernels port qwengine’s per-layer n-gram embedding lookup and four-stream gated residual mixing. MLX-LM handles the quantized projections, Gated DeltaNet, sparse attention, mixture of experts, tokenization and generation.
+
+## Install and chat
+
+Use an arm64 Python 3.11 or newer with pip and Git. The first run downloads approximately 32 GB into the Hugging Face cache. Each subsequent run reuses those weights.
+
+```bash
+git clone https://github.com/kais58/qwengine.git
+cd qwengine
+bash setup.sh
+.venv/bin/qwengine-cli --chat
+```
+
+For a single response and token rates:
+
+```bash
+.venv/bin/qwengine-cli --prompt "Why is the sky blue?" --greedy --stats
+```
+
+By default, qwengine memory-maps the roughly 11.5 GB n-gram tables, fetches the packed rows for each batch, and dequantizes them on Metal. Pass `--ple gpu` to keep those tables resident as well. Both modes use the same checkpoint and Metal hash kernel.
+
+The default is direct answers with an 8,192-token context and up to 512 new tokens. Set `--reasoning-effort low|high|xhigh` for thinking, `--max-new` for a longer answer or `--ctx` for a larger context. The context covers the rendered prompt and the requested output. Interactive chat retains messages for the lifetime of the process. End it with Ctrl-D.
+
+## Serve on the Mac
+
+```bash
+.venv/bin/qwengine-serve --port 8080
+```
+
+From a second terminal:
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17 + 25?"}],"temperature":0,"max_tokens":32}'
+```
+
+The server listens on loopback and admits one decoding request at a time by default. It provides `/health`, `/v1/models` and streaming chat completions (`"stream":true`). The Mac port targets text inference on one GPU. Vision, DFlash2, recurrent-depth adapters, forced JSON schemas and the DGX metrics interface are outside this backend.
+
+## Mac Studio measurements
+
+On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced the same 128 greedy output tokens in both modes. These are single-request CLI measurements. Peak memory is the MLX allocator's peak and excludes the operating system's file cache.
+
+| PLE mode | Decode tokens/s | Peak MLX memory |
+| --- | ---: | ---: |
+| `--ple mmap` (default) | 39.4 | 19.84 GB |
+| `--ple gpu` | 72.7 | 31.36 GB |
+
+## Checkpoint and verification
+
+Both commands accept `--model-dir /path/to/checkpoint` for a local copy of the [4-bit text conversion](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text). The default download pins revision `a273992`. The runtime pins the [Qwen4 MLX-LM implementation](https://github.com/ml-explore/mlx-lm/pull/2140) at `7b35ab5`. The Mac backend expects the MLX tensor layout. The NVIDIA NVFP4 checkpoint belongs to the CUDA backend.
+
+Run the Metal numerical checks with `.venv/bin/python -m unittest discover -s metal/tests -v`. They exercise both prompt and single-token hash addressing, EOS boundaries, multiple batch rows, and residual mixing in BF16 and FP32.
+
+The original [two-Spark engine](https://github.com/totally-tim/qwengine) and its results follow.
+
+## qwengine for two DGX Sparks
 
 This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwengine), a C++20 and CUDA inference engine for Qwen4-35B-A3B. Upstream runs the model on one Blackwell GPU. This fork adds tensor parallelism across two NVIDIA DGX Spark machines (GB10, `sm_121a`, 128 GB unified memory each), a continuous-batching scheduler, and a 1,048,576-token context window. The single-GPU `sm_120a` path (RTX 5090, RTX PRO 6000) is kept but was not re-tested for this fork; see the upstream README for it.
 

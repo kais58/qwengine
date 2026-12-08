@@ -2,6 +2,9 @@
 # Install, update, download, start the foreground server, or install the qwengine command.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ "$(uname -s)" == Darwin ]]; then
+  exec bash "$ROOT/scripts/install-metal.sh" "$@"
+fi
 export PATH="$ROOT/.tools/bin:$PATH"
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
