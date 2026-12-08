@@ -312,12 +312,20 @@ public:
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
+          require_tool_call(output.require_tool_call),
           split_reasoning(starts_in_reasoning && !output.raw),
           parse_tools(!output.raw && tool_call_output_ != nullptr),
-          tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
+          tool_call_output(output.raw ? nullptr : tool_call_output_,
                            output.tool_name_max_length) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
+        }
+        if (output.require_tool_call) {
+            if (!parse_tools || tool_call_output_->tools.empty())
+                throw std::invalid_argument("required tool choice needs declared tools");
+            for (const auto& tool : tool_call_output_->tools) {
+                tool_headers.push_back(tokenizer->encode("<tool_call>\n<function=" + tool.name + ">\n"));
+            }
         }
         state.in_reasoning        = split_reasoning;
         semantic.budget           = thinking.budget;
@@ -331,8 +339,12 @@ public:
     StopPolicy policy;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     bool preserve_special = false;
+    bool require_tool_call = false;
     bool split_reasoning  = false;
     bool parse_tools      = false;
+    std::vector<std::vector<TokenId>> tool_headers;
+    std::size_t header_position = 0;
+    std::optional<TokenId> preview_header_token;
     DecoderState state;
     DecoderState preview_state;
     SemanticThinkingState semantic;
@@ -381,6 +393,17 @@ OutputSession::OutputSession(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output))) {}
 
+TokenFilter OutputSession::next_token_filter() const {
+    if (!impl_ || impl_->tool_headers.empty()) return {};
+    if (impl_->state.in_reasoning) return {impl_->policy.token_ids, true};
+    TokenFilter filter;
+    for (const auto& header : impl_->tool_headers)
+        filter.ids.push_back(header.at(impl_->header_position));
+    std::sort(filter.ids.begin(), filter.ids.end());
+    filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
+    return filter;
+}
+
 OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
                                                      std::uint32_t total_budget_remaining,
                                                      FinishReason limit_reason) {
@@ -401,6 +424,10 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 
+    if (!impl_->tool_headers.empty() && !impl_->state.in_reasoning) {
+        if (tokens.size() != 1) throw std::logic_error("tool header requires a single target token");
+        impl_->preview_header_token = tokens.front();
+    }
     impl_->preview_state            = impl_->state;
     impl_->preview_semantic         = impl_->semantic;
     impl_->preview_output.clear();
@@ -581,6 +608,14 @@ OutputDecision OutputSession::preview_terminal(FinishReason reason) {
 
 PublishedOutput OutputSession::commit_preview() {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
+    if (impl_->preview_header_token) {
+        const auto token = *impl_->preview_header_token;
+        const auto pos = impl_->header_position++;
+        std::erase_if(impl_->tool_headers, [=](const auto& header) { return header.at(pos) != token; });
+        if (impl_->tool_headers.empty()) throw std::logic_error("sample violated required tool header");
+        if (impl_->tool_headers.front().size() == impl_->header_position) impl_->tool_headers.clear();
+        impl_->preview_header_token.reset();
+    }
     using std::swap;
     swap(impl_->state, impl_->preview_state);
     swap(impl_->semantic, impl_->preview_semantic);
@@ -597,7 +632,7 @@ PublishedOutput OutputSession::commit_preview() {
         ToolCallOutputDecoder::Terminal terminal = impl_->tool_call_output.finish();
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         impl_->tool_call_parse                       = terminal.diagnostics;
-        if (!terminal.content.empty()) {
+        if (!terminal.content.empty() && !impl_->require_tool_call) {
             OutputDelta* content = nullptr;
             for (OutputDelta& delta : output) {
                 if (delta.channel == OutputChannel::Content) { content = &delta; }

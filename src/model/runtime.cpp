@@ -150,7 +150,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
-            weights_.build_draft_head(vocab, stream_, &sf);
+            weights_.build_draft_head(vocab, stream_, sf);
             if (has_dflash && options_.tp_size == 1) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
@@ -754,7 +754,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
         } else {
             kernels::sample(w.logits, 1, dims::kVocab, &d_sc->cfg, w.positions + (T - 1),
                             kernels::kSamplePurposePrefill, &d_sc->token_out, w.sample_ws,
-                            w.sample_ws_bytes, stream_);
+                            w.sample_ws_bytes, stream_, false);
         }
         CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
@@ -919,7 +919,7 @@ void ModelRuntime::prefill_packed_batch(
             kernels::sample(w.logits + std::size_t(i) * dims::kVocab, 1, dims::kVocab,
                             &d_bs->cfgs[i], &d_bs->last_positions[i],
                             kernels::kSamplePurposePrefill, &d_bs->tokens_out[i], w.sample_ws,
-                            w.sample_ws_bytes, stream_);
+                            w.sample_ws_bytes, stream_, false);
         }
     }
 

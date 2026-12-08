@@ -59,6 +59,69 @@ void test_verify_penalty_order() {
     }
 }
 
+void test_filtered_penalty_logits() {
+    // IDs 0..27 outrank the allowed tokens before masking. Exercise both TP offsets
+    // and prompt membership independent of generated multiplicity.
+    constexpr int offset = 32, width = 32, k = 4;
+    float logits[width];
+    std::fill_n(logits, width, 100.0f);
+    logits[28] = 8; logits[29] = -2; logits[30] = 6; logits[31] = 1;
+    int counts[2 * width]{};
+    counts[offset + 28] = kPromptSeen;
+    counts[offset + 29] = kPromptSeen + 2;
+    counts[offset + 30] = 1;
+    SamplingConfig cfg{};
+    cfg.repetition_penalty = 2;
+    cfg.frequency_penalty = 0.5f;
+    cfg.presence_penalty = 1;
+    DeviceBuffer xs(sizeof(logits)), cs(sizeof(cfg)), hist(sizeof(counts)), ys(k * sizeof(LocalTopKEntry));
+    xs.copy_from_host(logits, sizeof(logits));
+    hist.copy_from_host(counts, sizeof(counts));
+    cfg.token_counts = static_cast<int*>(hist.p);
+    cfg.target_filter.size = k;
+    for (int i = 0; i < k; ++i) cfg.target_filter.ids_inline[i] = offset + 28 + i;
+    cs.copy_from_host(&cfg, sizeof(cfg));
+    head_local_topk(static_cast<float*>(xs.p), 1, width, offset, k,
+                    static_cast<SamplingConfig*>(cs.p), nullptr, static_cast<LocalTopKEntry*>(ys.p), nullptr);
+    LocalTopKEntry got[k];
+    ys.copy_to_host(got, sizeof(got));
+    const int ids[k]{60, 62, 63, 61};
+    const float expected[k]{4, 1.5f, 1, -6};
+    for (int i = 0; i < k; ++i)
+        require(got[i].token_id == ids[i] && got[i].logit == expected[i], "masked logit with repetition");
+}
+
+void test_replay_sample() {
+    constexpr int vocab = 512, rows = 3;
+    std::vector<float> logits(std::size_t(rows) * dims::kVocab);
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < vocab; ++j) logits[std::size_t(i) * dims::kVocab + j] = 0.02f * ((i + j) % 17);
+    SamplingConfig cfg{};
+    cfg.temperature = 0.9f; cfg.top_p = 0.8f; cfg.replay_seed = true;
+    const int pos[rows]{41, 42, 43};
+    DeviceBuffer xs(logits.size() * sizeof(float)), cs(sizeof(cfg)), ps(sizeof(pos));
+    DeviceBuffer ws(sampling_workspace_bytes(vocab, rows)), ys(sizeof(pos)), ref(sizeof(pos));
+    DeviceBuffer vs(speculative_accept_workspace_bytes(vocab, rows - 1)), ints(5 * sizeof(int));
+    xs.copy_from_host(logits.data(), xs.bytes);
+    ps.copy_from_host(pos, sizeof(pos));
+    auto* fields = static_cast<int*>(ints.p);
+    for (int seed = 0; seed < 16; ++seed) {
+        cfg.seed = seed;
+        cs.copy_from_host(&cfg, sizeof(cfg));
+        sample(static_cast<float*>(xs.p), rows, vocab, static_cast<SamplingConfig*>(cs.p),
+               static_cast<int*>(ps.p), kSamplePurposeDecode, static_cast<int*>(ref.p), ws.p, ws.bytes, nullptr);
+        int expected[rows], actual[rows];
+        ref.copy_to_host(expected, sizeof(expected));
+        const int setup[4]{41, 2, 0, 0};
+        ints.copy_from_host(setup, sizeof(setup));
+        speculative_accept(nullptr, static_cast<float*>(xs.p), static_cast<int*>(ref.p), fields + 1,
+                           2, vocab, static_cast<SamplingConfig*>(cs.p), fields, fields + 2,
+                           static_cast<int*>(ys.p), fields + 3, fields + 4, vs.p, vs.bytes, nullptr);
+        ys.copy_to_host(actual, sizeof(actual));
+        require(std::equal(actual, actual + rows, expected), "seeded verification changed target draws");
+    }
+}
+
 void test_ngram_hashing() {
     io::PleParams p{};
     p.multipliers[0] = 1000003LL;
@@ -418,6 +481,8 @@ int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_verify_penalty_order();
+    test_filtered_penalty_logits();
+    test_replay_sample();
     test_ple_dequant();
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();

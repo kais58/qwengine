@@ -23,6 +23,7 @@
 #include "model/step_graph.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/tool_call_parser.h"
 #include "text/prompt_lookup.h"
 
 #include <cuda_runtime.h>
@@ -123,7 +124,7 @@ void apply_draft_shape(kernels::SamplingConfig& sampling) {
             const std::size_t slash = item.find('/');
             const float scale       = std::stof(item.substr(0, slash));
             const float cut = slash == std::string::npos ? 1.0f : std::stof(item.substr(slash + 1));
-            if (!(scale > 0.0f) || !(cut > 0.0f) || cut > 1.0f) {
+            if (!std::isfinite(scale) || !(scale > 0.0f) || !(cut > 0.0f) || cut > 1.0f) {
                 throw std::invalid_argument("QWENGINE_DRAFT_SHAPE: bad entry '" + item + "'");
             }
             out.emplace_back(scale, cut);
@@ -140,6 +141,21 @@ void apply_draft_shape(kernels::SamplingConfig& sampling) {
     }
 }
 
+kernels::SamplingTokenFilter upload_token_filter(const TokenFilter& filter, DeviceBuffer& storage) {
+    kernels::SamplingTokenFilter f;
+    f.size = static_cast<int>(filter.ids.size());
+    f.exclude = filter.exclude;
+    if (filter.ids.size() <= std::size(f.ids_inline)) {
+        std::copy(filter.ids.begin(), filter.ids.end(), f.ids_inline);
+    } else {
+        const auto bytes = filter.ids.size() * sizeof(TokenId);
+        if (storage.bytes < bytes) storage = DeviceBuffer(bytes);
+        storage.copy_from_host(filter.ids.data(), bytes);
+        f.ids_device = static_cast<const int*>(storage.p);
+    }
+    return f;
+}
+
 kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp) {
     kernels::SamplingConfig sampling;
     sampling.temperature       = sp.temperature;
@@ -148,6 +164,8 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp)
     sampling.min_p             = sp.min_p;
     sampling.presence_penalty  = sp.presence_penalty;
     sampling.frequency_penalty = sp.frequency_penalty;
+    sampling.repetition_penalty = sp.repetition_penalty;
+    sampling.replay_seed = sp.replay_seed;
     sampling.seed              = sp.seed;
     apply_draft_shape(sampling);
     return sampling;
@@ -537,6 +555,7 @@ private:
     std::unique_ptr<model::BatchStepRunner> batch_runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
+    std::vector<DeviceBuffer> token_filter_storage_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
     RuntimeStats local_;
@@ -701,6 +720,7 @@ void Engine::Impl::start_runtime() {
 
     std::uint32_t snapshot_slots = options.snapshots;
     if (multi_mode) {
+        token_filter_storage_.resize(rt_->state().max_running());
         batch_runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options.use_cuda_graph);
         if (options.use_cuda_graph) {
             const char* wb_env = std::getenv("QWENGINE_WARMUP_BATCH_GRAPHS");
@@ -912,7 +932,8 @@ double Engine::Impl::execute_step_plan(
         }
 
         kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
-        sc.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.penalty_history, s);
+        sc.target_filter = upload_token_filter(pf.token_filter, token_filter_storage_.at(pf.active_slot));
+        sc.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
         std::int32_t sampled_first       = 0;
         std::function<void(std::int32_t)> on_chunk_first;
         if (pf.is_final_chunk && on_first_token) {
@@ -984,7 +1005,8 @@ double Engine::Impl::execute_step_plan(
             pr.history       = io::NgramHistory{pf.history_prev1, pf.history_prev2};
             pr.history_out   = &batch_runner_->slot_history(pf.active_slot);
             pr.sampling      = to_sampling_config(pf.sampling);
-            pr.sampling.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.penalty_history, s);
+            pr.sampling.target_filter = upload_token_filter(pf.token_filter, token_filter_storage_.at(pf.active_slot));
+            pr.sampling.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
             pr.cold_start    = cold_start;
@@ -1062,6 +1084,7 @@ double Engine::Impl::execute_step_plan(
             bde.spec_width    = e.spec_width;
             bde.enable_dflash = e.enable_dflash;
             bde.sampling      = to_sampling_config(e.sampling);
+            bde.sampling.target_filter = upload_token_filter(e.token_filter, token_filter_storage_.at(e.active_slot));
             bde.seq_step      = e.seq_step;
             bde.rope_delta    = e.rope_delta;
             entries.push_back(bde);
@@ -1561,19 +1584,20 @@ void Engine::Impl::run_batched_rank0() {
                 pending_extra_ops.clear();
             }
 
-            auto forced_token = [&](std::uint64_t id) -> TokenId {
-                const auto& ctx = active_requests.at(id);
-                return ctx.control_tokens_full.empty() ? -1 : ctx.control_tokens_full.at(ctx.control_cursor);
+            auto constrain = [&](auto& entry) {
+                const auto& ctx = active_requests.at(entry.request_id);
+                if (!ctx.control_tokens_full.empty())
+                    entry.forced_token = ctx.control_tokens_full.at(ctx.control_cursor);
+                else
+                    entry.token_filter = ctx.session.next_token_filter();
             };
-            if (plan.kind == cache::StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk) {
-                plan.prefill.forced_token = forced_token(plan.prefill.request_id);
-            }
-            for (auto& pf : plan.prefill_batch) {
-                if (pf.is_final_chunk) pf.forced_token = forced_token(pf.request_id);
-            }
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk)
+                constrain(plan.prefill);
+            for (auto& pf : plan.prefill_batch)
+                if (pf.is_final_chunk) constrain(pf);
             for (auto& entry : plan.decode_entries) {
-                entry.forced_token = forced_token(entry.request_id);
-                if (entry.forced_token >= 0) entry.spec_width = 1;
+                constrain(entry);
+                if (entry.forced_token >= 0 || !entry.token_filter.ids.empty()) entry.spec_width = 1;
             }
             if (comm != nullptr) {
                 send_control_frame(comm, plan.serialize());
@@ -2056,16 +2080,10 @@ void Engine::Impl::process(RequestState& rq) {
         throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what());
     }
 
-    kernels::SamplingConfig sampling;
-    sampling.temperature       = rq.sampling.temperature;
-    sampling.top_k             = rq.sampling.top_k;
-    sampling.top_p             = rq.sampling.top_p;
-    sampling.min_p             = rq.sampling.min_p;
-    sampling.presence_penalty  = rq.sampling.presence_penalty;
-    sampling.frequency_penalty = rq.sampling.frequency_penalty;
-    sampling.seed              = rq.sampling.seed;
-    apply_draft_shape(sampling);
-    runner_->set_sampling(sampling);
+    kernels::SamplingConfig sampling = to_sampling_config(rq.sampling);
+    DeviceBuffer filter_storage;
+    sampling.target_filter = upload_token_filter(session.next_token_filter(), filter_storage);
+    runner_->set_sampling(sampling, prompt);
 
     // Session reuse.
     std::int32_t reused = 0;
@@ -2241,15 +2259,21 @@ void Engine::Impl::process(RequestState& rq) {
             timed.width = 0;
         };
         while (!decision.finished()) {
+            if (sampling.target_filter.size) {
+                sampling.target_filter = upload_token_filter(session.next_token_filter(), filter_storage);
+                runner_->update_sampling(sampling);
+            }
             if (decision.continuation == text::ContinuationAction::ApplyTargetControl) {
                 record_timed();
                 const auto control_span = session.pending_control_tokens();
                 const std::vector<TokenId> control(control_span.begin(), control_span.end());
                 std::vector<TokenId> forced{anchor};
                 forced.insert(forced.end(), control.begin(), control.end() - 1);
-                for (const TokenId token : forced) {
+                for (std::size_t i = 0; i < forced.size(); ++i) {
                     if (rt_->position() + 1 > capacity) break;
-                    const model::StepResult r = runner_->step(token, {});
+                    sampling.target_filter = upload_token_filter({{control[i]}, false}, filter_storage);
+                    runner_->update_sampling(sampling);
+                    const model::StepResult r = runner_->step(forced[i], {});
                     ++local_.decode_steps;
                     controller_->record_step(1, r.seconds, 0.0);
                 }
@@ -2259,6 +2283,8 @@ void Engine::Impl::process(RequestState& rq) {
                 publish(session.commit_preview());
                 generated.insert(generated.end(), control.begin(), control.end());
                 push_timing();
+                sampling.target_filter = upload_token_filter(session.next_token_filter(), filter_storage);
+                runner_->update_sampling(sampling);
                 anchor        = control.back();
                 mtp_available = 0;
                 continue;
@@ -2276,7 +2302,7 @@ void Engine::Impl::process(RequestState& rq) {
                 publish(session.commit_preview());
                 break;
             }
-            const int kmax = std::max(
+            const int kmax = sampling.target_filter.size ? 0 : std::max(
                 0, std::min({kMaxLookupDrafts, static_cast<int>(model_remaining) - 1,
                              capacity - pos - 1}));
 
@@ -2499,6 +2525,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                 GenerationObservationOptions observation,
                                 std::chrono::steady_clock::time_point pending_deadline) {
     if (!prompt) throw std::invalid_argument("prepared prompt is empty");
+    if (options.output.require_tool_call &&
+        (options.output.raw || !prompt.impl_->text.tool_call_output ||
+         prompt.impl_->text.tool_call_output->tools.empty())) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "required tool choice needs declared tools");
+    }
     auto state         = std::make_shared<RequestState>();
     state->submitted   = Clock::now();
     state->prompt      = std::move(prompt.impl_->text);
@@ -2519,6 +2550,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     state->sampling = impl_->frontend.resolve_sampling(options.execution.sampling,
                                                        state->summary.starts_in_reasoning, seed);
+    state->sampling.replay_seed |= impl_->options.seed.has_value();
     state->options  = std::move(options);
     prompt.impl_.reset();
 

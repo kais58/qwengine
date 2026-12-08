@@ -18,18 +18,6 @@ namespace {
 constexpr int kLocalTopKThreads = 512;
 constexpr int kLocalTopKWarps   = kLocalTopKThreads / 32;
 
-__host__ __device__ __forceinline__ float head_merged_uniform(std::uint64_t seed,
-                                                              std::uint64_t step_counter,
-                                                              std::int32_t row) {
-    std::uint64_t key = seed;
-    key = sampling_splitmix64(key ^ (step_counter * 0xD1B54A32D192ED03ull));
-    key = sampling_splitmix64(
-        key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(row)) *
-               0x2545F4914F6CDD1Dull));
-    const std::uint32_t bits = static_cast<std::uint32_t>(key >> 40);  // 24 bits in [0, 1)
-    return static_cast<float>(bits) * (1.0f / 16777216.0f);
-}
-
 __device__ __forceinline__ unsigned long long entry_to_key(LocalTopKEntry e) {
     if (e.token_id < 0 || e.token_id == INT_MAX || ::isnan(e.logit)) return 0ull;
     return sampling_sort_key(e.logit, e.token_id);
@@ -50,7 +38,7 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     const SamplingConfig* cfg_ptr = (cfgs == nullptr) ? nullptr : (Batched ? (cfgs + t) : cfgs);
     const float pres              = cfg_ptr != nullptr ? cfg_ptr->presence_penalty : 0.0f;
     const float freq              = cfg_ptr != nullptr ? cfg_ptr->frequency_penalty : 0.0f;
-    const bool penalties          = (pres != 0.0f || freq != 0.0f);
+    const bool penalties          = cfg_ptr && (cfg_ptr->repetition_penalty != 1.0f || pres != 0.0f || freq != 0.0f);
 
     const std::uint32_t* counts_u32 = nullptr;
     const std::int32_t* counts_i32  = nullptr;
@@ -84,13 +72,13 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
                     cnt = counts_u32[global_id];
                 } else if (counts_i32 != nullptr) {
                     const std::int32_t c = counts_i32[global_id];
-                    cnt = c > 0 ? static_cast<std::uint32_t>(c) : 0u;
+                    cnt = static_cast<std::uint32_t>(c);
                 }
                 for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
-                if (cnt > 0u) x -= pres;
-                if (freq != 0.0f) x -= freq * static_cast<float>(cnt);
+                x = apply_token_penalties(x, *cfg_ptr, static_cast<int>(cnt));
             }
-            key = sampling_sort_key(x, global_id);
+            if (!cfg_ptr || target_token_allowed(cfg_ptr->target_filter, global_id))
+                key = sampling_sort_key(x, global_id);
         }
         top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
     }
@@ -172,33 +160,7 @@ __global__ __launch_bounds__(32) void head_sample_from_merged_topk_kernel(
         return;
     }
 
-    const float inv_temp = 1.0f / cfg.temperature;
-    const float max_v    = cand_val[0];
-    float sum            = 0.0f;
-    for (int j = 0; j < n; ++j) {
-        const float e = expf((cand_val[j] - max_v) * inv_temp);
-        prob[j]       = e;
-        sum += e;
-    }
-
-    const float e0           = prob[0];
-    const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-    const bool top_p_active  = (cfg.top_p < 1.0f);
-    const float top_p_target = cfg.top_p * sum;
-    float cum                = 0.0f;
-    int support              = 0;
-    for (int j = 0; j < n; ++j) {
-        if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) break;
-        cum += prob[j];
-        support = j + 1;
-        if (top_p_active && cum >= top_p_target) break;
-    }
-    if (support < 1) support = 1;
-
-    float ssum = 0.0f;
-    for (int j = 0; j < support; ++j) ssum += prob[j];
-    const float inv_s = 1.0f / ssum;
-    for (int j = 0; j < support; ++j) prob[j] *= inv_s;
+    const int support = sampling_support(cfg, cand_val, n, prob);
 
     std::uint64_t row_seed = seed_single;
     std::uint64_t row_step = 0ull;
@@ -209,7 +171,7 @@ __global__ __launch_bounds__(32) void head_sample_from_merged_topk_kernel(
         row_step = step_counters != nullptr ? *step_counters : 0ull;
     }
 
-    const float u = head_merged_uniform(row_seed, row_step, t);
+    const float u = sampling_uniform(row_seed, static_cast<int>(row_step), kSamplePurposePrefill, 0u);
     float acc     = 0.0f;
     int picked_j  = support - 1;
     for (int j = 0; j < support; ++j) {

@@ -63,6 +63,7 @@ struct StepPlan {
         std::uint32_t start_pos = 0;
         std::vector<TokenId> tokens;
         // Generated history needed to rebuild penalty counts on resumed final prefill.
+        std::vector<TokenId> repetition_prompt;
         std::vector<TokenId> penalty_history;
         // Physical KV pages covering [start_pos .. start_pos + tokens.size()).
         std::vector<std::int32_t> kv_pages_for_chunk;
@@ -80,6 +81,7 @@ struct StepPlan {
         bool enable_dflash = false;
         ResolvedSamplingParameters sampling;
         TokenId forced_token = -1;
+        TokenFilter token_filter;
 
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
     };
@@ -97,6 +99,7 @@ struct StepPlan {
         std::uint32_t seq_step = 0;
         std::int32_t rope_delta = 0;
         TokenId forced_token = -1;
+        TokenFilter token_filter;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };

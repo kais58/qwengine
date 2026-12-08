@@ -86,6 +86,7 @@ struct PreparedRequest {
     PromptPreparationStats preparation;
     int prompt_tokens    = 0;
     int image_tokens     = 0;
+    bool require_tool_call = false;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<qwengine::ReasoningEffort> reasoning_effort;

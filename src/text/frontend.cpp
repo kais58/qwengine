@@ -168,6 +168,8 @@ void validate(const ResolvedSamplingParameters& sampling) {
         throw std::invalid_argument("top_p must be in [0,1]");
     if (sampling.min_p < 0.0F || sampling.min_p > 1.0F)
         throw std::invalid_argument("min_p must be in [0,1]");
+    if (!std::isfinite(sampling.repetition_penalty) || sampling.repetition_penalty <= 0.0F)
+        throw std::invalid_argument("repetition_penalty must be finite and positive");
     if (sampling.presence_penalty < -2.0F || sampling.presence_penalty > 2.0F)
         throw std::invalid_argument("presence_penalty must be in [-2,2]");
     if (sampling.frequency_penalty < -2.0F || sampling.frequency_penalty > 2.0F)
@@ -472,6 +474,8 @@ ResolvedSamplingParameters Frontend::resolve_sampling(const SamplingOverrides& o
         .frequency_penalty = overrides.frequency_penalty.value_or(
             explicit_greedy ? 0.0F : preset.frequency_penalty),
         .seed              = overrides.seed.value_or(default_seed),
+        .repetition_penalty = overrides.repetition_penalty.value_or(1.0F),
+        .replay_seed = overrides.seed.has_value(),
     };
     // The sampling kernels have an exact top-20 candidate domain; zero means "the cap".
     if (resolved.top_k == 0) { resolved.top_k = 20; }

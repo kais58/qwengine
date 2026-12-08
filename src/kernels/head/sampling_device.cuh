@@ -120,10 +120,10 @@ __device__ inline int draft_shaped_sample(const float* scores, float temperature
                                           float cut, float u, float* probs) {
     float max_s = scores[0];
     for (int c = 1; c < N; ++c) max_s = fmaxf(max_s, scores[c]);
-    const float inv_t = 1.0f / (temperature * scale);
+    const float temp = temperature * scale;
     float z           = 0.0f;
     for (int c = 0; c < N; ++c) {
-        probs[c] = expf((scores[c] - max_s) * inv_t);
+        probs[c] = scores[c] == max_s ? 1.0f : expf((scores[c] - max_s) / temp);
         z += probs[c];
     }
     for (int c = 0; c < N; ++c) probs[c] /= z;
@@ -182,6 +182,27 @@ __device__ __forceinline__ int sampling_dist_offset(int col, int j) {
     return col * kSamplerCandidateCap + j;
 }
 
+__host__ __device__ inline float apply_token_penalties(float x, const SamplingConfig& cfg, int count) {
+    if (count != 0 && cfg.repetition_penalty != 1.0f) {
+        x = x < 0.0f ? x * cfg.repetition_penalty : x / cfg.repetition_penalty;
+    }
+    const int generated = count & ~kPromptSeen;
+    if (generated > 0) {
+        x -= cfg.frequency_penalty * static_cast<float>(generated);
+        x -= cfg.presence_penalty;
+    }
+    return x;
+}
+
+__device__ __forceinline__ bool target_token_allowed(const SamplingTokenFilter& f, int id) {
+    if (!f.size) return true;
+    const int* ids = f.ids_device ? f.ids_device : f.ids_inline;
+    for (int i = 0; i < f.size; ++i) {
+        if (ids[i] == id) return !f.exclude;
+    }
+    return f.exclude;
+}
+
 // Applies presence/frequency penalties to a raw logit. `overlay`/`overlay_len` carry a
 // round-local count overlay: tokens already committed earlier in the current speculative round
 // but not yet flushed to the global `token_counts`. For speculative verify column `col` the
@@ -192,48 +213,51 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
                                                          const std::int32_t* overlay = nullptr,
                                                          int overlay_len             = 0) {
     float x = raw;
-    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return x; }
+    if (c.repetition_penalty == 1.0f && c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return x; }
     int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
     for (int j = 0; j < overlay_len; ++j) {
         if (overlay[j] == v) { ++cnt; }
     }
-    if (cnt > 0) { x -= c.presence_penalty; }
-    if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
-    return x;
+    return apply_token_penalties(x, c, cnt);
+}
+
+// Thread-local filtering shared by prefill, plain decode and speculative verification.
+__device__ inline int sampling_support(const SamplingConfig& cfg, const float* cand_val,
+                                       int n, float* prob) {
+    const float m = cand_val[0];
+    float sum = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        const float e = __expf((cand_val[j] - m) / cfg.temperature);
+        prob[j]       = e;
+        sum += e;
+    }
+    const float e0           = prob[0];
+    const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
+    const bool top_p_active  = (cfg.top_p < 1.0f);
+    const float top_p_target = cfg.top_p * sum;
+    float cum                = 0.0f;
+    int support              = 0;
+    for (int j = 0; j < n; ++j) {
+        if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
+        cum += prob[j];
+        support = j + 1;
+        if (top_p_active && cum >= top_p_target) { break; }
+    }
+    if (support < 1) { support = 1; }
+    float ssum = 0.0f;
+    for (int j = 0; j < support; ++j) { ssum += prob[j]; }
+    const float inv = 1.0f / ssum;
+    for (int j = 0; j < support; ++j) { prob[j] *= inv; }
+    return support;
 }
 
 // Turns the sorted candidates cand_val[0..n) into the normalized truncated support prob[0..*n).
 __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
                                                   int* cand_idx, float* prob, int* n_support,
                                                   int n) {
-    const int tid = threadIdx.x;
-    if (tid == 0) {
-        const float inv_temp = 1.0f / cfg.temperature;
-        const float m        = cand_val[0] * inv_temp;
-        float sum            = 0.0f;
-        for (int j = 0; j < n; ++j) {
-            const float e = __expf(cand_val[j] * inv_temp - m);
-            prob[j]       = e;
-            sum += e;
-        }
-        const float e0           = prob[0];
-        const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-        const bool top_p_active  = (cfg.top_p < 1.0f);
-        const float top_p_target = cfg.top_p * sum;
-        float cum                = 0.0f;
-        int support              = 0;
-        for (int j = 0; j < n; ++j) {
-            if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
-            cum += prob[j];
-            support = j + 1;
-            if (top_p_active && cum >= top_p_target) { break; }
-        }
-        if (support < 1) { support = 1; }
-        float ssum = 0.0f;
-        for (int j = 0; j < support; ++j) { ssum += prob[j]; }
-        const float inv = 1.0f / ssum;
-        for (int j = 0; j < support; ++j) { prob[j] *= inv; }
-        *n_support = support;
+    if (threadIdx.x == 0) {
+        while (n > 1 && cand_idx[n - 1] < 0) --n;
+        *n_support = sampling_support(cfg, cand_val, n, prob);
     }
     __syncthreads();
 }

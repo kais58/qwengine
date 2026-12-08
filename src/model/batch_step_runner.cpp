@@ -78,7 +78,7 @@ BatchDevLayout build_dev_layout(int32_t max_running, int32_t max_pages_per_seq) 
 }
 
 bool has_penalties(const k::SamplingConfig& cfg) noexcept {
-    return cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    return cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
 }
 
 }  // namespace
@@ -208,10 +208,12 @@ void BatchStepRunner::reset_slot(int32_t active_slot, const io::NgramHistory& hi
     slot_ple_history_[std::size_t(active_slot)] = history;
 }
 
-int32_t* BatchStepRunner::restore_penalties(int32_t slot, std::span<const int32_t> history,
+int32_t* BatchStepRunner::restore_penalties(int32_t slot, std::span<const int32_t> prompt,
+                                           std::span<const int32_t> history,
                                             cudaStream_t stream) {
-    if (history.empty()) return nullptr;
+    if (prompt.empty() && history.empty()) return nullptr;
     std::vector<int32_t> counts(dims::kVocab);
+    for (auto tok : prompt) counts.at(static_cast<std::size_t>(tok)) = k::kPromptSeen;
     for (auto tok : history) ++counts.at(static_cast<std::size_t>(tok));
     auto* dest = slot_token_counts_dev_ + std::size_t(slot) * dims::kVocab;
     CUDA_CHECK(cudaMemcpyAsync(dest, counts.data(), counts.size() * sizeof(int32_t),

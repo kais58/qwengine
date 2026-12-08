@@ -2,6 +2,9 @@
 // session), speculation controller widths, and CLI option parsing.
 #include "engine/speculation.h"
 #include "qwengine/types.h"
+#include "serve/openai_chat.h"
+#include "serve/translate.h"
+#include <algorithm>
 #include "serve/cli_common.h"
 #include "text/frontend.h"
 #include "text/image_processor.h"
@@ -47,6 +50,37 @@ void test_reasoning_effort_and_cli() {
     require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
             "parsed EngineOptions");
     std::cout << "  reasoning_effort & cli_common ok\n";
+}
+
+void test_tool_and_sampling_request() {
+    using namespace serve;
+    RequestJson body = RequestJson::parse(R"({"model":"test","messages":[{"role":"user","content":"reserve"}],
+        "tools":[{"type":"function","function":{"name":"query_inventory"}},
+                 {"type":"function","function":{"name":"reserve_inventory"}}],
+        "tool_choice":"required","repetition_penalty":1.25,"seed":0})");
+    const auto parse = [&] { return parse_chat_completion_request(body, {}).generation; };
+    const auto lower = [&](const auto& req) { return to_request_options(req, {}, {}); };
+    auto req = parse();
+    require(lower(req).output.require_tool_call && req.tools.size() == 2, "required tool set");
+    require(lower(req).execution.sampling.repetition_penalty == 1.25F &&
+            lower(req).execution.sampling.seed == 0, "wire sampling overrides");
+    body["tool_choice"] = RequestJson::parse(R"({"type":"function","function":{"name":"reserve_inventory"}})");
+    req = parse();
+    require(lower(req).output.require_tool_call && req.tools.size() == 1 &&
+            req.tools.front().name == "reserve_inventory", "named tool choice");
+    body["tool_choice"] = "auto";
+    require(!lower(parse()).output.require_tool_call, "auto permits normal text");
+    body["repetition_penalty"] = 0;
+    try {
+        (void)lower(parse());
+        require(false, "zero repetition penalty accepted");
+    } catch (const ApiException& e) { require(e.error().param == "repetition_penalty", "penalty error"); }
+    body["tool_choice"] = "required";
+    body["tools"] = RequestJson::array();
+    try {
+        (void)parse();
+        require(false, "empty required tool set accepted");
+    } catch (const ApiException& e) { require(e.error().param == "tool_choice", "tool choice error"); }
 }
 
 void test_image_input() {
@@ -131,6 +165,50 @@ void test_qwen4_frontend_if_present() {
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
     require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
 
+    in_tool.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"get_wind","parameters":{"type":"object"}}})");
+    for (auto effort : {ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::None}) {
+        in_tool.options.reasoning_effort = effort;
+        auto prepared = fe.prepare(in_tool);
+        auto required = fe.make_output_session(prepared, {}, {.require_tool_call = true}, {});
+        if (effort != ReasoningEffort::None) {
+            require(required.next_token_filter().exclude, "reasoning excludes EOS before tool");
+            const auto thinking = fe.tokenize_text("Consider both functions.</think>");
+            (void)required.preview_model(thinking, 128, FinishReason::OutputLimit);
+            const auto output = required.commit_preview();
+            require(!output.empty() && output.begin()->channel == OutputChannel::Reasoning,
+                    "required tool preserved thinking");
+        }
+        bool branch = false;
+        for (auto tok : fe.tokenize_text("<tool_call>\n<function=get_wind>\n")) {
+            const auto filter = required.next_token_filter();
+            require(!filter.exclude && std::find(filter.ids.begin(), filter.ids.end(), tok) != filter.ids.end(),
+                    "declared tool header token must remain available");
+            branch |= filter.ids.size() > 1;
+            (void)required.preview_model({&tok, 1}, 128, FinishReason::OutputLimit);
+            for (const auto& delta : required.commit_preview())
+                require(delta.text.empty(), "tool header leaked to content stream");
+        }
+        require(branch && required.next_token_filter().ids.empty(), "branch selected by model");
+        const auto tail = fe.tokenize_text("</function>\n</tool_call><|im_end|>");
+        (void)required.preview_model(tail, 128, FinishReason::OutputLimit);
+        (void)required.commit_preview();
+        const auto result = required.take_tool_calls();
+        require(result.size() == 1 && result.front().name == "get_wind", "structured terminal call");
+    }
+    PromptInput history;
+    history.messages.push_back({ChatRole::User, "First turn"});
+    ChatMessage answer{ChatRole::Assistant, "First answer"};
+    answer.reasoning_content = "unique_reasoning_marker";
+    history.messages.push_back(answer);
+    history.messages.push_back({ChatRole::User, "Second turn"});
+    history.options.preserve_thinking = true;
+    require(fe.prepare(history).rendered.find("unique_reasoning_marker") != std::string::npos,
+            "preserve_thinking must retain assistant reasoning across user turns");
+    history.options.preserve_thinking = false;
+    require(fe.prepare(history).rendered.find("unique_reasoning_marker") == std::string::npos,
+            "preserve_thinking=false must omit earlier reasoning");
+
     // 4. Explicit temperature=0 clears default non-thinking presence_penalty unless explicitly set.
     {
         SamplingOverrides ov_def{};
@@ -158,6 +236,7 @@ int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_tool_and_sampling_request();
     test_image_input();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";

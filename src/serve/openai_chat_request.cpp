@@ -224,21 +224,6 @@ void validate_constrained_decoding_extensions(const Json& body) {
 }
 
 void validate_compatibility_hints(const Json& body) {
-    // vLLM exposes repetition_penalty, but qwengine's Engine intentionally has no such sampler.
-    // The neutral value is accepted so common client defaults remain harmless.
-    if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {
-        if (!body.at("repetition_penalty").is_number()) {
-            bad_request("repetition_penalty must be a number", "repetition_penalty");
-        }
-        const double value = body.at("repetition_penalty").get<double>();
-        if (!std::isfinite(value) || value != 1.0) {
-            bad_request(
-                "a non-neutral repetition_penalty requires a sampler transform that qwengine does "
-                "not provide; only repetition_penalty=1 is accepted",
-                "repetition_penalty", "repetition_penalty_not_supported");
-        }
-    }
-
     // vLLM/SGLang expose processor-specific kwargs. They cannot be honored by qwengine's fixed
     // Vision frontend, so only omitted/null-valued overrides are semantically neutral.
     if (body.contains("mm_processor_kwargs") && !body.at("mm_processor_kwargs").is_null()) {
@@ -646,7 +631,7 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         return std::find(allowed_names.begin(), allowed_names.end(), tool.name) ==
                allowed_names.end();
     });
-    output.tool_choice.mode = ToolChoiceMode::Auto;
+    output.tool_choice.mode = mode == "required" ? ToolChoiceMode::Required : ToolChoiceMode::Auto;
 }
 
 void parse_tool_choice(const Json& body, GenerationRequest& output) {
@@ -654,7 +639,9 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
     const Json& choice = body.at("tool_choice");
     if (choice.is_string()) {
         const std::string value = choice.get<std::string>();
-        if (value == "auto" || value == "required") {
+        if (value == "required") {
+            output.tool_choice.mode = ToolChoiceMode::Required;
+        } else if (value == "auto") {
             output.tool_choice.mode = ToolChoiceMode::Auto;
         } else if (value == "none") {
             output.tool_choice.mode = ToolChoiceMode::None;
@@ -684,7 +671,7 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
             }
             std::erase_if(output.tools,
                           [&](const ToolDefinition& tool) { return tool.name != name; });
-            output.tool_choice.mode = ToolChoiceMode::Auto;
+            output.tool_choice.mode = ToolChoiceMode::Required;
         } else if (type == "custom") {
             bad_request(
                 "custom tool_choice requires custom tool output, which qwengine does not provide",
@@ -694,6 +681,9 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
         }
     } else {
         bad_request("tool_choice must be a string or object", "tool_choice");
+    }
+    if (output.tool_choice.mode == ToolChoiceMode::Required && output.tools.empty()) {
+        bad_request("required tool choice needs at least one allowed function", "tool_choice");
     }
 }
 
@@ -736,6 +726,7 @@ void parse_sampling(const Json& body, GenerationRequest& output) {
     SamplingParams& sampling   = output.sampling;
     sampling.temperature       = get_number(body, "temperature");
     sampling.top_p             = get_number(body, "top_p");
+    sampling.repetition_penalty = get_number(body, "repetition_penalty");
     sampling.presence_penalty  = get_number(body, "presence_penalty");
     sampling.frequency_penalty = get_number(body, "frequency_penalty");
     sampling.seed              = get_seed(body);
