@@ -70,7 +70,8 @@ int32_t aux_stream_max_tokens() noexcept {
 
 }  // namespace
 
-Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
+Forward::Forward(const ForwardContext& ctx) : Forward() {
+    ctx_ = ctx;
     if (!ctx_.weights || !ctx_.state || !ctx_.ws || !ctx_.cublas) {
         throw std::invalid_argument("Forward: weights, state, workspace and cublas are required");
     }

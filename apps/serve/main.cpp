@@ -94,7 +94,13 @@ int main(int argc, char** argv) {
 
         std::jthread monitor([&](std::stop_token stop) {
             while (!stop.stop_requested()) {
-                if (g_stop_requested.load(std::memory_order_relaxed) || !service.is_available()) {
+                if (g_stop_requested.load(std::memory_order_relaxed)) {
+                    server.stop();
+                    return;
+                }
+                if (!service.is_available()) {
+                    // Give probes a bounded window to observe 503 before the supervisor restarts us.
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
                     server.stop();
                     return;
                 }

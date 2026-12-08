@@ -239,6 +239,7 @@ public:
     [[nodiscard]] std::string summary() const;
 
 private:
+    ModelRuntime() = default;  // Own partial CUDA setup through the destructor if initialization throws.
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks, const VisionPrefillInput* vision);
 

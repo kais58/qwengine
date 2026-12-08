@@ -89,6 +89,8 @@ public:
     // Out-of-band TCP control plane.
     void send_control(const void* data, std::size_t bytes);
     void recv_control(void* data, std::size_t bytes);
+    void tick_idle_heartbeat();
+    void reply_idle_heartbeat();
     void barrier();
 
     // Thread-safe wakeup for a peer blocked in recv_control() during SIGTERM shutdown.

@@ -482,9 +482,9 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
     if (config_.max_pending <= 0) {
         throw std::invalid_argument("Scheduler: max_pending must be positive");
     }
-    if (config_.prefill_chunk_size <= 0 || (config_.prefill_chunk_size % kPageSize) != 0) {
+    if (config_.prefill_chunk_size <= 0 || (config_.prefill_chunk_size % dims::kMaxStepTokens) != 0) {
         throw std::invalid_argument(
-            "Scheduler: prefill_chunk_size must be a positive multiple of kPageSize (64)");
+            "Scheduler: prefill_chunk_size must be a positive multiple of the model step width");
     }
     if (config_.checkpoint_interval <= 0 || (config_.checkpoint_interval % kPageSize) != 0) {
         throw std::invalid_argument(
@@ -543,18 +543,22 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     return id;
 }
 
+void Scheduler::release_waiting_request(std::deque<PendingRequest>::iterator it, FinishReason reason) {
+    CompletedRequestInfo info;
+    info.request_id = it->request_id;
+    info.finish_reason = reason;
+    info.prompt_tokens = it->original_prompt_tokens;
+    info.matched_prefix_tokens = it->initial_matched_tokens;
+    info.generated_tokens = std::move(it->generated_tokens);
+    completed_.push_back(std::move(info));
+    waiting_.erase(it);
+}
+
 bool Scheduler::cancel_request(std::uint64_t request_id) {
     // Immediate removal if still waiting.
     for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
         if (it->request_id == request_id) {
-            CompletedRequestInfo info;
-            info.request_id = it->request_id;
-            info.finish_reason = FinishReason::Cancelled;
-            info.prompt_tokens = it->original_prompt_tokens;
-            info.matched_prefix_tokens = it->initial_matched_tokens;
-            info.generated_tokens = std::move(it->generated_tokens);
-            completed_.push_back(std::move(info));
-            waiting_.erase(it);
+            release_waiting_request(it, FinishReason::Cancelled);
             ++metrics_.cancelled_requests;
             return true;
         }
@@ -668,6 +672,12 @@ void Scheduler::admit_waiting() {
         if (kv_alloc_.free_pages() < required_free) {
             if (match.locked_node_id != kInvalidNodeId) {
                 radix_.unlock_path(match.locked_node_id);
+            }
+            if (running_.empty()) {
+                // Eviction exhausted the available pages and no running owner can release more.
+                release_waiting_request(waiting_.begin(), FinishReason::ContextCapacity);
+                ++metrics_.context_capacity_aborts;
+                continue;
             }
             break;
         }

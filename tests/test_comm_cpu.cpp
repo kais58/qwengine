@@ -3,6 +3,7 @@
 // alignment invariants, TopKPair merge oracle, and world_size == 1 RdmaTransport lifecycle.
 
 #include "comm/comm_protocol.h"
+#include "comm/idle_heartbeat.h"
 #include "comm/rdma_transport.h"
 #include "comm/tp_config.h"
 
@@ -15,6 +16,8 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -36,6 +39,34 @@ void require_throws(Fn&& fn, const char* msg) {
     }
     std::cerr << "FAIL (expected exception): " << msg << "\n";
     std::exit(1);
+}
+
+void test_idle_heartbeat() {
+    int pair[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "heartbeat socket pair");
+    const auto now = IdleHeartbeat::Clock::now();
+    IdleHeartbeat heartbeat;
+    auto read_ping = [&] {
+        std::uint64_t frame_length = 1;
+        require(::recv(pair[1], &frame_length, sizeof(frame_length), MSG_DONTWAIT) ==
+                    sizeof(frame_length) && frame_length == 0, "empty heartbeat frame");
+    };
+    heartbeat.tick(pair[0], now);
+    read_ping();
+    heartbeat.tick(pair[0], now + IdleHeartbeat::interval);
+    char extra;
+    require(::recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN,
+            "only one ping outstanding");
+    IdleHeartbeat::reply(pair[1]);
+    // Busy inference can postpone the next tick indefinitely. Consume the queued ACK first.
+    const auto after_work = now + std::chrono::hours(1);
+    heartbeat.tick(pair[0], after_work);
+    read_ping();
+    require_throws([&] { heartbeat.tick(pair[0], after_work + IdleHeartbeat::timeout); },
+                   "unresponsive rank 1");
+    ::close(pair[1]);
+    require_throws([&] { heartbeat.tick(pair[0], after_work); }, "rank 1 disconnected");
+    ::close(pair[0]);
 }
 
 void test_tp_config_defaults_and_validation() {
@@ -446,6 +477,7 @@ int main() {
     test_topk_merge_oracle();
     test_world_size_1_lifecycle();
     test_sub_stripe_protocol();
+    test_idle_heartbeat();
     std::cout << "PASS\n";
     return 0;
 }

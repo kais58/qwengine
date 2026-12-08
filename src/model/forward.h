@@ -200,6 +200,7 @@ public:
     [[nodiscard]] const ForwardContext& context() const noexcept { return ctx_; }
 
 private:
+    Forward() = default;  // Release any acquired events if a later event creation fails.
     void dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,

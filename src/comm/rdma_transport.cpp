@@ -1,4 +1,5 @@
 #include "comm/rdma_transport.h"
+#include "comm/idle_heartbeat.h"
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #if defined(__linux__)
@@ -31,7 +33,7 @@ namespace qwengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 2u;
+constexpr std::uint32_t kHandshakeVersion = 3u;
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
@@ -501,6 +503,7 @@ struct RdmaTransport::Impl {
 
     int peer_fd = -1;
     std::mutex peer_close_mu;
+    IdleHeartbeat idle_heartbeat;
     RailContext rail_a{};
     RailContext rail_b{};
 
@@ -727,6 +730,15 @@ struct RdmaTransport::Impl {
             peer_fd = open_oob_server(config.master_addr, config.master_port);
         } else {
             peer_fd = open_oob_client(config.master_addr, config.master_port);
+        }
+
+        // Bound rank 1's blocking receive if rank 0 disappears without a FIN.
+        const int enabled = 1, idle = 3, interval = 3, probes = 3;
+        if (::setsockopt(peer_fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) < 0 ||
+            ::setsockopt(peer_fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) < 0 ||
+            ::setsockopt(peer_fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) < 0 ||
+            ::setsockopt(peer_fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) < 0) {
+            throw std::system_error(errno, std::generic_category(), "OOB TCP keepalive");
         }
 
         // 4. Exchange RDMA handshake metadata.
@@ -979,6 +991,14 @@ void RdmaTransport::recv_control(void* data, std::size_t bytes) {
 }
 
 void RdmaTransport::barrier() { impl_->oob_barrier(); }
+
+void RdmaTransport::tick_idle_heartbeat() {
+    impl_->idle_heartbeat.tick(impl_->peer_fd, IdleHeartbeat::Clock::now());
+}
+
+void RdmaTransport::reply_idle_heartbeat() {
+    IdleHeartbeat::reply(impl_->peer_fd);
+}
 
 void RdmaTransport::abort_control() noexcept {
     if (!impl_) { return; }

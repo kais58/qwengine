@@ -41,7 +41,8 @@ struct alignas(16) PrefillBatchSampleScratch {
 
 }  // namespace
 
-ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+ModelRuntime::ModelRuntime(const RuntimeOptions& options) : ModelRuntime() {
+    options_ = options;
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
@@ -215,33 +216,30 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             (force_ple_vram == 1) ||
             (force_ple_vram != 0 && free_vram >= ple_total_bytes + (2ULL << 30));
 
+        for (auto& ev : stage_done_) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
         if (load_ple_vram) {
             const auto t_ple         = std::chrono::steady_clock::now();
             ple_vram_                = DeviceBuffer(static_cast<std::size_t>(ple_total_bytes));
             const std::size_t sbytes = static_cast<std::size_t>(ple_store_->shard_bytes());
             PinnedHostBuffer stage[2] = {PinnedHostBuffer(sbytes), PinnedHostBuffer(sbytes)};
-            cudaEvent_t copy_done[2]  = {nullptr, nullptr};
-            CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[0], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[1], cudaEventDisableTiming));
             try {
                 auto* dst_base = static_cast<std::uint8_t*>(ple_vram_.p);
                 for (int s = 0; s < io::kNgramShards; ++s) {
                     const int slot = s & 1;
-                    if (s >= 2) CUDA_CHECK(cudaEventSynchronize(copy_done[slot]));
+                    if (s >= 2) CUDA_CHECK(cudaEventSynchronize(stage_done_[slot]));
                     ple_store_->read_shard(s, stage[slot].data());
                     CUDA_CHECK(cudaMemcpyAsync(dst_base + std::size_t(s) * sbytes,
                                                stage[slot].data(), sbytes, cudaMemcpyHostToDevice,
                                                stream_));
-                    CUDA_CHECK(cudaEventRecord(copy_done[slot], stream_));
+                    CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
                 }
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
             } catch (...) {
-                cudaEventDestroy(copy_done[0]);
-                cudaEventDestroy(copy_done[1]);
+                cudaStreamSynchronize(stream_);  // Complete any upload before unpinning its source.
                 throw;
             }
-            cudaEventDestroy(copy_done[0]);
-            cudaEventDestroy(copy_done[1]);
 
             const io::PleParams& pp        = ple_store_->params();
             ple_device_table_.data         = static_cast<const std::uint8_t*>(ple_vram_.p);
@@ -257,10 +255,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             spdlog::info("loaded PLE table into VRAM ({:.2f} GiB in {:.2f} s)",
                          double(ple_total_bytes) / double(1ULL << 30), ple_secs);
         } else {
-            const std::size_t ple_bytes =
-                std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
-            ple_buf_[0] = MappedHostBuffer(ple_bytes);
-            ple_buf_[1] = MappedHostBuffer(ple_bytes);
+            constexpr std::size_t row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
+            // Buffer 0 is also the mapped input for padded batched decode/verify graphs.
+            ple_buf_[0] = MappedHostBuffer(std::size_t(ws().options.max_tokens) * row_bytes);
+            ple_buf_[1] = MappedHostBuffer(std::size_t(options_.prefill_chunk) * row_bytes);
             ple_store_->start_background_prewarm();
         }
         // Room for tokens[T+1] + positions[T] + mrope_pos[3*(T+1)] + vision_chunk_pos[T].
@@ -268,7 +266,6 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 64);
         for (int i = 0; i < 2; ++i) {
             input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
-            CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
         }
         prefill_sample_dev_ = DeviceBuffer(
             std::max(sizeof(PrefillSampleScratch), sizeof(PrefillBatchSampleScratch)));

@@ -12,6 +12,7 @@
 #include "cache/kv_allocator.h"
 #include "cache/radix_tree.h"
 #include "cache/scheduler.h"
+#include "comm/idle_heartbeat.h"
 #include "comm/rdma_transport.h"
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -735,6 +736,8 @@ void Engine::Impl::start_runtime() {
             }
             batch_runner_->warmup_graph_pairs(pairs);
         }
+        // Start idle deadlines only after both ranks finish loading and graph capture.
+        if (rt_->tp_size() > 1) rt_->comm()->barrier();
         snapshot_slots = static_cast<std::uint32_t>(rt_->state().gdn_ckpt_slots());
     } else {
         runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -1128,12 +1131,6 @@ void Engine::Impl::run_batched_rank0() {
     const std::uint32_t ckpt_interval =
         std::max<std::uint32_t>(cache::kPageSize, (options.checkpoint_interval / cache::kPageSize) *
                                                       cache::kPageSize);
-    const std::uint32_t max_rt_chunk =
-        static_cast<std::uint32_t>(std::max<std::int32_t>(cache::kPageSize, rt_->options().prefill_chunk));
-    const std::uint32_t chunk_size = std::max<std::uint32_t>(
-        cache::kPageSize,
-        (std::min<std::uint32_t>(options.prefill_chunk, max_rt_chunk) / cache::kPageSize) *
-            cache::kPageSize);
 
     cache::RadixTree radix_tree(kv_alloc, gdn_pool,
                                 rt_->state().dflash_tip_slots() > 0 ? &dflash_tips : nullptr,
@@ -1144,7 +1141,7 @@ void Engine::Impl::run_batched_rank0() {
     cache::SchedulerConfig sched_cfg;
     sched_cfg.max_running             = rt_->state().max_running();
     sched_cfg.max_pending             = std::max<int>(1, static_cast<int>(options.max_pending_requests));
-    sched_cfg.prefill_chunk_size      = static_cast<int>(chunk_size);
+    sched_cfg.prefill_chunk_size      = rt_->options().prefill_chunk;
     sched_cfg.checkpoint_interval     = static_cast<int>(ckpt_interval);
     sched_cfg.decode_priority_ratio   = 2;
     sched_cfg.short_prefill_threshold = 256;
@@ -1493,10 +1490,20 @@ void Engine::Impl::run_batched_rank0() {
             drain_completed();
 
             if (scheduler.empty()) {
+                if (active_pool.used_slots() != 0) {
+                    throw std::logic_error("active slots remain after the scheduler drained");
+                }
                 flush_pending_extra_ops();
                 publish_batched_stats(radix_tree, scheduler);
                 std::unique_lock lock(mu);
-                cv.wait(lock, [this] { return stopping || !queue.empty(); });
+                const auto has_work = [this] { return stopping || !queue.empty(); };
+                if (comm) {
+                    while (!cv.wait_for(lock, comm::IdleHeartbeat::interval, has_work)) {
+                        comm->tick_idle_heartbeat();
+                    }
+                } else {
+                    cv.wait(lock, has_work);
+                }
                 if (stopping) break;
                 if (queue.size() < coalesce_cap && (idle_min_coalesce_us > 0 || burst_max_ms > 0)) {
                     const auto t_wake = Clock::now();
@@ -1892,6 +1899,10 @@ void Engine::Impl::run_batched_rank1() {
         }
 
         try {
+            if (frame.empty()) {
+                comm->reply_idle_heartbeat();
+                continue;
+            }
             const auto plan = cache::StepPlan::deserialize(frame);
             if (plan.kind == cache::StepPlan::Kind::Shutdown) {
                 spdlog::info("rank 1 received shutdown plan");

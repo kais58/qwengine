@@ -1423,6 +1423,49 @@ void test_8_packed_short_prefill_batch() {
                  "bit-exact round-trip, vision/long fallback, 0 leaks)\n";
 }
 
+void test_admission_without_reclaimable_pages() {
+    KvBlockAllocator kv(2);
+    ActiveSlotPool active(1);
+    GdnCheckpointPool gdn(4);
+    DFlashTipCache tips(1);
+    RadixTree tree(kv, gdn, &tips, 256);
+    SchedulerConfig cfg;
+    cfg.max_running = 1;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 256;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec spec;
+    spec.prompt_tokens = make_tokens(44, 192);
+    spec.max_new_tokens = 1;
+    const auto large = sched.submit_request(spec);
+    spec.prompt_tokens.resize(32);
+    const auto small = sched.submit_request(spec);
+    const auto plan = sched.next_step();
+    require(plan.kind == StepPlan::Kind::PrefillChunk && plan.prefill.request_id == small,
+            "a request larger than the pool cannot block the next admission");
+    const auto completed = sched.take_completed();
+    require(completed.size() == 1 && completed[0].request_id == large &&
+            completed[0].finish_reason == FinishReason::ContextCapacity, "terminal capacity result");
+    sched.finish_prefill_chunk({small, 90});
+    require(sched.empty() && active.used_slots() == 0, "drained after capacity rejection");
+    sched.validate_invariants();
+    cfg.prefill_chunk_size = 24;
+    Scheduler subpage(cfg, kv, active, gdn, tips, tree);
+    spec.prompt_tokens = make_tokens(45, 80);
+    subpage.submit_request(spec);
+    std::size_t pos = 0;
+    while (!subpage.empty()) {
+        const auto chunk = subpage.next_step();
+        require(chunk.kind == StepPlan::Kind::PrefillChunk && chunk.prefill.start_pos == pos &&
+                !chunk.prefill.tokens.empty() && chunk.prefill.tokens.size() <= 24,
+                "scheduler honors sub-page runtime capacity");
+        pos += chunk.prefill.tokens.size();
+        subpage.finish_prefill_chunk({chunk.prefill.request_id,
+            chunk.prefill.is_final_chunk ? std::optional<TokenId>(90) : std::nullopt});
+    }
+    require(pos == 80, "sub-page chunks cross page boundary");
+    subpage.validate_invariants();
+}
+
 void test_tip_lookup_at_restore() {
     KvBlockAllocator kv(16);
     ActiveSlotPool active(2);
@@ -1475,6 +1518,7 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_tip_lookup_at_restore();
+    test_admission_without_reclaimable_pages();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

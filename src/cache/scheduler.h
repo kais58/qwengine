@@ -306,6 +306,7 @@ private:
                                  std::int32_t* out_tip_slot);
     void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);
+    void release_waiting_request(std::deque<PendingRequest>::iterator it, FinishReason reason);
     [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
     [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
     void erase_from_phase_list(std::uint64_t request_id);

@@ -1,6 +1,7 @@
 find_library(IBVERBS_LIB ibverbs REQUIRED)
 
 add_library(qwengine_comm STATIC
+  idle_heartbeat.cpp
   rdma_transport.cpp
   allreduce_kernels.cu
 )
