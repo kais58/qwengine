@@ -34,6 +34,14 @@ __device__ __forceinline__ uint4 ld_cv_u4(const void* ptr) {
     return v;
 }
 
+__device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
 __device__ __forceinline__ std::uint64_t ld_cv_u64(const void* ptr) {
     unsigned long long v = 0;
     asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
@@ -99,7 +107,9 @@ __device__ __forceinline__ std::uint32_t add_scale_bf16x2_bits(std::uint32_t a,
     return *reinterpret_cast<const std::uint32_t*>(&vr);
 }
 
-__device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer, std::uint64_t seq) {
+__device__ __forceinline__ void wait_for_trailer_ns(const std::uint64_t* trailer,
+                                                    std::uint64_t seq,
+                                                    unsigned sleep_ns) {
     if (ld_acquire_sys_u64(trailer) == seq) return;
     unsigned long long start;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
@@ -110,8 +120,12 @@ __device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer, s
             // No later kernel may consume this slot after an incomplete collective.
             if (now - start >= 60'000'000'000ULL) asm volatile("trap;");
         }
-        __nanosleep(32);
+        __nanosleep(sleep_ns);
     }
+}
+
+__device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer, std::uint64_t seq) {
+    wait_for_trailer_ns(trailer, seq, 32u);
 }
 
 template <bool SmallBf16 = false>
@@ -248,6 +262,8 @@ __global__ void tp2_signal_stripes_kernel(DeviceCommHandle handle,
     const std::uint32_t flags =
         (split.use_dual_rail ? kRingFlagDualRail : 0u) | kRingFlagSubStripe;
 
+    // Flush all prior GPU TX-buffer writes to system coherence domain once before ringing proxy.
+    __threadfence_system();
     for (std::uint32_t i = 0; i < num_stripes; ++i) {
         const std::uint64_t seq = base_seq + 1ull + static_cast<std::uint64_t>(i);
         RingCmd* cmd            = &handle.d_ring[ring_index(seq)];
@@ -257,7 +273,38 @@ __global__ void tp2_signal_stripes_kernel(DeviceCommHandle handle,
         cmd->byte_offset        = i * stripe_bytes;
         cmd->trailer_slot       = trailer_slot_base + i;
 
-        __threadfence_system();
+        st_release_sys_u64(&cmd->seq, seq);
+    }
+}
+
+__global__ void tp2_signal_stripes_range_kernel(DeviceCommHandle handle,
+                                                std::uint32_t slot,
+                                                std::uint32_t base_byte_offset,
+                                                std::uint32_t num_stripes,
+                                                std::uint32_t stripe_bytes,
+                                                std::uint32_t last_stripe_bytes,
+                                                std::uint32_t trailer_slot_base) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+
+    const std::uint64_t base_seq = *handle.d_ar_seq;
+    *handle.d_ar_seq             = base_seq + static_cast<std::uint64_t>(num_stripes);
+
+    __threadfence_system();
+    for (std::uint32_t i = 0; i < num_stripes; ++i) {
+        const std::uint32_t bytes = (i + 1u == num_stripes) ? last_stripe_bytes : stripe_bytes;
+        const DualRailSplit split = compute_dual_rail_split(
+            bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+        const std::uint32_t flags =
+            (split.use_dual_rail ? kRingFlagDualRail : 0u) | kRingFlagSubStripe;
+
+        const std::uint64_t seq = base_seq + 1ull + static_cast<std::uint64_t>(i);
+        RingCmd* cmd            = &handle.d_ring[ring_index(seq)];
+        cmd->slot               = slot;
+        cmd->bytes              = bytes;
+        cmd->flags              = flags;
+        cmd->byte_offset        = base_byte_offset + i * stripe_bytes;
+        cmd->trailer_slot       = trailer_slot_base + i;
+
         st_release_sys_u64(&cmd->seq, seq);
     }
 }
@@ -595,17 +642,85 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
     const __nv_bfloat16* __restrict__ rx,
     const float* __restrict__ inj,
     float* __restrict__ X,
-    std::int32_t T) {
+    std::int32_t T,
+    const std::uint64_t* wait_trailer_a = nullptr,
+    const std::uint64_t* wait_trailer_b = nullptr,
+    const std::uint64_t* wait_d_ar_seq  = nullptr,
+    std::uint32_t wait_seq_back         = 0u) {
+    if (wait_trailer_a != nullptr) {
+        if (threadIdx.x == 0) {
+            const std::uint64_t expected_seq =
+                (*wait_d_ar_seq) - static_cast<std::uint64_t>(wait_seq_back);
+            const unsigned sleep_ns = (blockIdx.x == 0) ? 32u : 256u;
+            wait_for_trailer_ns(wait_trailer_a, expected_seq, sleep_ns);
+            if (wait_trailer_b != nullptr) {
+                wait_for_trailer_ns(wait_trailer_b, expected_seq, sleep_ns);
+            }
+        }
+        __syncthreads();
+    }
     const std::size_t idx      = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride   = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     const std::size_t num_vecs = static_cast<std::size_t>(T) * kGrVecsPerRow;
     const auto* tx4            = reinterpret_cast<const uint4*>(tx);
     const auto* rx4            = reinterpret_cast<const uint4*>(rx);
     for (std::size_t i = idx; i < num_vecs; i += stride) {
-        const uint4 a = tx4[i];
+        const uint4 a = ld_cs_u4(tx4 + i);
         const uint4 b = ld_cv_u4(rx4 + i);
         gr_accum_vec8(a, b, inj, X, i);
     }
+}
+
+constexpr int kMoeTopK = 8;
+
+__global__ __launch_bounds__(kBulkThreads) void tp2_moe_combine_bf16_to_tx_kernel(
+    const uint4* __restrict__ moe_down,
+    const float* __restrict__ moe_wts,
+    const float* __restrict__ y_shared,
+    __nv_bfloat16* __restrict__ tx_dst) {
+    const std::size_t t  = static_cast<std::size_t>(blockIdx.x);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const std::size_t d0 = static_cast<std::size_t>(tid) * 8u;
+    float acc[8]         = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < kMoeTopK; ++k) {
+        const uint4 d   = ld_cs_u4(moe_down + (t * kMoeTopK + k) * kGrVecsPerRow + tid);
+        const float wk  = moe_wts[t * kMoeTopK + k];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.w));
+        acc[0] = fmaf(f0.x, wk, acc[0]);
+        acc[1] = fmaf(f0.y, wk, acc[1]);
+        acc[2] = fmaf(f1.x, wk, acc[2]);
+        acc[3] = fmaf(f1.y, wk, acc[3]);
+        acc[4] = fmaf(f2.x, wk, acc[4]);
+        acc[5] = fmaf(f2.y, wk, acc[5]);
+        acc[6] = fmaf(f3.x, wk, acc[6]);
+        acc[7] = fmaf(f3.y, wk, acc[7]);
+    }
+    if (y_shared != nullptr) {
+        const auto* yp  = reinterpret_cast<const float4*>(y_shared + t * kGrHidden + d0);
+        const float4 y0 = ld_cs_f4(yp);
+        const float4 y1 = ld_cs_f4(yp + 1);
+        acc[0] += y0.x;
+        acc[1] += y0.y;
+        acc[2] += y0.z;
+        acc[3] += y0.w;
+        acc[4] += y1.x;
+        acc[5] += y1.y;
+        acc[6] += y1.z;
+        acc[7] += y1.w;
+    }
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(acc[0], acc[1]));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(acc[2], acc[3]));
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(acc[4], acc[5]));
+    const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(acc[6], acc[7]));
+    *reinterpret_cast<uint4*>(tx_dst + t * kGrHidden + d0) = make_uint4(
+        *reinterpret_cast<const std::uint32_t*>(&b0),
+        *reinterpret_cast<const std::uint32_t*>(&b1),
+        *reinterpret_cast<const std::uint32_t*>(&b2),
+        *reinterpret_cast<const std::uint32_t*>(&b3));
 }
 
 __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
@@ -634,8 +749,8 @@ __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
 // Matches kernels/gr/gr.cu::gr_norm_kernel and kernels/linear/fp8/fp8_a8.cu bit-for-bit.
 // Note: `inj` and `inj_out` are NOT __restrict__ because callers may alias inj_out == inj.
 // ---------------------------------------------------------------------------
-template <bool Inject, bool Tp2, bool QuantA8, bool StreamX>
-__global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
+template <bool Inject, bool Tp2, bool QuantA8, bool StreamX, bool FuseWait = false>
+__global__ __launch_bounds__(kBulkThreads, 4) void tp2_sum_gr_write_norm_kernel(
     const __nv_bfloat16* __restrict__ tx,
     const __nv_bfloat16* __restrict__ rx,
     const float* inj,
@@ -646,8 +761,13 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
     float* inj_out,
     std::uint8_t* __restrict__ xn_q_codes,
     float* __restrict__ xn_q_scales,
-    std::int32_t T_tokens) {
+    std::int32_t T_tokens,
+    const std::uint64_t* wait_trailer_a = nullptr,
+    const std::uint64_t* wait_trailer_b = nullptr,
+    const std::uint64_t* wait_d_ar_seq  = nullptr,
+    std::uint32_t wait_seq_back         = 0u) {
     constexpr int kWarps = kBulkThreads / 32;  // 8
+    __shared__ float s_w[kGrStreams];
     __shared__ float s_sq[kGrStreams][kWarps];
     __shared__ float4 s_dot[Inject ? kWarps : 1];
 
@@ -658,24 +778,67 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
     const std::size_t d0  = static_cast<std::size_t>(tid) * 8u;
     const std::size_t vec = t * kGrVecsPerRow + static_cast<std::size_t>(tid);
 
+    if (tid < kGrStreams) s_w[tid] = inj[t * kGrStreams + static_cast<std::size_t>(tid)];
+
     float y[8];
     if constexpr (Tp2) {
-        const uint4 tx4 = reinterpret_cast<const uint4*>(tx)[vec];
-        const uint4 rx4 = ld_cv_u4(reinterpret_cast<const uint4*>(rx) + vec);
-        const float2 f0 = add_bf16x2_to_f32(tx4.x, rx4.x);
-        const float2 f1 = add_bf16x2_to_f32(tx4.y, rx4.y);
-        const float2 f2 = add_bf16x2_to_f32(tx4.z, rx4.z);
-        const float2 f3 = add_bf16x2_to_f32(tx4.w, rx4.w);
-        y[0] = f0.x;
-        y[1] = f0.y;
-        y[2] = f1.x;
-        y[3] = f1.y;
-        y[4] = f2.x;
-        y[5] = f2.y;
-        y[6] = f3.x;
-        y[7] = f3.y;
+        if constexpr (FuseWait) {
+            if (tid == 0) {
+                const std::uint64_t expected_seq =
+                    (*wait_d_ar_seq) - static_cast<std::uint64_t>(wait_seq_back);
+                const unsigned sleep_ns = (blockIdx.x == 0) ? 32u : 256u;
+                wait_for_trailer_ns(wait_trailer_a, expected_seq, sleep_ns);
+                if (wait_trailer_b != nullptr) {
+                    wait_for_trailer_ns(wait_trailer_b, expected_seq, sleep_ns);
+                }
+            }
+            __syncthreads();
+            const uint4 tx4 =
+                StreamX ? ld_cs_u4(reinterpret_cast<const uint4*>(tx) + vec)
+                        : reinterpret_cast<const uint4*>(tx)[vec];
+            const uint4 rx4 = ld_cv_u4(reinterpret_cast<const uint4*>(rx) + vec);
+            const float2 f0 = add_bf16x2_to_f32(tx4.x, rx4.x);
+            const float2 f1 = add_bf16x2_to_f32(tx4.y, rx4.y);
+            const float2 f2 = add_bf16x2_to_f32(tx4.z, rx4.z);
+            const float2 f3 = add_bf16x2_to_f32(tx4.w, rx4.w);
+            y[0] = f0.x;
+            y[1] = f0.y;
+            y[2] = f1.x;
+            y[3] = f1.y;
+            y[4] = f2.x;
+            y[5] = f2.y;
+            y[6] = f3.x;
+            y[7] = f3.y;
+        } else {
+            (void)wait_trailer_a;
+            (void)wait_trailer_b;
+            (void)wait_d_ar_seq;
+            (void)wait_seq_back;
+            const uint4 tx4 =
+                StreamX ? ld_cs_u4(reinterpret_cast<const uint4*>(tx) + vec)
+                        : reinterpret_cast<const uint4*>(tx)[vec];
+            const uint4 rx4 = ld_cv_u4(reinterpret_cast<const uint4*>(rx) + vec);
+            __syncthreads();
+            const float2 f0 = add_bf16x2_to_f32(tx4.x, rx4.x);
+            const float2 f1 = add_bf16x2_to_f32(tx4.y, rx4.y);
+            const float2 f2 = add_bf16x2_to_f32(tx4.z, rx4.z);
+            const float2 f3 = add_bf16x2_to_f32(tx4.w, rx4.w);
+            y[0] = f0.x;
+            y[1] = f0.y;
+            y[2] = f1.x;
+            y[3] = f1.y;
+            y[4] = f2.x;
+            y[5] = f2.y;
+            y[6] = f3.x;
+            y[7] = f3.y;
+        }
     } else {
         (void)rx;
+        (void)wait_trailer_a;
+        (void)wait_trailer_b;
+        (void)wait_d_ar_seq;
+        (void)wait_seq_back;
+        __syncthreads();
         if (is_16b_aligned(tx)) {
             const uint4 p4  = reinterpret_cast<const uint4*>(tx)[vec];
             const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p4.x));
@@ -697,14 +860,11 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
         }
     }
 
-    const float4 inj4 = reinterpret_cast<const float4*>(inj)[t];
-    const float w[4]  = {inj4.x, inj4.y, inj4.z, inj4.w};
-
     float* xt                        = X + t * kGrWidth;
     __nv_bfloat16* xnt               = Xn + t * kGrWidth;
     [[maybe_unused]] float dot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
 
-#pragma unroll
+#pragma unroll 1
     for (int s = 0; s < kGrStreams; ++s) {
         const std::size_t soff = static_cast<std::size_t>(s) * kGrHidden + d0;
         auto* x4               = reinterpret_cast<float4*>(xt + soff);
@@ -717,7 +877,7 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
             cur0 = x4[0];
             cur1 = x4[1];
         }
-        const float ws         = w[s];
+        const float ws         = s_w[s];
 
         float xn_v[8];
         xn_v[0] = fmaf(ws, y[0], cur0.x);
@@ -877,21 +1037,42 @@ void launch_sum_gr_write_norm_stripe_impl(cudaStream_t stream,
                                           float* X,
                                           const GrNormNextQuantParams& next_norm,
                                           std::int32_t T_stripe,
-                                          bool stream_x) {
+                                          bool stream_x,
+                                          const std::uint64_t* wait_trailer_a,
+                                          const std::uint64_t* wait_trailer_b,
+                                          const std::uint64_t* wait_d_ar_seq,
+                                          std::uint32_t wait_seq_back) {
     const __nv_bfloat16* inject_ptr = Inject ? next_norm.inject : nullptr;
     float* inj_out_ptr              = Inject ? next_norm.inj_out : nullptr;
     std::uint8_t* q_codes_ptr       = QuantA8 ? next_norm.Xn_q_codes : nullptr;
     float* q_scales_ptr             = QuantA8 ? next_norm.Xn_q_scales : nullptr;
+    const bool fuse_wait            = (wait_trailer_a != nullptr);
     if (stream_x) {
-        tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, true>
-            <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
-                tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
-                q_codes_ptr, q_scales_ptr, T_stripe);
+        if (fuse_wait) {
+            tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, true, true>
+                <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                    tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                    q_codes_ptr, q_scales_ptr, T_stripe, wait_trailer_a, wait_trailer_b,
+                    wait_d_ar_seq, wait_seq_back);
+        } else {
+            tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, true, false>
+                <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                    tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                    q_codes_ptr, q_scales_ptr, T_stripe);
+        }
     } else {
-        tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, false>
-            <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
-                tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
-                q_codes_ptr, q_scales_ptr, T_stripe);
+        if (fuse_wait) {
+            tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, false, true>
+                <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                    tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                    q_codes_ptr, q_scales_ptr, T_stripe, wait_trailer_a, wait_trailer_b,
+                    wait_d_ar_seq, wait_seq_back);
+        } else {
+            tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, false, false>
+                <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                    tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                    q_codes_ptr, q_scales_ptr, T_stripe);
+        }
     }
 }
 
@@ -1191,6 +1372,46 @@ void launch_tp2_signal_stripes(cudaStream_t stream,
         handle, slot, num_stripes, stripe_bytes, trailer_slot_base);
 }
 
+void launch_tp2_signal_stripes_range(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     std::uint32_t slot,
+                                     std::uint32_t base_byte_offset,
+                                     std::uint32_t num_stripes,
+                                     std::uint32_t stripe_bytes,
+                                     std::uint32_t last_stripe_bytes,
+                                     std::uint32_t trailer_slot_base) {
+    if (handle.world_size <= 1) { return; }
+    if (handle.d_slab_base == nullptr) {
+        throw std::logic_error("launch_tp2_signal_stripes_range: DeviceCommHandle is uninitialized");
+    }
+    if (!is_valid_slot(slot)) {
+        throw std::out_of_range("launch_tp2_signal_stripes_range: invalid slot " +
+                                std::to_string(slot));
+    }
+    if (num_stripes < 1u || num_stripes > 16u) {
+        throw std::invalid_argument(
+            "launch_tp2_signal_stripes_range: num_stripes must be in [1, 16]");
+    }
+    if (stripe_bytes == 0u || last_stripe_bytes == 0u) {
+        throw std::invalid_argument("launch_tp2_signal_stripes_range: stripe_bytes must be > 0");
+    }
+    if (trailer_slot_base > kSmallSlots || num_stripes > kSmallSlots - trailer_slot_base) {
+        throw std::out_of_range(
+            "launch_tp2_signal_stripes_range: trailer_slot_base + num_stripes exceeds kSmallSlots");
+    }
+    const std::size_t total_bytes =
+        static_cast<std::size_t>(num_stripes - 1u) * static_cast<std::size_t>(stripe_bytes) +
+        static_cast<std::size_t>(last_stripe_bytes);
+    if (static_cast<std::size_t>(base_byte_offset) + total_bytes > slot_capacity(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_signal_stripes_range: stripe range exceeds slot capacity");
+    }
+
+    tp2_signal_stripes_range_kernel<<<1, 32, 0, stream>>>(
+        handle, slot, base_byte_offset, num_stripes, stripe_bytes, last_stripe_bytes,
+        trailer_slot_base);
+}
+
 void launch_tp2_wait_stripe(cudaStream_t stream,
                             const DeviceCommHandle& handle,
                             std::uint32_t trailer_slot,
@@ -1212,6 +1433,43 @@ void launch_tp2_wait_stripe(cudaStream_t stream,
         handle, trailer_slot, seq_back_offset, stripe_bytes);
 }
 
+void launch_tp2_moe_combine_bf16_to_tx_stripe(cudaStream_t stream,
+                                              const DeviceCommHandle& handle,
+                                              std::uint32_t slot,
+                                              const __nv_bfloat16* moe_down,
+                                              const float* moe_wts,
+                                              const float* y_shared,
+                                              std::int32_t token_offset,
+                                              std::int32_t T_stripe) {
+    if (T_stripe <= 0 || handle.world_size <= 1) { return; }
+    if (handle.d_slab_base == nullptr || moe_down == nullptr || moe_wts == nullptr) {
+        throw std::invalid_argument("launch_tp2_moe_combine_bf16_to_tx_stripe: null pointer");
+    }
+    if (!is_valid_slot(slot) || token_offset < 0) {
+        throw std::out_of_range("launch_tp2_moe_combine_bf16_to_tx_stripe: invalid slot/offset");
+    }
+    const std::size_t end_bytes =
+        (static_cast<std::size_t>(token_offset) + static_cast<std::size_t>(T_stripe)) *
+        kGrHidden * sizeof(__nv_bfloat16);
+    if (end_bytes > slot_capacity(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_moe_combine_bf16_to_tx_stripe: stripe exceeds slot capacity");
+    }
+
+    const auto* down_slice = reinterpret_cast<const uint4*>(
+        moe_down + static_cast<std::size_t>(token_offset) * kMoeTopK * kGrHidden);
+    const float* wts_slice = moe_wts + static_cast<std::size_t>(token_offset) * kMoeTopK;
+    const float* shared_slice =
+        (y_shared != nullptr) ? (y_shared + static_cast<std::size_t>(token_offset) * kGrHidden)
+                              : nullptr;
+    auto* tx_dst = handle.tx_buf_as<__nv_bfloat16>(slot) +
+                   static_cast<std::size_t>(token_offset) * kGrHidden;
+
+    tp2_moe_combine_bf16_to_tx_kernel
+        <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+            down_slice, wts_slice, shared_slice, tx_dst);
+}
+
 void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
                                          const DeviceCommHandle& handle,
                                          std::uint32_t slot,
@@ -1220,7 +1478,8 @@ void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
                                          const float* inj,
                                          float* X,
                                          const GrNormNextQuantParams& next_norm,
-                                         bool stream_x) {
+                                         bool stream_x,
+                                         const StripeWaitParams* wait) {
     if (T_stripe <= 0) { return; }
     if (handle.world_size <= 1 || handle.d_slab_base == nullptr) {
         throw std::logic_error(
@@ -1268,6 +1527,23 @@ void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
             "launch_tp2_sum_gr_write_norm_stripe: output buffer must not alias handle.tx_buf(slot)");
     }
 
+    const std::uint64_t* wait_trailer_a = nullptr;
+    const std::uint64_t* wait_trailer_b = nullptr;
+    const std::uint64_t* wait_d_ar_seq  = nullptr;
+    std::uint32_t wait_seq_back         = 0u;
+    if (wait != nullptr) {
+        if (!is_valid_slot(wait->trailer_slot) || wait->stripe_bytes == 0u) {
+            throw std::invalid_argument("launch_tp2_sum_gr_write_norm_stripe: invalid wait params");
+        }
+        const DualRailSplit split = compute_dual_rail_split(
+            wait->stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+        wait_trailer_a = &handle.d_rx_trailer_a[wait->trailer_slot].seq;
+        wait_trailer_b =
+            split.use_dual_rail ? &handle.d_rx_trailer_b[wait->trailer_slot].seq : nullptr;
+        wait_d_ar_seq = handle.d_ar_seq;
+        wait_seq_back = wait->seq_back_offset;
+    }
+
     const auto* tx = handle.tx_buf_as<const __nv_bfloat16>(slot) +
                      static_cast<std::size_t>(token_offset) * kGrHidden;
     const auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot) +
@@ -1276,20 +1552,77 @@ void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
     if (has_inject) {
         if (quant_a8) {
             launch_sum_gr_write_norm_stripe_impl<true, true>(
-                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x, wait_trailer_a,
+                wait_trailer_b, wait_d_ar_seq, wait_seq_back);
         } else {
             launch_sum_gr_write_norm_stripe_impl<true, false>(
-                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x, wait_trailer_a,
+                wait_trailer_b, wait_d_ar_seq, wait_seq_back);
         }
     } else {
         if (quant_a8) {
             launch_sum_gr_write_norm_stripe_impl<false, true>(
-                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x, wait_trailer_a,
+                wait_trailer_b, wait_d_ar_seq, wait_seq_back);
         } else {
             launch_sum_gr_write_norm_stripe_impl<false, false>(
-                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x, wait_trailer_a,
+                wait_trailer_b, wait_d_ar_seq, wait_seq_back);
         }
     }
+}
+
+void launch_tp2_sum_gr_write_stripe(cudaStream_t stream,
+                                    const DeviceCommHandle& handle,
+                                    std::uint32_t slot,
+                                    std::int32_t token_offset,
+                                    std::int32_t T_stripe,
+                                    const float* inj,
+                                    float* X,
+                                    const StripeWaitParams* wait) {
+    if (T_stripe <= 0) { return; }
+    if (handle.world_size <= 1 || handle.d_slab_base == nullptr) {
+        throw std::logic_error(
+            "launch_tp2_sum_gr_write_stripe requires initialized TP=2 DeviceCommHandle");
+    }
+    if (!is_valid_slot(slot) || token_offset < 0) {
+        throw std::out_of_range("launch_tp2_sum_gr_write_stripe: invalid slot or token_offset");
+    }
+    if (inj == nullptr || X == nullptr) {
+        throw std::invalid_argument("launch_tp2_sum_gr_write_stripe: null pointer");
+    }
+    const std::size_t end_bytes =
+        (static_cast<std::size_t>(token_offset) + static_cast<std::size_t>(T_stripe)) *
+        kGrHidden * sizeof(__nv_bfloat16);
+    if (end_bytes > slot_capacity(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_sum_gr_write_stripe: stripe range exceeds slot capacity");
+    }
+
+    const std::uint64_t* wait_trailer_a = nullptr;
+    const std::uint64_t* wait_trailer_b = nullptr;
+    const std::uint64_t* wait_d_ar_seq  = nullptr;
+    std::uint32_t wait_seq_back         = 0u;
+    if (wait != nullptr) {
+        if (!is_valid_slot(wait->trailer_slot) || wait->stripe_bytes == 0u) {
+            throw std::invalid_argument("launch_tp2_sum_gr_write_stripe: invalid wait params");
+        }
+        const DualRailSplit split = compute_dual_rail_split(
+            wait->stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+        wait_trailer_a = &handle.d_rx_trailer_a[wait->trailer_slot].seq;
+        wait_trailer_b =
+            split.use_dual_rail ? &handle.d_rx_trailer_b[wait->trailer_slot].seq : nullptr;
+        wait_d_ar_seq = handle.d_ar_seq;
+        wait_seq_back = wait->seq_back_offset;
+    }
+
+    const auto* tx = handle.tx_buf_as<const __nv_bfloat16>(slot) +
+                     static_cast<std::size_t>(token_offset) * kGrHidden;
+    const auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot) +
+                     static_cast<std::size_t>(token_offset) * kGrHidden;
+    const int grid = bulk_grid_size(static_cast<std::size_t>(T_stripe) * kGrVecsPerRow);
+    tp2_reduce_gr_write_kernel<<<grid, kBulkThreads, 0, stream>>>(
+        tx, rx, inj, X, T_stripe, wait_trailer_a, wait_trailer_b, wait_d_ar_seq, wait_seq_back);
 }
 
 } // namespace qwengine::comm

@@ -461,6 +461,43 @@ void test_sub_stripe_protocol() {
         require(!validate_ring_cmd(wrap_u32), "uint32 byte_offset + bytes wraparound rejected");
     }
 
+    // 2-half prefill sub-stripe range partitioning across exact and non-multiple token counts.
+    constexpr std::uint32_t kRowBytes = 2048u * 2u;
+    for (int T : {512, 768, 892, 1024, 1290, 2048, 4096}) {
+        int stripe_T = 256;
+        while (stripe_T < T && ((T + stripe_T - 1) / stripe_T) > 16) stripe_T *= 2;
+        const int total_stripes = (T + stripe_T - 1) / stripe_T;
+        const int half_stripes  = std::max(1, total_stripes / 2);
+        const int half_T        = half_stripes * stripe_T;
+        require(total_stripes >= 1 && total_stripes <= 16, "total_stripes fits 16-trailer bank");
+
+        int covered_tokens = 0;
+        std::uint32_t si   = 0;
+        for (int c_off = 0; c_off < T; c_off += half_T) {
+            const int c_len      = std::min(half_T, T - c_off);
+            const int n_stripes  = (c_len + stripe_T - 1) / stripe_T;
+            const int last_s_len = c_len - (n_stripes - 1) * stripe_T;
+            for (int i = 0; i < n_stripes; ++i) {
+                const int s_len = (i + 1 == n_stripes) ? last_s_len : stripe_T;
+                RingCmd cmd{};
+                cmd.slot         = kSmallSlots + 1u;  // slot 129 (trailer bank 112..127)
+                cmd.bytes        = static_cast<std::uint32_t>(s_len) * kRowBytes;
+                cmd.flags        = kRingFlagDualRail | kRingFlagSubStripe;
+                cmd.byte_offset  = static_cast<std::uint32_t>(c_off + i * stripe_T) * kRowBytes;
+                cmd.trailer_slot = 112u + si;
+                require(validate_ring_cmd(cmd), "2-half BF16 sub-stripe cmd valid");
+                const DualRailSplit sp = compute_dual_rail_split(cmd.bytes, 8192u, true);
+                require(sp.use_dual_rail && sp.rail_a_bytes + sp.rail_b_bytes == cmd.bytes &&
+                            (sp.rail_b_offset % kDualRailSplitAlign) == 0u,
+                        "2-half BF16 sub-stripe dual-rail split aligned");
+                covered_tokens += s_len;
+                ++si;
+            }
+        }
+        require(covered_tokens == T && static_cast<int>(si) == total_stripes,
+                "2-half partitioning covers exact T tokens and total_stripes trailers");
+    }
+
     std::cout << "  sub-stripe RingCmd protocol & boundary math ok\n";
 }
 
