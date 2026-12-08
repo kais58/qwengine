@@ -82,4 +82,47 @@ void launch_tp2_allreduce_gr_write_norm(cudaStream_t stream,
                                         std::int32_t T,
                                         const GrNormNextParams& next_norm);
 
+// Parameters for fusing next-layer gr_norm + optional block-64 E4M3 activation quantization
+// into launch_tp2_sum_gr_write_norm_stripe.
+struct GrNormNextQuantParams {
+    const float* hc_norm        = nullptr;  // [8192]
+    const __nv_bfloat16* inject = nullptr;  // [4][8192] or null
+    __nv_bfloat16* Xn           = nullptr;  // [T_stripe][8192]
+    float* inj_out              = nullptr;  // [T_stripe][4] (may alias inj)
+    std::uint8_t* Xn_q_codes    = nullptr;  // [T_stripe][8192] E4M3FN (optional; if non-null, scales must be non-null)
+    float* Xn_q_scales          = nullptr;  // [128][T_stripe] FP32 block-64 scales (column-major [kb][t])
+};
+
+// Enqueues `num_stripes` contiguous sub-stripe RDMA_WRITE commands (each `stripe_bytes` wide)
+// from `slot` into the proxy ring in FIFO order, signaling distinct trailers
+// `[trailer_slot_base, trailer_slot_base + num_stripes)`.
+void launch_tp2_signal_stripes(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               std::uint32_t slot,
+                               std::uint32_t num_stripes,
+                               std::uint32_t stripe_bytes,
+                               std::uint32_t trailer_slot_base);
+
+// Waits for a single sub-stripe RDMA completion at `trailer_slot` with
+// `expected_seq = (*handle.d_ar_seq) - seq_back_offset`.
+void launch_tp2_wait_stripe(cudaStream_t stream,
+                            const DeviceCommHandle& handle,
+                            std::uint32_t trailer_slot,
+                            std::uint32_t seq_back_offset,
+                            std::uint32_t stripe_bytes);
+
+// Fused TP=2 BF16 sum + 4-stream GR residual write + next-layer gr_norm + optional block-64 A8
+// quantization for one prefill stripe `[token_offset, token_offset + T_stripe)`.
+// `inj` and `X` are pre-offset by the caller to stripe start; `next_norm.Xn` and optional
+// `Xn_q_codes`/`Xn_q_scales` are stripe-sized at offset 0.
+void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
+                                         const DeviceCommHandle& handle,
+                                         std::uint32_t slot,
+                                         std::int32_t token_offset,
+                                         std::int32_t T_stripe,
+                                         const float* inj,
+                                         float* X,
+                                         const GrNormNextQuantParams& next_norm,
+                                         bool stream_x = true);
+
 } // namespace qwengine::comm

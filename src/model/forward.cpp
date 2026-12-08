@@ -15,6 +15,8 @@
 #include "model/step_kernels.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace qwengine::model {
@@ -97,6 +99,60 @@ cudaStream_t Forward::fork_aux(Pass pass, int32_t T, cudaStream_t s) {
 void Forward::join_aux(cudaStream_t s) {
     check(cudaEventRecord(aux_join_, ctx_.aux_stream), "aux join");
     check(cudaStreamWaitEvent(s, aux_join_, 0), "aux join wait");
+}
+
+bool Forward::can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot,
+                                 const GrWeights* next_gr, bool ablate) const {
+    if (ctx_.tp_size != 2 || pass != Pass::Prefill || ctx_.dense_bf16 ||
+        ctx_.fp8_path == k::Fp8LinearPath::A16 || next_gr == nullptr || ablate ||
+        gr_read_hook_ || (slot != 128u && slot != 129u)) {
+        return false;
+    }
+    if (T < 1024 || (T % 512) != 0 || (T / 512) > 8) return false;
+    if (k::linear_fp8_a8_min_tokens(next_gr->down.n, next_gr->down.k) > 512) return false;
+    const char* env = std::getenv("QWENGINE_PREFILL_PIPE_AR_GR");
+    return (env == nullptr || std::strcmp(env, "0") != 0);
+}
+
+void Forward::tp2_ar_gr_read_pipelined(std::uint32_t slot, const __nv_bfloat16* tx_ptr,
+                                       float* target_X, int32_t T, const GrWeights& next_gr,
+                                       cudaStream_t s) {
+    constexpr int32_t kStripeT = 512;
+    constexpr std::uint32_t kStripeBytes =
+        static_cast<std::uint32_t>(kStripeT) * dims::kHidden * sizeof(__nv_bfloat16);  // 2 MiB
+    const std::uint32_t num_stripes  = static_cast<std::uint32_t>(T / kStripeT);
+    const auto h                     = ctx_.comm->device_handle();
+    const std::uint32_t trailer_base = (slot == 128u) ? 96u : 104u;
+    Workspace& ws                    = *ctx_.ws;
+    (void)tx_ptr;
+
+    const std::size_t q_codes_bytes =
+        ((std::size_t(kStripeT) * dims::kStreamHidden + 255u) & ~std::size_t(255u));
+    auto* q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+    auto* q_scales = reinterpret_cast<float*>(q_codes + q_codes_bytes);
+
+    comm::launch_tp2_signal_stripes(s, h, slot, num_stripes, kStripeBytes, trailer_base);
+    for (std::uint32_t si = 0; si < num_stripes; ++si) {
+        const int32_t t_off = static_cast<int32_t>(si) * kStripeT;
+        comm::launch_tp2_wait_stripe(s, h, trailer_base + si, num_stripes - 1u - si, kStripeBytes);
+
+        comm::GrNormNextQuantParams np{};
+        np.hc_norm     = next_gr.hc_norm.data;
+        np.inject      = next_gr.inject.data;
+        np.Xn          = ws.Xn;
+        np.inj_out     = ws.inj + std::size_t(t_off) * dims::kStreams;
+        np.Xn_q_codes  = q_codes;
+        np.Xn_q_scales = q_scales;
+        comm::launch_tp2_sum_gr_write_norm_stripe(
+            s, h, slot, t_off, kStripeT, ws.inj + std::size_t(t_off) * dims::kStreams,
+            target_X + std::size_t(t_off) * dims::kStreamHidden, np, /*stream_x=*/true);
+
+        k::linear_fp8(ws.Xn, kStripeT, fp8(next_gr.down),
+                      k::linear_silu_quarter(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded),
+                      ws.linear_ws, ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
+        dense(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded, kStripeT, next_gr.up,
+              k::linear_gr_mix(ws.mix + std::size_t(t_off) * dims::kHidden, ws.Xn), s);
+    }
 }
 
 void Forward::dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
@@ -255,7 +311,9 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
         dense(ws.normed, T, w.out, k::linear_store_bf16(tx_ptr), s);
-        if (T > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr && !ablate_attn) {
+        if (can_pipe_tp2_ar_gr(T, io.pass, slot, next_mlp_gr, ablate_attn)) {
+            tp2_ar_gr_read_pipelined(slot, tx_ptr, target_X, T, *next_mlp_gr, s);
+        } else if (T > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr && !ablate_attn) {
             const comm::GrNormNextParams np{next_mlp_gr->hc_norm.data, next_mlp_gr->inject.data,
                                             ws.Xn, ws.inj};
             comm::launch_tp2_allreduce_gr_write_norm(s, h, slot, tx_ptr, ws.inj, target_X, T, np);
@@ -327,7 +385,9 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
         dense(ws.attn, T, w.o, k::linear_store_bf16(tx_ptr), s);
-        if (T > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr && !ablate_attn) {
+        if (can_pipe_tp2_ar_gr(T, io.pass, slot, next_mlp_gr, ablate_attn)) {
+            tp2_ar_gr_read_pipelined(slot, tx_ptr, target_X, T, *next_mlp_gr, s);
+        } else if (T > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr && !ablate_attn) {
             const comm::GrNormNextParams np{next_mlp_gr->hc_norm.data, next_mlp_gr->inject.data,
                                             ws.Xn, ws.inj};
             comm::launch_tp2_allreduce_gr_write_norm(s, h, slot, tx_ptr, ws.inj, target_X, T, np);
@@ -402,12 +462,31 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
         if (use_prefill_moe) {
-            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
-            dense(ws.shared_h, T, w.shared_down,
-                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
-                  s);
+            const char* ov_env = std::getenv("QWENGINE_PREFILL_OVERLAP_SHARED");
+            const bool overlap_shared =
+                (io.pass == Pass::Prefill) && !ctx_.dense_bf16 && !proj_in_hook_ &&
+                (bg_fork_ != nullptr) && (ov_env == nullptr || std::strcmp(ov_env, "0") != 0);
+            cudaEvent_t shared_ready = nullptr;
+            if (overlap_shared) {
+                const cudaStream_t bg = fork_background(s);
+                dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), bg);
+                dense(ws.shared_h, T, w.shared_down,
+                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                             dims::kRouterStride),
+                      bg);
+                check(cudaEventRecord(bg_join_, bg), "shared bg_join record");
+                bg_pending_  = false;
+                shared_ready = bg_join_;
+            } else {
+                dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+                dense(ws.shared_h, T, w.shared_down,
+                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                             dims::kRouterStride),
+                      s);
+            }
             k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, nullptr,
-                           nullptr, ws.moe_prefill, s, /*next_gr=*/nullptr, /*y_partial_out=*/tx_ptr);
+                           nullptr, ws.moe_prefill, s, /*next_gr=*/nullptr, /*y_partial_out=*/tx_ptr,
+                           shared_ready);
         } else {
             const cudaStream_t aux    = fork_aux(io.pass, T, s);
             const cudaStream_t shared = aux ? aux : s;
@@ -423,7 +502,9 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                                                ws.moe_decode.wts, exp, ws.y_shared, tx_ptr,
                                                /*pdl=*/false, s);
         }
-        if (T > k::kGrNormDownMaxTokens && next_attn_gr != nullptr && !ablate_mlp) {
+        if (can_pipe_tp2_ar_gr(T, io.pass, slot, next_attn_gr, ablate_mlp)) {
+            tp2_ar_gr_read_pipelined(slot, tx_ptr, target_X, T, *next_attn_gr, s);
+        } else if (T > k::kGrNormDownMaxTokens && next_attn_gr != nullptr && !ablate_mlp) {
             const comm::GrNormNextParams np{next_attn_gr->hc_norm.data, next_attn_gr->inject.data,
                                             ws.Xn, ws.inj};
             comm::launch_tp2_allreduce_gr_write_norm(s, h, slot, tx_ptr, ws.inj, target_X, T, np);
@@ -441,11 +522,14 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
 }
 
 void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
-                    bool capture_dflash, bool skip_attn_gr_norm, const GrWeights* next_attn_gr) {
+                    bool capture_dflash, bool skip_attn_gr_norm, const GrWeights* next_attn_gr,
+                    bool skip_attn_gr_read) {
     Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
     if (l == dims::kPleLayer && loop_pass == 0) ple(io, s);
-    gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm);
+    if (!skip_attn_gr_read) {
+        gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm);
+    }
     if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
         const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
         if (tap_slot >= 0) {
@@ -462,12 +546,16 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
     const bool fuse_mlp_norm =
         (ctx_.tp_size == 2) && (io.T > k::kGrNormDownMaxTokens) && !ablate_attn;
     const GrWeights* next_mlp_gr = fuse_mlp_norm ? &L.mlp_gr : nullptr;
+    const std::uint32_t attn_slot = tp2_ar_slot(l, /*is_mlp=*/false, io.T);
+    const bool pipe_mlp = can_pipe_tp2_ar_gr(io.T, io.pass, attn_slot, next_mlp_gr, ablate_attn);
     if (L.qsa) {
         qsa(L.attn, ctx_.state->qsa_cache_index(l, loop_pass), l, ws.X, io, s, next_mlp_gr);
     } else {
         gdn(l, io, s, loop_pass, next_mlp_gr);
     }
-    gr_read(L.mlp_gr, ws.X, io.T, s, /*skip_norm=*/fuse_mlp_norm);
+    if (!pipe_mlp) {
+        gr_read(L.mlp_gr, ws.X, io.T, s, /*skip_norm=*/fuse_mlp_norm);
+    }
     if (gr_read_hook_ && io.pass == Pass::Prefill) {
         check(cudaStreamSynchronize(s), "gr_read_hook mlp");
         gr_read_hook_(l, 1, io.T);
@@ -505,6 +593,7 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
                          const std::function<void(int32_t)>& after_layer) {
     if (!ctx_.loop || !ctx_.loop->loaded()) {
         bool have_attn_norm = false;
+        bool have_attn_read = false;
         for (int32_t l = 0; l < dims::kLayers; ++l) {
             const bool ablate_mlp =
                 ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
@@ -516,8 +605,13 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
                 io.T > k::kGrNormDownMaxTokens && (l + 1 < dims::kLayers) &&
                 (l + 1 != dims::kPleLayer);
             const GrWeights* next_gr = fuse_next ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
-            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr);
-            have_attn_norm = fuse_next;
+            const std::uint32_t mlp_slot = tp2_ar_slot(l, /*is_mlp=*/true, io.T);
+            const bool pipe_next =
+                can_pipe_tp2_ar_gr(io.T, io.pass, mlp_slot, next_gr, ablate_mlp);
+            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr,
+                  have_attn_read);
+            have_attn_norm = fuse_next && !pipe_next;
+            have_attn_read = pipe_next;
             if (after_layer) after_layer(l);
         }
         return;
@@ -1289,15 +1383,24 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
+    const cudaStream_t aux = fork_aux(Pass::Decode, M_slots, s);
+    if (aux) {
+        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), aux);
+    }
     if (use_short) {
         draft_head(ws.dflash_n, M_slots, ws.logits, s);
     } else {
         lm_head(ws.dflash_n, M_slots, ws.logits, s);
     }
-    dense(ws.dflash_n, M_slots, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
-          s);
     k::dflash_topk16(ws.logits, M_slots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
                      ws.dflash_topk_ids, s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), s);
+    }
     k::dflash_select_candidates_batched(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                         df.selector().predecessor_codebook,
                                         df.selector().successor_codebook, anchor_dev,

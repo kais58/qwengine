@@ -20,6 +20,7 @@ struct Fp8Call {
     const LinearEpilogueParams* epilogue;
     Fp8A8Workspace a8;
     cudaStream_t stream;
+    bool skip_quantize = false;
 };
 
 using Fp8LaunchFn = void (*)(const Fp8Call&);

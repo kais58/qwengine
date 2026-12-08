@@ -113,8 +113,13 @@ private:
     BatchStepOutDev* out_mapped_     = nullptr;
 
     std::vector<std::array<int32_t, kernels::kDflashDraftSlots>> slot_drafts_;
+    std::vector<std::array<float, kernels::kDflashDraftSlots>> slot_draft_conf_;
+    std::vector<std::array<float, kernels::kDflashDraftSlots>> slot_draft_expected_;
     std::vector<int32_t> slot_draft_count_;
     std::vector<io::NgramHistory> slot_ple_history_;
+
+    double spec_conf_tau_ = 0.0;
+    int32_t spec_conf_kmin_ = 2;
 
     std::map<GraphKey, std::unique_ptr<DecodeGraphExecutable>> graphs_;
 };

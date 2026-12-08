@@ -128,7 +128,8 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     }
     detail::require_epilogue_pointers(epilogue);
 
-    bool use_a8 = false;
+    bool use_a8        = false;
+    bool skip_quantize = false;
     switch (path) {
     case Fp8LinearPath::Auto:
         use_a8 = shape.a8 != nullptr && tokens >= effective_a8_min_tokens(shape);
@@ -138,9 +139,15 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
         if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");
         use_a8 = true;
         break;
+    case Fp8LinearPath::A8Prequantized:
+        if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");
+        use_a8        = true;
+        skip_quantize = true;
+        break;
     }
 
-    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
+    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream,
+                         skip_quantize};
     if (use_a8) {
         call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
         shape.a8(call);

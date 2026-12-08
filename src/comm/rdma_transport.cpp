@@ -619,20 +619,26 @@ struct RdmaTransport::Impl {
             if (observed == expected_seq) {
                 idle_spins = 0;
 
-                const std::uint32_t slot  = cmd->slot;
-                const std::uint32_t bytes = cmd->bytes;
-                const std::uint32_t flags = cmd->flags;
+                const std::uint32_t slot     = cmd->slot;
+                const std::uint32_t bytes    = cmd->bytes;
+                const std::uint32_t flags    = cmd->flags;
+                const bool sub_stripe        = (flags & kRingFlagSubStripe) != 0u;
+                const std::uint32_t byte_off = sub_stripe ? cmd->byte_offset : 0u;
+                const std::uint32_t t_slot   = sub_stripe ? cmd->trailer_slot : slot;
 
-                if (!is_valid_slot(slot) || bytes == 0 || bytes > slot_capacity(slot)) {
+                if (!is_valid_slot(slot) || !is_valid_slot(t_slot) || bytes == 0 ||
+                    static_cast<std::size_t>(byte_off) + bytes > slot_capacity(slot)) {
                     record_fatal("Invalid RingCmd seq=" + std::to_string(expected_seq) +
                                  " slot=" + std::to_string(slot) +
+                                 " trailer_slot=" + std::to_string(t_slot) +
+                                 " byte_offset=" + std::to_string(byte_off) +
                                  " bytes=" + std::to_string(bytes));
                     return;
                 }
 
-                const std::size_t tx_off        = layout.tx_offset(slot);
-                const std::size_t rx_off        = layout.rx_offset(slot);
-                const std::size_t trailer_a_off = layout.trailer_a_offset_for(slot);
+                const std::size_t tx_off        = layout.tx_offset(slot) + byte_off;
+                const std::size_t rx_off        = layout.rx_offset(slot) + byte_off;
+                const std::size_t trailer_a_off = layout.trailer_a_offset_for(t_slot);
                 const bool use_dual             = ((flags & kRingFlagDualRail) != 0u) &&
                                                   dual_rail_active;
 
@@ -643,7 +649,7 @@ struct RdmaTransport::Impl {
                 } else {
                     const DualRailSplit split = compute_dual_rail_split(
                         bytes, static_cast<std::uint32_t>(config.dual_rail_threshold_bytes), true);
-                    const std::size_t trailer_b_off = layout.trailer_b_offset_for(slot);
+                    const std::size_t trailer_b_off = layout.trailer_b_offset_for(t_slot);
 
                     if (!post_rail_write(rail_a, tx_off, rx_off, split.rail_a_bytes, trailer_a_off,
                                          idx)) {

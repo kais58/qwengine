@@ -500,6 +500,18 @@ __device__ __forceinline__ std::uint8_t cvt_e2m1_pair(float lo, float hi) {
     return static_cast<std::uint8_t>(packed & 0xffu);
 }
 
+__device__ __forceinline__ float2 float2_from_e2m1x2(std::uint8_t pb) {
+    std::uint32_t f;
+    asm("{\n"
+        ".reg .b8 b0;\n"
+        "cvt.u8.u32 b0, %1;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "}"
+        : "=r"(f)
+        : "r"(static_cast<std::uint32_t>(pb)));
+    return __half22float2(*reinterpret_cast<const __half2*>(&f));
+}
+
 __device__ __forceinline__ float ue4m3_to_float(std::uint8_t u) {
     __nv_fp8_e4m3 f;
     f.__x = u;
@@ -533,9 +545,9 @@ __device__ __forceinline__ void quant_block16_2term(
     for (int i = 0; i < 8; ++i) {
         const std::uint8_t pb = cvt_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
         bhi[i]                = pb;
-        const std::uint32_t d = bf16x2_from_e2m1x2(pb);
-        const float r0        = fmaf(-bf_lo(d), eff_hi, v[2 * i]);
-        const float r1        = fmaf(-bf_hi(d), eff_hi, v[2 * i + 1]);
+        const float2 d        = float2_from_e2m1x2(pb);
+        const float r0        = fmaf(-d.x, eff_hi, v[2 * i]);
+        const float r1        = fmaf(-d.y, eff_hi, v[2 * i + 1]);
         rem[2 * i]            = r0;
         rem[2 * i + 1]        = r1;
         rmax                  = fmaxf(rmax, fmaxf(fabsf(r0), fabsf(r1)));
@@ -1087,14 +1099,6 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
                               const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
                               cudaStream_t stream) {
     static_assert(INTER == 512 || INTER == 256);
-    GemmArgs up_args;
-    up_args.codes = experts.w13;
-    up_args.scales = experts.w13_scale;
-    up_args.factors0 = experts.w13_gate_factor;
-    up_args.factors1 = experts.w13_up_factor;
-    up_args.a = reinterpret_cast<const std::uint16_t*>(x);
-    up_args.w = ws;
-    up_args.out = reinterpret_cast<std::uint16_t*>(ws.act);
     if (tm == 64 && ws.fp4_buf != nullptr) {
         const std::size_t cb = align_up<256>(static_cast<std::size_t>(T) * (kHidden / 2));
         const std::size_t sb = align_up<256>(static_cast<std::size_t>(T) * (kHidden / 16));
@@ -1105,6 +1109,7 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
         auto* a2  = reinterpret_cast<float*>(slo + sb);
         quantize_act_nvfp4_2term_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
             x, chi, clo, shi, slo, a2);
+        CUDA_CHECK(cudaGetLastError());
         Fp4Gemm2Args fg{experts.w13, experts.w13_scale, experts.w13_gate_factor,
                         experts.w13_up_factor, chi, clo, shi, slo, a2, ws,
                         reinterpret_cast<std::uint16_t*>(ws.act)};
@@ -1112,17 +1117,17 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
             <<<(2 * INTER / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(fg);
         CUDA_CHECK(cudaGetLastError());
     } else {
+        GemmArgs up_args;
+        up_args.codes = experts.w13;
+        up_args.scales = experts.w13_scale;
+        up_args.factors0 = experts.w13_gate_factor;
+        up_args.factors1 = experts.w13_up_factor;
+        up_args.a = reinterpret_cast<const std::uint16_t*>(x);
+        up_args.w = ws;
+        up_args.out = reinterpret_cast<std::uint16_t*>(ws.act);
         launch_wgemm<Mode::Up, kHidden, 32, INTER>(up_args, (2 * INTER / TN) * max_tiles, stream);
     }
 
-    GemmArgs dn_args;
-    dn_args.codes = experts.w2;
-    dn_args.scales = experts.w2_scale;
-    dn_args.factors0 = experts.w2_factor;
-    dn_args.factors1 = experts.w2_factor;
-    dn_args.a = reinterpret_cast<const std::uint16_t*>(ws.act);
-    dn_args.w = ws;
-    dn_args.out = reinterpret_cast<std::uint16_t*>(ws.down);
     if (tm == 64 && ws.fp4_buf != nullptr) {
         const int pairs      = T * kTopK;
         const std::size_t cb = align_up<256>(static_cast<std::size_t>(pairs) * (INTER / 2));
@@ -1139,12 +1144,21 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
             quantize_act_nvfp4_2term_k256_kernel<<<static_cast<unsigned>((pairs + 15) / 16), 256, 0,
                                                    stream>>>(ws.act, pairs, chi, clo, shi, slo, a2);
         }
+        CUDA_CHECK(cudaGetLastError());
         Fp4Gemm2Args fg{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
                         chi, clo, shi, slo, a2, ws, reinterpret_cast<std::uint16_t*>(ws.down)};
         wgemm_nvfp4_2term_kernel<Mode::Down, INTER, INTER>
             <<<(kHidden / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(fg);
         CUDA_CHECK(cudaGetLastError());
     } else {
+        GemmArgs dn_args;
+        dn_args.codes = experts.w2;
+        dn_args.scales = experts.w2_scale;
+        dn_args.factors0 = experts.w2_factor;
+        dn_args.factors1 = experts.w2_factor;
+        dn_args.a = reinterpret_cast<const std::uint16_t*>(ws.act);
+        dn_args.w = ws;
+        dn_args.out = reinterpret_cast<std::uint16_t*>(ws.down);
         launch_wgemm<Mode::Down, INTER, 32, INTER>(dn_args, (kHidden / TN) * max_tiles, stream);
     }
 }
@@ -1200,7 +1214,8 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 const MoeNextGrNorm* next_gr, __nv_bfloat16* y_partial_out) {
+                 const MoeNextGrNorm* next_gr, __nv_bfloat16* y_partial_out,
+                 cudaEvent_t y_shared_ready) {
     if (T <= 0) return;
     if (experts.inter_dim != 512 && experts.inter_dim != 256) {
         throw std::invalid_argument("moe_prefill: inter_dim must be 512 or 256");
@@ -1218,7 +1233,7 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
                                                          ws.wts, ws.counts);
     CUDA_CHECK(cudaGetLastError());
-    const int tm = moe_tile_rows(T);
+    const int tm        = moe_tile_rows(T);
     const int max_tiles = moe_max_tiles_for(T, tm);
     prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
     CUDA_CHECK(cudaGetLastError());
@@ -1227,6 +1242,10 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         launch_moe_prefill_gemms<512>(x, T, tm, max_tiles, experts, ws, stream);
     } else {
         launch_moe_prefill_gemms<256>(x, T, tm, max_tiles, experts, ws, stream);
+    }
+
+    if (y_shared_ready != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, y_shared_ready, 0));
     }
 
     if (y_partial_out != nullptr) {

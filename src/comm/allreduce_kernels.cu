@@ -1,5 +1,7 @@
 #include "comm/allreduce_kernels.cuh"
 
+#include <cuda_fp8.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -42,6 +44,21 @@ __device__ __forceinline__ std::uint16_t ld_cv_u16(const void* ptr) {
     unsigned short v = 0;
     asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
     return static_cast<std::uint16_t>(v);
+}
+
+__device__ __forceinline__ float4 ld_cs_f4(const float4* ptr) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void st_cs_f4(float4* ptr, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
 }
 
 __device__ __forceinline__ std::uint32_t add_bf16x2_bits(std::uint32_t a, std::uint32_t b) {
@@ -204,6 +221,59 @@ __global__ void tp2_signal_and_wait_kernel(DeviceCommHandle handle,
                                            std::uint32_t bytes) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         signal_and_wait_device(handle, slot, bytes);
+    }
+}
+
+__global__ void tp2_signal_stripes_kernel(DeviceCommHandle handle,
+                                          std::uint32_t slot,
+                                          std::uint32_t num_stripes,
+                                          std::uint32_t stripe_bytes,
+                                          std::uint32_t trailer_slot_base) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+
+    const std::uint64_t base_seq = *handle.d_ar_seq;
+    *handle.d_ar_seq             = base_seq + static_cast<std::uint64_t>(num_stripes);
+
+    const DualRailSplit split = compute_dual_rail_split(
+        stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+    const std::uint32_t flags =
+        (split.use_dual_rail ? kRingFlagDualRail : 0u) | kRingFlagSubStripe;
+
+    for (std::uint32_t i = 0; i < num_stripes; ++i) {
+        const std::uint64_t seq = base_seq + 1ull + static_cast<std::uint64_t>(i);
+        RingCmd* cmd            = &handle.d_ring[ring_index(seq)];
+        cmd->slot               = slot;
+        cmd->bytes              = stripe_bytes;
+        cmd->flags              = flags;
+        cmd->byte_offset        = i * stripe_bytes;
+        cmd->trailer_slot       = trailer_slot_base + i;
+
+        __threadfence_system();
+        st_release_sys_u64(&cmd->seq, seq);
+    }
+}
+
+__global__ void tp2_wait_stripe_kernel(DeviceCommHandle handle,
+                                       std::uint32_t trailer_slot,
+                                       std::uint32_t seq_back_offset,
+                                       std::uint32_t stripe_bytes) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+
+    const std::uint64_t expected_seq =
+        (*handle.d_ar_seq) - static_cast<std::uint64_t>(seq_back_offset);
+    const DualRailSplit split = compute_dual_rail_split(
+        stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+
+    const std::uint64_t* trailer_a = &handle.d_rx_trailer_a[trailer_slot].seq;
+    while (ld_acquire_sys_u64(trailer_a) != expected_seq) {
+        __nanosleep(32);
+    }
+
+    if (split.use_dual_rail) {
+        const std::uint64_t* trailer_b = &handle.d_rx_trailer_b[trailer_slot].seq;
+        while (ld_acquire_sys_u64(trailer_b) != expected_seq) {
+            __nanosleep(32);
+        }
     }
 }
 
@@ -556,12 +626,13 @@ __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Fused BF16 AllReduce sum + 4-stream GR residual write + next-layer gr_norm.
+// Fused BF16 AllReduce sum + 4-stream GR residual write + next-layer gr_norm
+// (+ optional block-64 E4M3 A8 activation quantization & streaming X access).
 // Grid: T CTAs (1 CTA per token), Block: 256 threads (8 warps, 8 contiguous dims/thread).
-// Matches kernels/gr/gr.cu::gr_norm_kernel math & warp-reduction order bit-for-bit.
+// Matches kernels/gr/gr.cu::gr_norm_kernel and kernels/linear/fp8/fp8_a8.cu bit-for-bit.
 // Note: `inj` and `inj_out` are NOT __restrict__ because callers may alias inj_out == inj.
 // ---------------------------------------------------------------------------
-template <bool Inject, bool Tp2>
+template <bool Inject, bool Tp2, bool QuantA8, bool StreamX>
 __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
     const __nv_bfloat16* __restrict__ tx,
     const __nv_bfloat16* __restrict__ rx,
@@ -570,7 +641,10 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
     const float* __restrict__ hc_norm,
     const __nv_bfloat16* __restrict__ inject,
     __nv_bfloat16* __restrict__ Xn,
-    float* inj_out) {
+    float* inj_out,
+    std::uint8_t* __restrict__ xn_q_codes,
+    float* __restrict__ xn_q_scales,
+    std::int32_t T_tokens) {
     constexpr int kWarps = kBulkThreads / 32;  // 8
     __shared__ float s_sq[kGrStreams][kWarps];
     __shared__ float4 s_dot[Inject ? kWarps : 1];
@@ -632,8 +706,15 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
     for (int s = 0; s < kGrStreams; ++s) {
         const std::size_t soff = static_cast<std::size_t>(s) * kGrHidden + d0;
         auto* x4               = reinterpret_cast<float4*>(xt + soff);
-        const float4 cur0      = x4[0];
-        const float4 cur1      = x4[1];
+        float4 cur0;
+        float4 cur1;
+        if constexpr (StreamX) {
+            cur0 = ld_cs_f4(x4);
+            cur1 = ld_cs_f4(x4 + 1);
+        } else {
+            cur0 = x4[0];
+            cur1 = x4[1];
+        }
         const float ws         = w[s];
 
         float xn_v[8];
@@ -646,8 +727,15 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
         xn_v[6] = fmaf(ws, y[6], cur1.z);
         xn_v[7] = fmaf(ws, y[7], cur1.w);
 
-        x4[0] = make_float4(xn_v[0], xn_v[1], xn_v[2], xn_v[3]);
-        x4[1] = make_float4(xn_v[4], xn_v[5], xn_v[6], xn_v[7]);
+        const float4 out0 = make_float4(xn_v[0], xn_v[1], xn_v[2], xn_v[3]);
+        const float4 out1 = make_float4(xn_v[4], xn_v[5], xn_v[6], xn_v[7]);
+        if constexpr (StreamX) {
+            st_cs_f4(x4, out0);
+            st_cs_f4(x4 + 1, out1);
+        } else {
+            x4[0] = out0;
+            x4[1] = out1;
+        }
 
         float sq = 0.0f;
 #pragma unroll
@@ -673,7 +761,7 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
         for (int i = 0; i < 8; i += 2) {
             const __nv_bfloat16 lo = __float2bfloat16_rn(xn_v[i] * inv_rms * h[i]);
             const __nv_bfloat16 hi = __float2bfloat16_rn(xn_v[i + 1] * inv_rms * h[i + 1]);
-            if constexpr (Inject) {
+            if constexpr (Inject || QuantA8) {
                 rounded[i]     = __bfloat162float(lo);
                 rounded[i + 1] = __bfloat162float(hi);
             }
@@ -682,6 +770,45 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
         }
         *reinterpret_cast<uint4*>(xnt + soff) =
             make_uint4(packed[0], packed[1], packed[2], packed[3]);
+
+        if constexpr (QuantA8) {
+            constexpr float kInvFp8Max    = 1.0F / 448.0F;
+            constexpr float kHolderFactor = 448.0F / 60000.0F;
+            const float a0 = fabsf(rounded[0]), a1 = fabsf(rounded[1]);
+            const float a2 = fabsf(rounded[2]), a3 = fabsf(rounded[3]);
+            const float a4 = fabsf(rounded[4]), a5 = fabsf(rounded[5]);
+            const float a6 = fabsf(rounded[6]), a7 = fabsf(rounded[7]);
+            float maximum = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)),
+                                  fmaxf(fmaxf(a4, a5), fmaxf(a6, a7)));
+            float l1      = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            const unsigned qmask = 0xffu << (static_cast<unsigned>(tid) & 24u);
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                maximum = fmaxf(maximum, __shfl_xor_sync(qmask, maximum, off, 8));
+                l1 += __shfl_xor_sync(qmask, l1, off, 8);
+            }
+            const float scale   = maximum > 0.0F
+                                      ? fmaxf(maximum * kInvFp8Max, l1 * kHolderFactor)
+                                      : 0.0F;
+            const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+            const std::uint16_t p0 = __nv_cvt_float2_to_fp8x2(
+                make_float2(rounded[0] * inverse, rounded[1] * inverse), __NV_SATFINITE, __NV_E4M3);
+            const std::uint16_t p1 = __nv_cvt_float2_to_fp8x2(
+                make_float2(rounded[2] * inverse, rounded[3] * inverse), __NV_SATFINITE, __NV_E4M3);
+            const std::uint16_t p2 = __nv_cvt_float2_to_fp8x2(
+                make_float2(rounded[4] * inverse, rounded[5] * inverse), __NV_SATFINITE, __NV_E4M3);
+            const std::uint16_t p3 = __nv_cvt_float2_to_fp8x2(
+                make_float2(rounded[6] * inverse, rounded[7] * inverse), __NV_SATFINITE, __NV_E4M3);
+            const uint2 q_packed = make_uint2(
+                static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16),
+                static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16));
+            *reinterpret_cast<uint2*>(xn_q_codes + t * kGrWidth + soff) = q_packed;
+            if ((tid & 7) == 0) {
+                const std::size_t kb =
+                    static_cast<std::size_t>(s) * 32u + static_cast<std::size_t>(tid >> 3);
+                xn_q_scales[kb * static_cast<std::size_t>(T_tokens) + t] = scale;
+            }
+        }
 
         if constexpr (Inject) {
 #pragma unroll
@@ -701,6 +828,12 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
                 for (int i = 0; i < 8; ++i) dot[r] = fmaf(wf[i], rounded[i], dot[r]);
             }
         }
+    }
+
+    if constexpr (!QuantA8) {
+        (void)xn_q_codes;
+        (void)xn_q_scales;
+        (void)T_tokens;
     }
 
     if constexpr (Inject) {
@@ -731,6 +864,32 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_sum_gr_write_norm_kernel(
         (void)s_dot;
         (void)inject;
         (void)inj_out;
+    }
+}
+
+template <bool Inject, bool QuantA8>
+void launch_sum_gr_write_norm_stripe_impl(cudaStream_t stream,
+                                          const __nv_bfloat16* tx,
+                                          const __nv_bfloat16* rx,
+                                          const float* inj,
+                                          float* X,
+                                          const GrNormNextQuantParams& next_norm,
+                                          std::int32_t T_stripe,
+                                          bool stream_x) {
+    const __nv_bfloat16* inject_ptr = Inject ? next_norm.inject : nullptr;
+    float* inj_out_ptr              = Inject ? next_norm.inj_out : nullptr;
+    std::uint8_t* q_codes_ptr       = QuantA8 ? next_norm.Xn_q_codes : nullptr;
+    float* q_scales_ptr             = QuantA8 ? next_norm.Xn_q_scales : nullptr;
+    if (stream_x) {
+        tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, true>
+            <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                q_codes_ptr, q_scales_ptr, T_stripe);
+    } else {
+        tp2_sum_gr_write_norm_kernel<Inject, true, QuantA8, false>
+            <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
+                tx, rx, inj, X, next_norm.hc_norm, inject_ptr, next_norm.Xn, inj_out_ptr,
+                q_codes_ptr, q_scales_ptr, T_stripe);
     }
 }
 
@@ -953,12 +1112,15 @@ void launch_tp2_allreduce_gr_write_norm(cudaStream_t stream,
 
     if (handle.world_size <= 1) {
         if (has_inject) {
-            tp2_sum_gr_write_norm_kernel<true, false><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
-                partial_in, nullptr, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn,
-                next_norm.inj_out);
+            tp2_sum_gr_write_norm_kernel<true, false, false, false>
+                <<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                    partial_in, nullptr, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn,
+                    next_norm.inj_out, nullptr, nullptr, T);
         } else {
-            tp2_sum_gr_write_norm_kernel<false, false><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
-                partial_in, nullptr, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr);
+            tp2_sum_gr_write_norm_kernel<false, false, false, false>
+                <<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                    partial_in, nullptr, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr,
+                    nullptr, nullptr, T);
         }
         return;
     }
@@ -982,11 +1144,149 @@ void launch_tp2_allreduce_gr_write_norm(cudaStream_t stream,
     tp2_signal_and_wait_kernel<<<1, 32, 0, stream>>>(
         handle, slot, static_cast<std::uint32_t>(bytes));
     if (has_inject) {
-        tp2_sum_gr_write_norm_kernel<true, true><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
-            tx, rx, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn, next_norm.inj_out);
+        tp2_sum_gr_write_norm_kernel<true, true, false, false>
+            <<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                tx, rx, inj, X, next_norm.hc_norm, next_norm.inject, next_norm.Xn,
+                next_norm.inj_out, nullptr, nullptr, T);
     } else {
-        tp2_sum_gr_write_norm_kernel<false, true><<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
-            tx, rx, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr);
+        tp2_sum_gr_write_norm_kernel<false, true, false, false>
+            <<<static_cast<unsigned>(T), kBulkThreads, 0, stream>>>(
+                tx, rx, inj, X, next_norm.hc_norm, nullptr, next_norm.Xn, nullptr,
+                nullptr, nullptr, T);
+    }
+}
+
+void launch_tp2_signal_stripes(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               std::uint32_t slot,
+                               std::uint32_t num_stripes,
+                               std::uint32_t stripe_bytes,
+                               std::uint32_t trailer_slot_base) {
+    if (handle.world_size <= 1) { return; }
+    if (handle.d_slab_base == nullptr) {
+        throw std::logic_error("launch_tp2_signal_stripes: DeviceCommHandle is uninitialized");
+    }
+    if (!is_valid_slot(slot)) {
+        throw std::out_of_range("launch_tp2_signal_stripes: invalid slot " + std::to_string(slot));
+    }
+    if (num_stripes < 1u || num_stripes > 16u) {
+        throw std::invalid_argument("launch_tp2_signal_stripes: num_stripes must be in [1, 16]");
+    }
+    if (stripe_bytes == 0u) {
+        throw std::invalid_argument("launch_tp2_signal_stripes: stripe_bytes must be > 0");
+    }
+    if (trailer_slot_base > kSmallSlots || num_stripes > kSmallSlots - trailer_slot_base) {
+        throw std::out_of_range(
+            "launch_tp2_signal_stripes: trailer_slot_base + num_stripes exceeds kSmallSlots");
+    }
+    if (static_cast<std::size_t>(num_stripes) * static_cast<std::size_t>(stripe_bytes) >
+        slot_capacity(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_signal_stripes: total stripe bytes exceed slot capacity");
+    }
+
+    tp2_signal_stripes_kernel<<<1, 32, 0, stream>>>(
+        handle, slot, num_stripes, stripe_bytes, trailer_slot_base);
+}
+
+void launch_tp2_wait_stripe(cudaStream_t stream,
+                            const DeviceCommHandle& handle,
+                            std::uint32_t trailer_slot,
+                            std::uint32_t seq_back_offset,
+                            std::uint32_t stripe_bytes) {
+    if (handle.world_size <= 1) { return; }
+    if (handle.d_slab_base == nullptr) {
+        throw std::logic_error("launch_tp2_wait_stripe: DeviceCommHandle is uninitialized");
+    }
+    if (!is_valid_slot(trailer_slot)) {
+        throw std::out_of_range("launch_tp2_wait_stripe: invalid trailer_slot " +
+                                std::to_string(trailer_slot));
+    }
+    if (stripe_bytes == 0u) {
+        throw std::invalid_argument("launch_tp2_wait_stripe: stripe_bytes must be > 0");
+    }
+
+    tp2_wait_stripe_kernel<<<1, 32, 0, stream>>>(
+        handle, trailer_slot, seq_back_offset, stripe_bytes);
+}
+
+void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
+                                         const DeviceCommHandle& handle,
+                                         std::uint32_t slot,
+                                         std::int32_t token_offset,
+                                         std::int32_t T_stripe,
+                                         const float* inj,
+                                         float* X,
+                                         const GrNormNextQuantParams& next_norm,
+                                         bool stream_x) {
+    if (T_stripe <= 0) { return; }
+    if (handle.world_size <= 1 || handle.d_slab_base == nullptr) {
+        throw std::logic_error(
+            "launch_tp2_sum_gr_write_norm_stripe requires initialized TP=2 DeviceCommHandle");
+    }
+    if (!is_valid_slot(slot)) {
+        throw std::out_of_range("launch_tp2_sum_gr_write_norm_stripe: invalid slot " +
+                                std::to_string(slot));
+    }
+    if (token_offset < 0) {
+        throw std::invalid_argument("launch_tp2_sum_gr_write_norm_stripe: negative token_offset");
+    }
+
+    const std::size_t end_bytes =
+        (static_cast<std::size_t>(token_offset) + static_cast<std::size_t>(T_stripe)) *
+        kGrHidden * sizeof(__nv_bfloat16);
+    if (end_bytes > slot_capacity(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_sum_gr_write_norm_stripe: stripe range exceeds slot capacity");
+    }
+
+    const bool has_inject = (next_norm.inject != nullptr);
+    const bool quant_a8   = (next_norm.Xn_q_codes != nullptr);
+    if (inj == nullptr || X == nullptr || next_norm.hc_norm == nullptr ||
+        next_norm.Xn == nullptr || (has_inject && next_norm.inj_out == nullptr) ||
+        (quant_a8 && next_norm.Xn_q_scales == nullptr)) {
+        throw std::invalid_argument("launch_tp2_sum_gr_write_norm_stripe: null pointer");
+    }
+    if (!is_16b_aligned_host(inj) || !is_16b_aligned_host(X) ||
+        !is_16b_aligned_host(next_norm.hc_norm) || !is_16b_aligned_host(next_norm.Xn) ||
+        (has_inject &&
+         (!is_16b_aligned_host(next_norm.inject) || !is_16b_aligned_host(next_norm.inj_out)))) {
+        throw std::invalid_argument(
+            "launch_tp2_sum_gr_write_norm_stripe: pointers must be 16-byte aligned");
+    }
+    if (quant_a8 &&
+        (((reinterpret_cast<std::uintptr_t>(next_norm.Xn_q_codes) & 7u) != 0u) ||
+         ((reinterpret_cast<std::uintptr_t>(next_norm.Xn_q_scales) & 3u) != 0u))) {
+        throw std::invalid_argument(
+            "launch_tp2_sum_gr_write_norm_stripe: Xn_q_codes/Xn_q_scales misaligned");
+    }
+    if (static_cast<const void*>(X) == handle.tx_buf(slot) ||
+        static_cast<const void*>(next_norm.Xn) == handle.tx_buf(slot)) {
+        throw std::invalid_argument(
+            "launch_tp2_sum_gr_write_norm_stripe: output buffer must not alias handle.tx_buf(slot)");
+    }
+
+    const auto* tx = handle.tx_buf_as<const __nv_bfloat16>(slot) +
+                     static_cast<std::size_t>(token_offset) * kGrHidden;
+    const auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot) +
+                     static_cast<std::size_t>(token_offset) * kGrHidden;
+
+    if (has_inject) {
+        if (quant_a8) {
+            launch_sum_gr_write_norm_stripe_impl<true, true>(
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+        } else {
+            launch_sum_gr_write_norm_stripe_impl<true, false>(
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+        }
+    } else {
+        if (quant_a8) {
+            launch_sum_gr_write_norm_stripe_impl<false, true>(
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+        } else {
+            launch_sum_gr_write_norm_stripe_impl<false, false>(
+                stream, tx, rx, inj, X, next_norm, T_stripe, stream_x);
+        }
     }
 }
 

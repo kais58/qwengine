@@ -144,7 +144,7 @@ public:
     void embed(const StepIo& io, cudaStream_t s);
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
                bool capture_dflash = true, bool skip_attn_gr_norm = false,
-               const GrWeights* next_attn_gr = nullptr);
+               const GrWeights* next_attn_gr = nullptr, bool skip_attn_gr_read = false);
     void all_layers(const StepIo& io, cudaStream_t s,
                     const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
@@ -223,6 +223,10 @@ private:
 
     cudaStream_t fork_aux(Pass pass, int32_t T, cudaStream_t s);
     void join_aux(cudaStream_t s);
+    bool can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot, const GrWeights* next_gr,
+                            bool ablate) const;
+    void tp2_ar_gr_read_pipelined(std::uint32_t slot, const __nv_bfloat16* tx_ptr, float* target_X,
+                                  int32_t T, const GrWeights& next_gr, cudaStream_t s);
 
     ForwardContext ctx_;
     cudaEvent_t bg_fork_  = nullptr;

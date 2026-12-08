@@ -114,9 +114,10 @@ inline LinearEpilogueParams linear_gr_mix(__nv_bfloat16* mix, const __nv_bfloat1
 // FP8 row-scaled weights.
 
 enum class Fp8LinearPath : std::uint8_t {
-    Auto,  // measured per-shape threshold
-    A16,   // force BF16 activations (every registered shape)
-    A8,    // force E4M3 activations (throws for lm_head, which has no A8 path)
+    Auto,            // measured per-shape threshold
+    A16,             // force BF16 activations (every registered shape)
+    A8,              // force E4M3 activations (throws for lm_head, which has no A8 path)
+    A8Prequantized,  // use caller-populated block-64 E4M3 codes + scales in workspace
 };
 
 // True when (n, k, epilogue) is in the FP8 registry.
