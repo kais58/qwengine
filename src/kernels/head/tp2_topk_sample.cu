@@ -35,14 +35,14 @@ __device__ __forceinline__ unsigned long long entry_to_key(LocalTopKEntry e) {
     return sampling_sort_key(e.logit, e.token_id);
 }
 
-template <bool Batched>
+template <bool Batched, bool TreeMode = false>
 __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     const float* __restrict__ logits, std::int32_t V_local, std::int32_t vocab_offset,
     std::int32_t K, const SamplingConfig* __restrict__ cfgs,
     const std::uint32_t* __restrict__ token_counts_single,
     const std::uint32_t* const* __restrict__ token_counts_per_row,
     LocalTopKEntry* __restrict__ out_topk, const std::int32_t* __restrict__ drafts,
-    std::int32_t verify_width) {
+    std::int32_t verify_width, const SpecTreeDesc* __restrict__ tree = nullptr) {
     const int t    = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -65,7 +65,19 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
         }
     }
 
-    const int col = drafts && penalties ? t % verify_width : 0;
+    int col = 0;
+    std::int32_t tree_overlay[kSpecTreeMaxDepth];
+    if constexpr (TreeMode) {
+        if (penalties && tree != nullptr && t < tree->num_nodes) {
+            const int d = tree->depth[t];
+            col         = (d > 0 && d < kSpecTreeMaxDepth) ? d : 0;
+            for (int dd = 1; dd <= col; ++dd) {
+                tree_overlay[dd - 1] = tree->tokens[tree->ancestors[t][dd]];
+            }
+        }
+    } else {
+        col = drafts && penalties ? t % verify_width : 0;
+    }
     const int cap          = V_local < K ? V_local : K;
     const std::int64_t row = static_cast<std::int64_t>(t) * V_local;
 
@@ -86,7 +98,11 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
                     const std::int32_t c = counts_i32[global_id];
                     cnt = c > 0 ? static_cast<std::uint32_t>(c) : 0u;
                 }
-                for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
+                if constexpr (TreeMode) {
+                    for (int j = 0; j < col; ++j) cnt += tree_overlay[j] == global_id;
+                } else {
+                    for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
+                }
                 if (cnt > 0u) x -= pres;
                 if (freq != 0.0f) x -= freq * static_cast<float>(cnt);
             }
@@ -271,8 +287,20 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
     validate_topk_args(logits, T, V_local, vocab_offset, K, out_topk, "head_local_topk_batched");
     if (verify_width < 1 || T % verify_width != 0) throw std::invalid_argument("invalid top-k row layout");
     if (T == 0) return;
-    head_local_topk_kernel<true><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
+    head_local_topk_kernel<true, false><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
         logits, V_local, vocab_offset, K, cfgs_per_row, nullptr, token_counts_per_row, out_topk, drafts, verify_width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_local,
+                          std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
+                          const SpecTreeDesc* tree_dev, LocalTopKEntry* out_topk,
+                          cudaStream_t stream) {
+    validate_topk_args(logits, M, V_local, vocab_offset, K, out_topk, "head_local_topk_tree");
+    if (M == 0) return;
+    head_local_topk_kernel<false, true><<<static_cast<unsigned>(M), kLocalTopKThreads, 0, stream>>>(
+        logits, V_local, vocab_offset, K, cfg_dev, nullptr, nullptr, out_topk, nullptr, 1,
+        tree_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

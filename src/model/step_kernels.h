@@ -3,6 +3,7 @@
 // Small device-side glue for decode/verify steps: round transition after acceptance, selection of
 // the accepted column's MTP state, and single-token step bookkeeping.
 #include "core/model_dims.h"
+#include "kernels/common/spec_tree.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
@@ -249,5 +250,62 @@ void step_gather_rows_f32(const float* src, const PackedRowGatherTable& table, i
                           float* dst, cudaStream_t s);
 void step_scatter_ple_history(int32_t* ple_history_pool, const PackedPleHistoryTable& table,
                               cudaStream_t s);
+
+// ---------------------------------------------------------------------------------------------
+// Speculative tree (B=1, M <= 16) device I/O & lossless exact tree verification kernels.
+
+struct alignas(16) TreeStepInDev {
+  kernels::SpecTreeDesc tree;
+  int32_t positions[kernels::kSpecTreeMaxNodes];  // pos0 + depth[u] for u < num_nodes, -1 else
+  int32_t forced_token;                           // -1 for normal sampling
+  int32_t enable_dflash;                          // 1 if next tree should be drafted
+  uint32_t seq_step;                              // RNG counter for DFlash2
+  int32_t rope_delta;                             // vision 3D mRoPE delta
+  kernels::SamplingConfig cfg;
+};
+
+struct alignas(16) TreeStepOutDev {
+  int32_t licensed[kernels::kSpecTreeMaxDepth];
+  int32_t licensed_count;
+  int32_t accepted;
+  int32_t anchor;
+  int32_t pad0;
+  kernels::SpecTreeCommit commit;
+  kernels::SpecTreeDesc next_tree;
+  int32_t next_spine_drafts[kernels::kDflashDraftSlots];
+  int32_t pad1;
+};
+
+static_assert(sizeof(TreeStepInDev) % 16 == 0, "TreeStepInDev must be 16B-aligned");
+static_assert(sizeof(TreeStepOutDev) % 16 == 0, "TreeStepOutDev must be 16B-aligned");
+
+void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
+                    const int32_t* state_block_tables, int32_t max_pages_per_seq,
+                    kernels::SamplingConfig* seq_cfg_out, int32_t* block_table_out,
+                    cudaStream_t s);
+
+// Exact greedy argmax / lossless without-replacement SpecInfer+Sequoia tree verify-accept.
+// Populates out->{licensed, licensed_count, accepted, anchor, commit}, updates token_counts, and
+// advances device PLE history along commit.path[0..count-1].
+void step_tree_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                             const kernels::LocalTopKEntry* peer_topk, int32_t K,
+                             const TreeStepInDev* in, const kernels::SamplingConfig* seq_cfg,
+                             TreeStepOutDev* out,
+                             const kernels::DraftDistribution* slot_tree_dists,
+                             int32_t* ple_history_dev, int32_t eos_token, cudaStream_t s);
+
+// Compacts winning commit.path[0..count-1] rows from ws.dflash_feat into ws.dflash_feat_tree.
+void step_gather_dflash_taps(const __nv_bfloat16* dflash_feat,
+                             const kernels::SpecTreeCommit* commit, __nv_bfloat16* dst_feat,
+                             cudaStream_t s);
+
+// Scatters newly drafted per-node DraftDistributions [16] into slot_tree_dists_pool[slot * 16]
+// AND mirrors the child-0 spine into slot_linear_dists_pool[slot * 8] for seamless B=1 -> B>1.
+void step_scatter_slot_tree_dists(const int32_t* active_slot_dev, const int32_t* enable_dflash_dev,
+                                  const kernels::SpecTreeDesc* next_tree_dev,
+                                  const kernels::DraftDistribution* tmp_tree_dists,
+                                  kernels::DraftDistribution* slot_tree_dists_pool,
+                                  kernels::DraftDistribution* slot_linear_dists_pool,
+                                  cudaStream_t s);
 
 }  // namespace qwengine::model

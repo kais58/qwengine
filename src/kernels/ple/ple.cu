@@ -238,6 +238,68 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_packed
         *reinterpret_cast<const uint4*>(out);
 }
 
+// Tree n-gram hash + gather + BF16 dequant: grid = M, block = 256.
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_tree_kernel(
+    PleDeviceTable table, const SpecTreeDesc* __restrict__ tree,
+    const std::int32_t* __restrict__ history_dev_pool, __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tree             = pdl_coherent(tree);
+    history_dev_pool = pdl_coherent(history_dev_pool);
+
+    const int u    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int head = tid >> 4;
+    const int sub  = tid & 15;
+
+    const std::int32_t slot = tree->active_slot;
+    if (slot < 0 || u >= tree->num_nodes) {
+        *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(u) * kHidden + tid * 8) =
+            make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+
+    const std::int32_t* seq_hist = history_dev_pool + static_cast<std::int64_t>(slot) * 2;
+    const std::int32_t p1        = seq_hist[0];
+    const std::int32_t p2        = seq_hist[1];
+
+    const std::int32_t x0     = tree->tokens[u];
+    const int par1            = (u == 0) ? -1 : tree->parent[u];
+    const std::int32_t h1     = (par1 < 0) ? p1 : tree->tokens[par1];
+    const int par2            = (par1 <= 0) ? -1 : tree->parent[par1];
+    const std::int32_t h2_raw = (par1 < 0) ? p2 : ((par2 < 0) ? p1 : tree->tokens[par2]);
+    const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
+
+    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
+                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
+    const std::int64_t mixed =
+        (head < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
+    const std::uint64_t row =
+        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+
+    const std::uint8_t* src =
+        table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;
+    const uint2 q = *reinterpret_cast<const uint2*>(src);
+
+    const float scale            = table.weight_scale;
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        __nv_fp8x2_e4m3 lo, hi;
+        lo.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
+        hi.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
+        const float2 a  = static_cast<float2>(lo);
+        const float2 b2 = static_cast<float2>(hi);
+        out[4 * i + 0]  = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1]  = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2]  = __float2bfloat16_rn(b2.x * scale);
+        out[4 * i + 3]  = __float2bfloat16_rn(b2.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(u) * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
 // ---------------------------------------------------------------- ple_mix
 
 inline constexpr int kMixThreads   = 256;
@@ -628,6 +690,98 @@ __global__ void ple_fold_packed_kernel(__nv_bfloat16* conv_state_pool,
     }
 }
 
+__launch_bounds__(kConvThreads) __global__ void ple_conv_tree_kernel(
+    float* X, const __nv_bfloat16* V, const float* conv_weight,
+    const __nv_bfloat16* conv_state_pool, const __nv_bfloat16* c_record, const float* gate_sig,
+    const SpecTreeDesc* __restrict__ tree, std::int32_t M) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
+    tree     = pdl_coherent(tree);
+
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(M) * kChunksPerToken) { return; }
+    const int u     = static_cast<int>(idx / kChunksPerToken);
+    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(u) * kChunksPerToken);
+    const int slot  = tree->active_slot;
+    if (slot < 0 || u >= tree->num_nodes) { return; }
+
+    const int ch0 = chunk * 8;
+    const int s   = ch0 / kHidden;
+    const int d0  = ch0 - s * kHidden;
+
+    const float sig = gate_sig[u * dims::kStreams + s];
+    float v[8];
+    bf16x8_to_float(
+        *reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(u) * kHidden + d0), v);
+
+    const __nv_bfloat16* seq_conv_state =
+        conv_state_pool + static_cast<std::int64_t>(slot) * kPleConvState * kStreamHidden;
+    const int depth = tree->depth[u];
+
+    float taps[dims::kPleConvTaps][8];
+#pragma unroll
+    for (int j = 0; j < dims::kPleConvTaps; ++j) {
+        const int p = depth - kPleConvState + j * dims::kPleConvDilation;
+        const __nv_bfloat16* src =
+            p >= 0 ? (c_record + static_cast<std::int64_t>(tree->ancestors[u][p]) * kStreamHidden)
+                   : (seq_conv_state + (kPleConvState + p) * kStreamHidden);
+        bf16x8_to_float(*reinterpret_cast<const uint4*>(src + ch0), taps[j]);
+    }
+
+    float* x         = X + static_cast<std::int64_t>(u) * kStreamHidden + ch0;
+    const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float4 wt = wv[e];
+        float acc       = 0.0f;
+        acc             = fmaf(wt.x, taps[0][e], acc);
+        acc             = fmaf(wt.y, taps[1][e], acc);
+        acc             = fmaf(wt.z, taps[2][e], acc);
+        acc             = fmaf(wt.w, taps[3][e], acc);
+        const float gv  = round_bf16(sig * v[e]);
+        const float act = acc / (1.0f + expf(-acc));
+        x[e] += gv + act;
+    }
+}
+
+__global__ void ple_fold_tree_kernel(__nv_bfloat16* conv_state_pool, const __nv_bfloat16* c_record,
+                                     const SpecTreeCommit* __restrict__ commit) {
+    pdl_wait();
+    pdl_trigger();
+    c_record        = pdl_coherent(c_record);
+    commit          = pdl_coherent(commit);
+    const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (chunk >= kChunksPerToken) { return; }
+    const int slot = commit->active_slot;
+    if (slot < 0) { return; }
+    int n = commit->count;
+    n     = n < 0 ? 0 : (n > kSpecTreeMaxDepth ? kSpecTreeMaxDepth : n);
+    if (n == 0) { return; }
+
+    __nv_bfloat16* conv_state =
+        conv_state_pool + static_cast<std::int64_t>(slot) * kPleConvState * kStreamHidden;
+    const int ch0 = chunk * 8;
+    uint4 out_vals[kPleConvState];
+#pragma unroll
+    for (int i = 0; i < kPleConvState; ++i) {
+        const int j = n + i;
+        if (j < kPleConvState) {
+            out_vals[i] = *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0);
+        } else {
+            const int node = commit->path[j - kPleConvState];
+            out_vals[i]    = *reinterpret_cast<const uint4*>(
+                c_record + static_cast<std::int64_t>(node) * kStreamHidden + ch0);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kPleConvState; ++i) {
+        *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = out_vals[i];
+    }
+}
+
 // Single vectorized kernel copying PLE conv state [9][8192] + QSA indexer rings [L][16][128].
 template <bool Save>
 __launch_bounds__(256) __global__ void ple_checkpoint_copy_kernel(
@@ -1008,6 +1162,49 @@ void ple_mix_packed(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                                static_cast<unsigned int>(seqs.num_seqs)),
                           dim3(kFoldThreads), 0, stream, conv_state_pool,
                           static_cast<const __nv_bfloat16*>(c_record), seqs));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant_tree(const PleDeviceTable& table, const SpecTreeDesc* tree_dev,
+                             std::int32_t M, const std::int32_t* history_dev_pool,
+                             __nv_bfloat16* E, cudaStream_t stream) {
+    if (M <= 0) { return; }
+    if (table.data == nullptr || tree_dev == nullptr || history_dev_pool == nullptr ||
+        E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant_tree: null pointer");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_fp8_tree_kernel, dim3(static_cast<unsigned int>(M)),
+                          dim3(kDequantThreads), 0, stream, table, tree_dev, history_dev_pool, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_mix_tree(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
+                  __nv_bfloat16* conv_state_pool, __nv_bfloat16* c_record,
+                  const SpecTreeDesc* tree_dev, std::int32_t M, void* workspace,
+                  std::size_t workspace_bytes, cudaStream_t stream) {
+    if (M <= 0) { return; }
+    if (workspace_bytes < ple_mix_workspace_bytes(M)) {
+        throw std::invalid_argument("ple_mix_tree: workspace too small");
+    }
+    auto* gate_sig = static_cast<float*>(workspace);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(M)),
+                          dim3(kMixThreads), 0, stream, static_cast<const float*>(X), K, V, w,
+                          c_record, gate_sig));
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t items = static_cast<std::int64_t>(M) * kChunksPerToken;
+    CUDA_CHECK(pdl_launch(ple_conv_tree_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
+                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight,
+                          static_cast<const __nv_bfloat16*>(conv_state_pool),
+                          static_cast<const __nv_bfloat16*>(c_record),
+                          static_cast<const float*>(gate_sig), tree_dev, M));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_fold_tree(__nv_bfloat16* conv_state_pool, const __nv_bfloat16* c_record,
+                   const SpecTreeCommit* commit_dev, cudaStream_t stream) {
+    CUDA_CHECK(pdl_launch(ple_fold_tree_kernel, dim3(div_up(kChunksPerToken, kFoldThreads)),
+                          dim3(kFoldThreads), 0, stream, conv_state_pool, c_record, commit_dev));
     CUDA_CHECK(cudaGetLastError());
 }
 

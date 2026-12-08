@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -30,7 +31,7 @@ struct alignas(16) DraftInitScratch {
     int32_t anchor;
     int32_t pos0;
     uint32_t seq;
-    int32_t pad0;
+    int32_t active_slot;
     k::SamplingConfig cfg;
     int32_t drafts[k::kDflashDraftSlots];
     float draft_conf[k::kDflashDraftSlots];
@@ -50,7 +51,7 @@ struct alignas(16) BatchDraftInitScratch {
 
 struct BatchDevLayout {
     std::size_t in, out, seq_cfgs, row_cfgs, block_tables, batch_dists, slot_dists, counts,
-        draft_init, draft_init_batch, total;
+        draft_init, draft_init_batch, tree_in, tree_out, tmp_tree_dists, slot_tree_dists, total;
 };
 
 BatchDevLayout build_dev_layout(int32_t max_running, int32_t max_pages_per_seq) {
@@ -73,6 +74,15 @@ BatchDevLayout build_dev_layout(int32_t max_running, int32_t max_pages_per_seq) 
     off = align_up(off + sizeof(DraftInitScratch));
     l.draft_init_batch = off;
     off = align_up(off + sizeof(BatchDraftInitScratch));
+    l.tree_in = off;
+    off = align_up(off + sizeof(TreeStepInDev));
+    l.tree_out = off;
+    off = align_up(off + sizeof(TreeStepOutDev));
+    l.tmp_tree_dists = off;
+    off = align_up(off + sizeof(k::DraftDistribution) * k::kSpecTreeMaxNodes);
+    l.slot_tree_dists = off;
+    off = align_up(off + sizeof(k::DraftDistribution) * std::size_t(max_running) *
+                             k::kSpecTreeMaxNodes);
     l.total = off;
     return l;
 }
@@ -123,14 +133,27 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
     slot_token_counts_dev_  = reinterpret_cast<int32_t*>(b + l.counts);
     draft_init_dev_         = b + l.draft_init;
     draft_init_batch_dev_   = b + l.draft_init_batch;
+    tree_in_dev_            = reinterpret_cast<TreeStepInDev*>(b + l.tree_in);
+    tree_out_dev_           = reinterpret_cast<TreeStepOutDev*>(b + l.tree_out);
+    tmp_tree_dists_dev_     = reinterpret_cast<k::DraftDistribution*>(b + l.tmp_tree_dists);
+    slot_tree_dists_dev_    = reinterpret_cast<k::DraftDistribution*>(b + l.slot_tree_dists);
 
-    host_      = MappedHostBuffer(align_up(sizeof(BatchStepInDev)) + sizeof(BatchStepOutDev));
-    in_host_   = static_cast<BatchStepInDev*>(host_.data());
-    out_host_  = reinterpret_cast<BatchStepOutDev*>(static_cast<unsigned char*>(host_.data()) +
-                                                    align_up(sizeof(BatchStepInDev)));
-    in_mapped_ = static_cast<const BatchStepInDev*>(host_.device_ptr());
-    out_mapped_ = reinterpret_cast<BatchStepOutDev*>(
-        static_cast<unsigned char*>(host_.device_ptr()) + align_up(sizeof(BatchStepInDev)));
+    const std::size_t host_in_off       = 0;
+    const std::size_t host_out_off      = align_up(sizeof(BatchStepInDev));
+    const std::size_t host_tree_in_off  = host_out_off + align_up(sizeof(BatchStepOutDev));
+    const std::size_t host_tree_out_off = host_tree_in_off + align_up(sizeof(TreeStepInDev));
+    const std::size_t host_total        = host_tree_out_off + sizeof(TreeStepOutDev);
+    host_                               = MappedHostBuffer(host_total);
+    auto* hb                            = static_cast<unsigned char*>(host_.data());
+    auto* db                            = static_cast<unsigned char*>(host_.device_ptr());
+    in_host_                            = reinterpret_cast<BatchStepInDev*>(hb + host_in_off);
+    out_host_                           = reinterpret_cast<BatchStepOutDev*>(hb + host_out_off);
+    in_mapped_                          = reinterpret_cast<const BatchStepInDev*>(db + host_in_off);
+    out_mapped_                         = reinterpret_cast<BatchStepOutDev*>(db + host_out_off);
+    tree_in_host_                       = reinterpret_cast<TreeStepInDev*>(hb + host_tree_in_off);
+    tree_out_host_                      = reinterpret_cast<TreeStepOutDev*>(hb + host_tree_out_off);
+    tree_in_mapped_                     = reinterpret_cast<const TreeStepInDev*>(db + host_tree_in_off);
+    tree_out_mapped_                    = reinterpret_cast<TreeStepOutDev*>(db + host_tree_out_off);
 
     slot_drafts_.assign(std::size_t(max_running_), {});
     slot_draft_conf_.assign(std::size_t(max_running_), {});
@@ -140,8 +163,67 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
         slot_draft_expected_[std::size_t(s)].fill(1.0f);
     }
     slot_draft_count_.assign(std::size_t(max_running_), 0);
+    slot_tree_.assign(std::size_t(max_running_), {});
+    slot_has_tree_.assign(std::size_t(max_running_), false);
     slot_counts_dirty_.assign(std::size_t(max_running_), false);
     slot_ple_history_.assign(std::size_t(max_running_), io::NgramHistory::start(eos_token_));
+
+    // Dynamic lossless speculative tree verification (QWENGINE_SPEC_TREE=0|auto|1):
+    // Default `auto` on TP>1 + DFlash2: uses Adaptive Sequoia Tree (M in [3..8]) on greedy/low-temp
+    // decoding (temp <= 0.35) and high-confidence PromptLookup matches, while retaining V2's
+    // SPEC_CONF linear path on high-temp free prose. Override via QWENGINE_SPEC_TREE=0|auto|1.
+    if (rt_.has_dflash()) {
+        if (rt_.options().tp_size > 1) {
+            spec_tree_mode_ = k::SpecTreeMode::Auto;
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE"); env != nullptr && env[0] != '\0') {
+            const std::string_view sv(env);
+            if (sv == "0" || sv == "off" || sv == "false") {
+                spec_tree_mode_ = k::SpecTreeMode::Off;
+            } else if (sv == "auto") {
+                spec_tree_mode_ = k::SpecTreeMode::Auto;
+            } else {
+                spec_tree_mode_ = k::SpecTreeMode::All;
+            }
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_LINEAR"); env && env[0]) {
+            spec_tree_force_linear_ = (env[0] != '0');
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_MAX_M"); env && env[0]) {
+            spec_tree_max_m_ =
+                std::clamp<int32_t>(std::atoi(env), 3, k::kSpecTreeMaxNodes);
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_MIN_M"); env && env[0]) {
+            spec_tree_min_m_ =
+                std::clamp<int32_t>(std::atoi(env), 3, spec_tree_max_m_);
+        }
+        if (spec_tree_min_m_ > spec_tree_max_m_) spec_tree_min_m_ = spec_tree_max_m_;
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_TEMP"); env && env[0]) {
+            spec_tree_greedy_temp_ = std::max(0.05f, std::strtof(env, nullptr));
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_SHAPE"); env && env[0]) {
+            char* end         = nullptr;
+            const float sc    = std::strtof(env, &end);
+            const float cut   = (end && *end == '/') ? std::strtof(end + 1, nullptr) : 1.0f;
+            if (sc >= 0.0f) spec_tree_sampled_scale_ = sc;
+            if (cut > 0.0f) spec_tree_sampled_cut_ = cut;
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_LAT_SLOPE"); env && env[0]) {
+            spec_tree_lat_slope_ = std::clamp(std::strtof(env, nullptr), 0.1f, 2.5f);
+        }
+        if (const char* env = std::getenv("QWENGINE_SPEC_TREE_PL_MIN_P"); env && env[0]) {
+            spec_tree_pl_min_prob_ = std::clamp(std::strtof(env, nullptr), 0.0f, 1.1f);
+        }
+        if (spec_tree_enabled()) {
+            const char* mode_str = (spec_tree_mode_ == k::SpecTreeMode::Auto) ? "auto" : "all";
+            spdlog::info(
+                "BatchStepRunner B=1 spec tree ({}): M=[{}, {}], greedy_T={:.2f}, "
+                "shape={:.2f}/{:.2f}, lat_slope={:.2f}, pl_min_p={:.2f}, linear={}",
+                mode_str, spec_tree_min_m_, spec_tree_max_m_, spec_tree_greedy_temp_,
+                spec_tree_sampled_scale_, spec_tree_sampled_cut_, spec_tree_lat_slope_,
+                spec_tree_pl_min_prob_, spec_tree_force_linear_ ? 1 : 0);
+        }
+    }
 
     // Causal confidence-based verify width for B == 1 (lossless under Leviathan speculative
     // sampling: verifies draft j while prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau).
@@ -205,6 +287,7 @@ void BatchStepRunner::reset_slot(int32_t active_slot, const io::NgramHistory& hi
     slot_draft_conf_[std::size_t(active_slot)].fill(1.0f);
     slot_draft_expected_[std::size_t(active_slot)].fill(1.0f);
     slot_draft_count_[std::size_t(active_slot)] = 0;
+    slot_has_tree_[std::size_t(active_slot)]    = false;
     slot_ple_history_[std::size_t(active_slot)] = history;
 }
 
@@ -234,6 +317,7 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
     h_init.anchor           = first_token;
     h_init.pos0             = prompt_len;
     h_init.seq              = rt_.next_seq();
+    h_init.active_slot      = active_slot;
     h_init.cfg              = sampling;
     h_init.cfg.token_counts = use_pen ? (slot_token_counts_dev_ + std::size_t(active_slot) * dims::kVocab)
                                       : nullptr;
@@ -242,6 +326,7 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
     }
     if (!use_pen && !rt_.has_dflash()) {
         slot_draft_count_[std::size_t(active_slot)] = 0;
+        slot_has_tree_[std::size_t(active_slot)]    = false;
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync(d_init, &h_init, sizeof(h_init), cudaMemcpyHostToDevice, stream));
@@ -251,6 +336,31 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
 
     if (!rt_.has_dflash()) {
         slot_draft_count_[std::size_t(active_slot)] = 0;
+        slot_has_tree_[std::size_t(active_slot)]    = false;
+        return;
+    }
+
+    if (k::spec_tree_should_dispatch(spec_tree_mode_, sampling.temperature, false, 0)) {
+        rt_.forward().dflash_draft_tree(
+            &d_init->active_slot, &d_init->anchor, &d_init->pos0, nullptr, &d_init->seq,
+            &d_init->cfg, spec_tree_max_m_, spec_tree_greedy_temp_, spec_tree_sampled_scale_,
+            spec_tree_sampled_cut_, &tree_out_dev_->next_tree, tmp_tree_dists_dev_,
+            tree_out_dev_->next_spine_drafts, rt_.options().dflash_use_draft_head, stream);
+        step_scatter_slot_tree_dists(&d_init->active_slot, nullptr, &tree_out_dev_->next_tree,
+                                     tmp_tree_dists_dev_, slot_tree_dists_dev_,
+                                     slot_draft_dists_dev_, stream);
+        CUDA_CHECK(cudaMemcpyAsync(&slot_tree_[std::size_t(active_slot)], &tree_out_dev_->next_tree,
+                                   sizeof(k::SpecTreeDesc), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(slot_drafts_[std::size_t(active_slot)].data(),
+                                   tree_out_dev_->next_spine_drafts,
+                                   sizeof(int32_t) * k::kDflashDraftSlots, cudaMemcpyDeviceToHost,
+                                   stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        slot_draft_conf_[std::size_t(active_slot)].fill(1.0f);
+        slot_draft_expected_[std::size_t(active_slot)].fill(1.0f);
+        slot_draft_count_[std::size_t(active_slot)] = std::clamp<int32_t>(
+            slot_tree_[std::size_t(active_slot)].linear_depth, 0, k::kDflashDraftSlots);
+        slot_has_tree_[std::size_t(active_slot)] = true;
         return;
     }
 
@@ -272,11 +382,18 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     slot_draft_count_[std::size_t(active_slot)] = k::kDflashDraftSlots;
+    slot_has_tree_[std::size_t(active_slot)]    = false;
 }
 
 void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem> items,
                                                 cudaStream_t s) {
     if (items.empty()) return;
+    if (items.size() == 1u && rt_.has_dflash() && items[0].enable_dflash &&
+        k::spec_tree_should_dispatch(spec_tree_mode_, items[0].sampling.temperature, false, 0)) {
+        draft_after_prefill(items[0].active_slot, items[0].first_token, items[0].prompt_len,
+                            items[0].sampling, s);
+        return;
+    }
     const int32_t K = static_cast<int32_t>(items.size());
     if (K > max_running_) {
         throw std::invalid_argument("BatchStepRunner::draft_after_prefill_batch: K > max_running");
@@ -351,6 +468,7 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
         const int32_t slot = items[std::size_t(i)].active_slot;
         slot_draft_conf_[std::size_t(slot)].fill(1.0f);
         slot_draft_expected_[std::size_t(slot)].fill(1.0f);
+        slot_has_tree_[std::size_t(slot)] = false;
         if (h_batch.enable_dflash[i] != 0) {
             std::memcpy(slot_drafts_[std::size_t(slot)].data(),
                         h_drafts.data() + std::size_t(i) * k::kDflashDraftSlots,
@@ -362,7 +480,39 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
     }
 }
 
-void BatchStepRunner::reset_graphs() { graphs_.clear(); }
+void BatchStepRunner::reset_graphs() {
+    graphs_.clear();
+    tree_graphs_.clear();
+}
+
+int32_t BatchStepRunner::select_tree_bucket(const k::SpecTreeDesc& tree) const noexcept {
+    // Empirically measured B=1 real-text step latency relative to M=8 (17.5 ms) on 2x DGX Spark:
+    // reflects unique-expert LPDDR5X scaling (M=4 ~13.8ms, M=8 ~17.5ms, M=12 ~22.5ms, M=16 ~25.5ms).
+    static constexpr float kLatRel[k::kSpecTreeMaxNodes + 1] = {
+        1.000f,
+        0.634f, 0.686f, 0.737f, 0.789f, 0.846f, 0.897f, 0.949f, 1.000f,
+        1.074f, 1.143f, 1.214f, 1.286f, 1.331f, 1.374f, 1.417f, 1.457f,
+    };
+    static constexpr int32_t kBuckets[] = {3, 4, 5, 6, 7, 8, 10, 12, 16};
+    const int32_t min_m = spec_tree_min_m_;
+    const int32_t max_m = std::min<int32_t>(spec_tree_max_m_, k::kSpecTreeMaxNodes);
+    if (min_m >= max_m) return max_m;
+
+    int32_t best_m   = min_m;
+    float best_score = -1.0f;
+    for (const int32_t m : kBuckets) {
+        if (m < min_m || m > max_m) continue;
+        const int32_t idx = std::min<int32_t>(m, tree.num_nodes) - 1;
+        const float gain  = (idx >= 0) ? tree.expected_gain[idx] : 0.0f;
+        const float rel   = 1.0f + spec_tree_lat_slope_ * (kLatRel[m] - 1.0f);
+        const float score = (1.0f + gain) / std::max(0.25f, rel);
+        if (score > best_score) {
+            best_score = score;
+            best_m     = m;
+        }
+    }
+    return best_m;
+}
 
 void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs) {
     if (!use_graphs_ || pairs.empty()) return;
@@ -381,6 +531,19 @@ void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int3
         g->instantiate(def);
         g->upload(s);
         graphs_.emplace(key, std::move(g));
+    }
+    if (spec_tree_enabled() && df_en) {
+        for (const int32_t M : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
+            if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
+            const TreeGraphKey tkey{M, 1};
+            if (tree_graphs_.count(tkey)) continue;
+            DecodeGraphDefinition def;
+            def.capture(s, [&] { enqueue_tree_step(M, true, s); });
+            auto g = std::make_unique<DecodeGraphExecutable>();
+            g->instantiate(def);
+            g->upload(s);
+            tree_graphs_.emplace(tkey, std::move(g));
+        }
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
 }
@@ -428,6 +591,19 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
             g->instantiate(def);
             g->upload(s);
             graphs_.emplace(key, std::move(g));
+        }
+    }
+    if (spec_tree_enabled() && rt_.has_dflash()) {
+        for (const int32_t M : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
+            if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
+            const TreeGraphKey tkey{M, 1};
+            if (tree_graphs_.count(tkey)) continue;
+            DecodeGraphDefinition def;
+            def.capture(s, [&] { enqueue_tree_step(M, true, s); });
+            auto g = std::make_unique<DecodeGraphExecutable>();
+            g->instantiate(def);
+            g->upload(s);
+            tree_graphs_.emplace(tkey, std::move(g));
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
@@ -502,6 +678,225 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
 
     fwd.join_background(s);
     step_copy_batch_out(out_mapped_, out_dev_, B_bucket, T_bucket, run_dflash, s);
+}
+
+void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, cudaStream_t s) {
+    Forward& fwd   = rt_.forward();
+    Workspace& ws  = rt_.ws();
+    ModelState& st = rt_.state();
+
+    step_copy(tree_in_dev_, tree_in_mapped_, sizeof(TreeStepInDev), s);
+    step_tree_prep(tree_in_dev_, slot_token_counts_dev_, st.block_tables_dev(),
+                   st.max_pages_per_seq(), seq_cfgs_dev_, batch_block_tables_dev_, s);
+
+    TreeStepIo tio;
+    tio.M               = M_bucket;
+    tio.tree            = &tree_in_dev_->tree;
+    tio.tokens          = tree_in_dev_->tree.tokens;
+    tio.positions       = tree_in_dev_->positions;
+    tio.block_table     = batch_block_tables_dev_;
+    tio.ple_history_dev = st.ple_history_dev();
+    tio.rope_delta_dev  = &tree_in_dev_->rope_delta;
+    tio.ple_rows        = rt_.ple_in_vram() ? nullptr : rt_.ple_staging_device();
+    tio.capture_dflash  = dflash_en && rt_.has_dflash();
+
+    fwd.tree_step(tio, s);
+
+    const int32_t v_local = dims::kVocab / rt_.tp_size();
+    const int32_t v_off   = rt_.tp_rank() * v_local;
+    constexpr int32_t kK  = 20;
+    k::head_local_topk_tree(ws.logits, M_bucket, v_local, v_off, kK, seq_cfgs_dev_,
+                            &tree_in_dev_->tree, ws.local_topk, s);
+    if (rt_.tp_size() > 1) {
+        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
+                                       reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                                       reinterpret_cast<comm::TopKPair*>(ws.peer_topk), M_bucket,
+                                       kK);
+    }
+    step_tree_verify_accept(ws.local_topk, rt_.tp_size() > 1 ? ws.peer_topk : nullptr, kK,
+                            tree_in_dev_, seq_cfgs_dev_, tree_out_dev_, slot_tree_dists_dev_,
+                            st.ple_history_dev(), eos_token_, s);
+
+    const bool run_dflash = dflash_en && rt_.has_dflash();
+    const cudaStream_t bg = run_dflash ? fwd.fork_background(s) : nullptr;
+    const cudaStream_t fs = bg ? bg : s;
+    const int32_t fold_ctas = bg ? bg_fold_ctas_b1_ : 0;
+    k::gdn_fold_tree(st.gdn_pool(0), st.gdn_records(0), &tree_out_dev_->commit, M_bucket, fs,
+                     fold_ctas);
+    k::ple_fold_tree(st.ple_conv_state_pool(), ws.c_record, &tree_out_dev_->commit, fs);
+    fwd.qsa_tree_commit_all(&tree_out_dev_->commit, batch_block_tables_dev_, fs);
+
+    if (run_dflash) {
+        fwd.dflash_tree_context_materialize(&tree_in_dev_->tree.active_slot,
+                                            &tree_in_dev_->tree.pos0, &tree_out_dev_->commit, s);
+        fwd.dflash_draft_tree(&tree_in_dev_->tree.active_slot, &tree_out_dev_->anchor,
+                              &tree_in_dev_->tree.pos0, &tree_out_dev_->licensed_count,
+                              &tree_in_dev_->seq_step, seq_cfgs_dev_, spec_tree_max_m_,
+                              spec_tree_greedy_temp_, spec_tree_sampled_scale_,
+                              spec_tree_sampled_cut_, &tree_out_dev_->next_tree,
+                              tmp_tree_dists_dev_, tree_out_dev_->next_spine_drafts,
+                              rt_.options().dflash_use_draft_head, s);
+        step_scatter_slot_tree_dists(&tree_in_dev_->tree.active_slot, &tree_in_dev_->enable_dflash,
+                                     &tree_out_dev_->next_tree, tmp_tree_dists_dev_,
+                                     slot_tree_dists_dev_, slot_draft_dists_dev_, s);
+    }
+
+    fwd.join_background(s);
+    step_copy(tree_out_mapped_, tree_out_dev_, sizeof(TreeStepOutDev), s);
+}
+
+void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOutput& out) {
+    const int32_t slot = e.active_slot;
+    cudaStream_t s     = rt_.stream();
+    if (has_penalties(e.sampling)) {
+        slot_counts_dirty_[std::size_t(slot)] = true;
+    }
+
+    // Obtain current SpecTreeDesc (upgrade linear drafts seamlessly if coming from B>1 batch).
+    k::SpecTreeDesc tree;
+    const bool greedy = !(e.sampling.temperature > 0.0f);
+    if (slot_has_tree_[std::size_t(slot)] && !spec_tree_force_linear_) {
+        tree           = slot_tree_[std::size_t(slot)];
+        tree.tokens[0] = e.anchor;
+    } else {
+        const int32_t avail = std::min<int32_t>(slot_draft_count_[std::size_t(slot)],
+                                                k::kDflashDraftSlots);
+        tree = k::spec_tree_make_linear(e.anchor, slot_drafts_[std::size_t(slot)].data(), avail,
+                                        greedy);
+        if (!greedy && avail > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                slot_tree_dists_dev_ + std::size_t(slot) * k::kSpecTreeMaxNodes,
+                slot_draft_dists_dev_ + std::size_t(slot) * kStepMaxTokens,
+                sizeof(k::DraftDistribution) * std::size_t(avail), cudaMemcpyDeviceToDevice, s));
+            for (int32_t i = 0; i < avail; ++i) tree.dist_slot[i] = static_cast<int8_t>(i);
+        }
+        for (int32_t i = 1; i < k::kSpecTreeMaxNodes; ++i) {
+            tree.expected_gain[i] = float(std::min<int32_t>(i, avail)) * 0.65f;
+        }
+    }
+
+    int32_t M_bucket = spec_tree_force_linear_ ? std::min<int32_t>(8, spec_tree_max_m_)
+                                               : select_tree_bucket(tree);
+    if (tree.num_nodes > M_bucket) {
+        tree = k::spec_tree_truncate(tree, M_bucket);
+    }
+
+    // Dual-source hybrid speculation:
+    //   1. High-confidence PromptLookup (pl_p >= 0.96, >= 4 toks): replace with a pure M<=8
+    //      lookup chain (100% lossless via child_is_point_mass = 1, avoids M>8 latency cliff).
+    //   2. Medium-confidence PromptLookup (pl_p >= pl_min_p): graft lookup branch into the tree.
+    if (!spec_tree_force_linear_ && e.lookup_count > 0) {
+        const float pl_p = std::exp(e.lookup_log_prob);
+        if (e.lookup_confident && e.lookup_count >= 4) {
+            const int32_t pl_len = std::min<int32_t>(
+                e.lookup_count, std::min<int32_t>(k::kDflashDraftSlots, spec_tree_max_m_ - 1));
+            tree     = k::spec_tree_make_linear(e.anchor, e.lookup_drafts, pl_len, true);
+            M_bucket = std::clamp<int32_t>(tree.num_nodes, spec_tree_min_m_,
+                                           std::min<int32_t>(8, spec_tree_max_m_));
+        } else if (pl_p >= spec_tree_pl_min_prob_) {
+            const int32_t graft_cap =
+                (pl_p >= 0.75f) ? std::min<int32_t>(spec_tree_max_m_, k::kSpecTreeMaxNodes)
+                                : std::min<int32_t>(8, spec_tree_max_m_);
+            k::spec_tree_graft_lookup(tree, e.lookup_drafts, e.lookup_count, graft_cap);
+            if (tree.num_nodes > M_bucket) {
+                for (const int32_t bm : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
+                    if (bm >= tree.num_nodes && bm <= spec_tree_max_m_) {
+                        M_bucket = bm;
+                        break;
+                    }
+                }
+                if (tree.num_nodes > M_bucket) tree = k::spec_tree_truncate(tree, M_bucket);
+            }
+        }
+    }
+
+    tree.active_slot          = slot;
+    tree.pos0                 = e.position;
+    tree_in_host_->tree       = tree;
+    tree_in_host_->forced_token  = e.forced_token;
+    tree_in_host_->enable_dflash = e.enable_dflash ? 1 : 0;
+    tree_in_host_->seq_step      = e.seq_step != 0 ? e.seq_step : rt_.next_seq();
+    tree_in_host_->rope_delta    = e.rope_delta;
+    tree_in_host_->cfg           = e.sampling;
+    for (int32_t u = 0; u < k::kSpecTreeMaxNodes; ++u) {
+        tree_in_host_->positions[u] = (u < tree.num_nodes) ? (e.position + tree.depth[u]) : -1;
+    }
+
+    if (rt_.ple_in_vram()) {
+        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(M_bucket) * io::kNgramHeads);
+    } else {
+        const std::size_t row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
+        uint8_t* ple_dst            = rt_.ple_staging_host();
+        rt_.ple_store().gather_tree_tokens(tree.tokens, tree.parent, tree.num_nodes,
+                                           slot_ple_history_[std::size_t(slot)], ple_dst);
+        if (M_bucket > tree.num_nodes) {
+            std::memset(ple_dst + std::size_t(tree.num_nodes) * row_bytes, 0,
+                        std::size_t(M_bucket - tree.num_nodes) * row_bytes);
+        }
+    }
+
+    const bool dflash_en = e.enable_dflash && rt_.has_dflash();
+    const TreeGraphKey tkey{M_bucket, dflash_en ? 1 : 0};
+    DecodeGraphExecutable* graph_ptr = nullptr;
+    if (use_graphs_) {
+        auto it = tree_graphs_.find(tkey);
+        if (it == tree_graphs_.end()) {
+            DecodeGraphDefinition def;
+            def.capture(s, [&] { enqueue_tree_step(M_bucket, dflash_en, s); });
+            auto g = std::make_unique<DecodeGraphExecutable>();
+            g->instantiate(def);
+            g->upload(s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            it = tree_graphs_.emplace(tkey, std::move(g)).first;
+        }
+        graph_ptr = it->second.get();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (graph_ptr != nullptr) {
+        graph_ptr->launch(s);
+    } else {
+        enqueue_tree_step(M_bucket, dflash_en, s);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    out.active_slot     = slot;
+    out.accepted_count  = tree_out_host_->licensed_count;
+    out.drafts_accepted = tree_out_host_->accepted;
+    out.seconds         = secs;
+    if (out.accepted_count < 1 || out.accepted_count > k::kSpecTreeMaxDepth) {
+        throw std::runtime_error("BatchStepRunner::execute_tree_step: invalid accepted_count");
+    }
+    std::memcpy(out.accepted_tokens, tree_out_host_->licensed,
+                sizeof(int32_t) * std::size_t(out.accepted_count));
+
+    if (dflash_en) {
+        slot_tree_[std::size_t(slot)]     = tree_out_host_->next_tree;
+        slot_has_tree_[std::size_t(slot)] = true;
+        std::memcpy(slot_drafts_[std::size_t(slot)].data(), tree_out_host_->next_spine_drafts,
+                    sizeof(int32_t) * k::kDflashDraftSlots);
+        std::memcpy(out.next_drafts, tree_out_host_->next_spine_drafts,
+                    sizeof(int32_t) * k::kDflashDraftSlots);
+        slot_draft_conf_[std::size_t(slot)].fill(1.0f);
+        slot_draft_expected_[std::size_t(slot)].fill(1.0f);
+        const int32_t ld = std::clamp<int32_t>(tree_out_host_->next_tree.linear_depth, 0,
+                                               k::kDflashDraftSlots);
+        slot_draft_count_[std::size_t(slot)] = ld;
+        out.next_draft_count                 = ld;
+    } else {
+        slot_has_tree_[std::size_t(slot)]    = false;
+        slot_draft_count_[std::size_t(slot)] = 0;
+        out.next_draft_count                 = 0;
+    }
+
+    int32_t committed_in[k::kSpecTreeMaxDepth];
+    for (int32_t i = 0; i < out.accepted_count; ++i) {
+        committed_in[i] = tree.tokens[tree_out_host_->commit.path[i]];
+    }
+    slot_ple_history_[std::size_t(slot)] = slot_ple_history_[std::size_t(slot)].advanced(
+        committed_in, out.accepted_count, eos_token_);
 }
 
 void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
@@ -647,11 +1042,13 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                         sizeof(float) * k::kDflashDraftSlots);
             std::memcpy(out.next_drafts, nd, sizeof(int32_t) * k::kDflashDraftSlots);
             slot_draft_count_[std::size_t(slot)] = d_slots;
+            slot_has_tree_[std::size_t(slot)]    = false;
             out.next_draft_count                 = d_slots;
         } else {
             slot_draft_conf_[std::size_t(slot)].fill(1.0f);
             slot_draft_expected_[std::size_t(slot)].fill(1.0f);
             slot_draft_count_[std::size_t(slot)] = 0;
+            slot_has_tree_[std::size_t(slot)]    = false;
             out.next_draft_count                 = 0;
         }
 
@@ -673,6 +1070,28 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
 
     std::vector<BatchDecodeOutput> outputs(entries.size());
     const int32_t max_ctx = rt_.options().max_context;
+
+    // B == 1 lossless dynamic speculative tree verification (QWENGINE_SPEC_TREE=0|auto|1):
+    // Requires spec_width >= 8 so depth-7 tree paths stay strictly within remaining budget,
+    // checkpoint boundaries, and max_context.
+    if (entries.size() == 1u && spec_tree_enabled() && rt_.has_dflash()) {
+        const auto& e      = entries[0];
+        const int32_t slot = e.active_slot;
+        if (slot < 0 || slot >= max_running_) {
+            throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
+        }
+        const bool want_tree = k::spec_tree_should_dispatch(
+            spec_tree_mode_, e.sampling.temperature, e.lookup_confident, e.lookup_count);
+        const bool can_tree = want_tree && e.enable_dflash && e.forced_token < 0 &&
+                              e.spec_width >= k::kSpecTreeMaxDepth &&
+                              (slot_has_tree_[std::size_t(slot)] ||
+                               slot_draft_count_[std::size_t(slot)] > 0) &&
+                              (std::int64_t(e.position) + k::kSpecTreeMaxDepth <= max_ctx);
+        if (can_tree) {
+            execute_tree_step(e, outputs[0]);
+            return outputs;
+        }
+    }
 
     // Fast path for B == 1 with causal confidence-based verify width (QWENGINE_SPEC_CONF):
     // chooses exact T_bucket in [kmin + 1 .. min(8, spec_width)] without padding to 8.

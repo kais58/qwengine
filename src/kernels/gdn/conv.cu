@@ -291,4 +291,30 @@ void gdn_conv_prefill_packed(const __nv_bfloat16* qkvz, const float* conv_w,
     }
 }
 
+void gdn_conv_record_tree(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                          std::int32_t layer, const SpecTreeDesc* tree_dev,
+                          const GdnRecords& records, std::int32_t M, __nv_bfloat16* conv_out,
+                          cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_record_tree";
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool_common(pool, layer, kOp);
+    require(aligned(tree_dev, 16), kOp, "invalid tree_dev pointer");
+    require(aligned(records.conv, 4), kOp, "invalid conv record");
+    require(records.tp_size == pool.tp_size, kOp, "records tp_size mismatch");
+    require(M >= 1 && M <= gdn_dims::kMaxRecordWidth, kOp, "M must be 1..16");
+    if (pool.tp_size == 1) {
+        using G = gdn::TpGeometry<1>;
+        CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel<1>, dim3(G::kConvC / kDecodeThreads),
+                              dim3(kDecodeThreads), 0, stream, qkvz, conv_w,
+                              static_cast<const __nv_bfloat16*>(pool.conv), layer, tree_dev,
+                              records.conv, conv_out, M));
+    } else {
+        using G = gdn::TpGeometry<2>;
+        CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel<2>, dim3(G::kConvC / kDecodeThreads),
+                              dim3(kDecodeThreads), 0, stream, qkvz, conv_w,
+                              static_cast<const __nv_bfloat16*>(pool.conv), layer, tree_dev,
+                              records.conv, conv_out, M));
+    }
+}
+
 } // namespace qwengine::kernels

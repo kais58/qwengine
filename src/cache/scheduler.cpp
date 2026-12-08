@@ -350,7 +350,10 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
            enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
-           rope_delta == other.rope_delta && forced_token == other.forced_token;
+           rope_delta == other.rope_delta && forced_token == other.forced_token &&
+           lookup_drafts == other.lookup_drafts &&
+           float_bits_equal(lookup_log_prob, other.lookup_log_prob) &&
+           lookup_confident == other.lookup_confident;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -390,6 +393,9 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_u32(e.seq_step);
             w.write_i32(e.rope_delta);
             w.write_i32(e.forced_token);
+            w.write_i32_vec(e.lookup_drafts);
+            w.write_f32(e.lookup_log_prob);
+            w.write_bool(e.lookup_confident);
         }
     }
 
@@ -444,6 +450,9 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.seq_step = r.read_u32();
             e.rope_delta = r.read_i32();
             e.forced_token = r.read_i32();
+            e.lookup_drafts = r.read_i32_vec();
+            e.lookup_log_prob = r.read_f32();
+            e.lookup_confident = r.read_bool();
             plan.decode_entries.push_back(std::move(e));
         }
     }

@@ -97,6 +97,10 @@ struct StepPlan {
         std::uint32_t seq_step = 0;
         std::int32_t rope_delta = 0;
         TokenId forced_token = -1;
+        // Optional Rank-0 PromptLookup suffix proposal for lossless dual-source verify trees.
+        std::vector<TokenId> lookup_drafts;
+        float lookup_log_prob = 0.0f;
+        bool lookup_confident = false;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };

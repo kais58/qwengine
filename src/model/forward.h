@@ -8,6 +8,7 @@
 // Every launch goes to the caller's stream; nothing allocates or synchronizes, so decode/verify
 // and batched decode/verify bodies are 100% CUDA-graph capturable.
 #include "comm/rdma_transport.h"
+#include "kernels/common/spec_tree.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -83,6 +84,18 @@ struct BatchStepIo {
     const uint8_t* ple_rows        = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
     bool is_verify                 = false;    // true when T_per_seq > 1 (record, fold after accept)
     bool capture_dflash            = false;    // capture 5 target taps for batched DFlash2
+};
+
+struct TreeStepIo {
+    int32_t M                          = 0;        // bucketed tree capacity in [1, 16]
+    const kernels::SpecTreeDesc* tree  = nullptr;  // device SpecTreeDesc
+    const int32_t* tokens              = nullptr;  // device [M] (= tree->tokens)
+    const int32_t* positions           = nullptr;  // device [M] (= pos0 + depth[u], -1 unused)
+    const int32_t* block_table         = nullptr;  // device [max_pages_per_seq]
+    const int32_t* ple_history_dev     = nullptr;  // device [max_running][2]
+    const int32_t* rope_delta_dev      = nullptr;  // optional device [1]
+    const uint8_t* ple_rows            = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
+    bool capture_dflash                = false;    // capture 5 target taps for all M nodes
 };
 
 struct PackedPrefillSeq {
@@ -193,6 +206,22 @@ public:
                               bool use_draft_head, cudaStream_t s,
                               int32_t draft_slots = kernels::kDflashDraftSlots);
 
+    // Speculative tree (B=1, M <= 16) verify forward, winning-path QSA commit, compacted DFlash2
+    // context materialization, and dynamic Sequoia tree drafting (all 100% CUDA-graph capturable).
+    void tree_step(const TreeStepIo& tio, cudaStream_t s);
+    void qsa_tree_commit_all(const kernels::SpecTreeCommit* commit_dev,
+                             const int32_t* block_table_dev, cudaStream_t s);
+    void dflash_tree_context_materialize(const int32_t* active_slot_dev, const int32_t* pos0_dev,
+                                         const kernels::SpecTreeCommit* commit_dev, cudaStream_t s);
+    void dflash_draft_tree(const int32_t* active_slot_dev, const int32_t* anchor_dev,
+                           const int32_t* pos0_dev, const int32_t* add_count_dev,
+                           const uint32_t* seq_dev, const kernels::SamplingConfig* cfg_dev,
+                           int32_t max_nodes, float greedy_tree_temp,
+                           float sampled_temp_scale_override, float sampled_cut_override,
+                           kernels::SpecTreeDesc* tree_out,
+                           kernels::DraftDistribution* node_dists_out, int32_t* spine_drafts_out,
+                           bool use_draft_head, cudaStream_t s);
+
     // Background branch (verify GDN/PLE folds overlapped with MTP/DFlash2 drafts).
     cudaStream_t fork_background(cudaStream_t s);
     void join_background(cudaStream_t s);
@@ -220,6 +249,9 @@ private:
                      const GrWeights* next_mlp_gr = nullptr);
     void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s,
                      const GrWeights* next_mlp_gr = nullptr);
+    void tree_ple(const TreeStepIo& tio, cudaStream_t s);
+    void tree_gdn(int32_t l, const TreeStepIo& tio, cudaStream_t s);
+    void tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);

@@ -199,6 +199,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wsopt.tp_size           = options_.tp_size;
         wsopt.max_running       = options_.max_running;
         wsopt.max_decode_tokens = min_decode_rows;
+        wsopt.kv_format         = options_.kv;
         workspace_              = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();

@@ -459,4 +459,55 @@ __global__ void conv_prefill_state_packed_kernel(const __nv_bfloat16* x,
     }
 }
 
+// Speculative tree verify conv4 (M <= 16): reads conv weights and 3 history taps once before
+// pdl_wait(), loads all M channel inputs into registers, and evaluates each tree node u using its
+// exact ancestor chain `tree->ancestors[u][depth - 3..depth]`.
+template <int TpSize = 1>
+__global__ void conv_record_tree_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const float* __restrict__ weight,
+                                        const __nv_bfloat16* __restrict__ conv_states,
+                                        std::int32_t layer, const SpecTreeDesc* __restrict__ tree,
+                                        __nv_bfloat16* __restrict__ conv_record,
+                                        __nv_bfloat16* __restrict__ out, std::int32_t M) {
+    using G = TpGeometry<TpSize>;
+    pdl_trigger();
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (c >= G::kConvC) { return; }
+    const std::int32_t slot = pdl_load_settled(&tree->active_slot);
+    if (slot < 0) {
+        pdl_wait();
+        return;
+    }
+    const float4 w            = conv_weight(weight, c);
+    const __nv_bfloat16* init = conv_states + conv_history_offset<TpSize>(slot, layer);
+    const __nv_bfloat16 hist[3] = {
+        ld_bf16_cg(init + c),
+        ld_bf16_cg(init + G::kConvC + c),
+        ld_bf16_cg(init + 2 * G::kConvC + c),
+    };
+    pdl_wait();
+    const __nv_bfloat16* xs = pdl_coherent(x);
+    tree                    = pdl_coherent(tree);
+    const int n             = min(tree->num_nodes, M);
+    __nv_bfloat16* rec_base =
+        conv_record + static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * G::kConvC + c;
+
+    __nv_bfloat16 xv[kSpecTreeMaxNodes];
+    for (int u = 0; u < n; ++u) {
+        xv[u]                                              = xs[static_cast<std::int64_t>(u) * G::kQkvzLd + c];
+        rec_base[static_cast<std::int64_t>(u) * G::kConvC] = xv[u];
+    }
+    for (int u = 0; u < n; ++u) {
+        const int d = tree->depth[u];
+        auto tap    = [&](int k) -> __nv_bfloat16 {
+            return (k < 0) ? hist[3 + k] : xv[tree->ancestors[u][k]];
+        };
+        out[static_cast<std::int64_t>(u) * G::kConvC + c] =
+            __float2bfloat16_rn(conv4_silu(w, tap(d - 3), tap(d - 2), tap(d - 1), xv[u]));
+    }
+    for (int u = n; u < M; ++u) {
+        out[static_cast<std::int64_t>(u) * G::kConvC + c] = __ushort_as_bfloat16(0);
+    }
+}
+
 } // namespace qwengine::kernels::gdn

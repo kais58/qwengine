@@ -8,6 +8,8 @@
 // columns) is at most 16. All launchers are CUDA-graph capturable: dynamic per-step values
 // (positions, lengths, extents, counts) are read from device memory.
 #include <cuda_bf16.h>
+#include "kernels/common/spec_tree.h"
+
 #include <cuda_runtime.h>
 
 #include "core/model_dims.h"
@@ -215,6 +217,13 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              const std::uint32_t* const* token_counts_per_row,
                              LocalTopKEntry* out_topk, cudaStream_t stream,
                              const std::int32_t* drafts = nullptr, std::int32_t verify_width = 1);
+
+// Speculative tree variant: node u's penalty overlay walks its exact ancestor tokens
+// `tree->tokens[tree->ancestors[u][1..depth[u]]]` (bit-exact under presence/frequency penalties).
+void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_local,
+                          std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
+                          const SpecTreeDesc* tree_dev, LocalTopKEntry* out_topk,
+                          cudaStream_t stream);
 
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
