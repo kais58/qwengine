@@ -21,6 +21,7 @@
 #include "model/vision_encoder.h"
 #include "model/weights.h"
 #include "model/workspace.h"
+#include "qwengine/types.h"
 
 #include <cuda_runtime.h>
 
@@ -123,6 +124,7 @@ struct PackedPrefillRequest {
     uint64_t seed = 0;
     bool enable_dflash = false;
     bool cold_start = false;
+    ResolvedLoopParameters loop{0, 0.0F, true};  // depth == 0 => runtime default
 };
 
 struct PrefillHooks {
@@ -147,6 +149,13 @@ public:
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
     [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
+    [[nodiscard]] ResolvedLoopParameters default_loop_params() const noexcept {
+        if (!loop_weights_.loaded()) return ResolvedLoopParameters{1, 0.0F, true};
+        const auto& lc = loop_weights_.config();
+        return ResolvedLoopParameters{loop_weights_.num_passes(), lc.loop_cd_omega,
+                                      lc.loop_cd_ref_first}
+            .normalized();
+    }
     [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     [[nodiscard]] std::size_t vision_vram_bytes() const noexcept {
         return vision_encoder_ ? vision_encoder_->vram_bytes() : 0;
@@ -192,7 +201,8 @@ public:
     // Eager single-sequence prefill of `tokens` at the current position (chunks of prefill_chunk).
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
                  std::optional<int32_t> next_token = std::nullopt,
-                 const VisionPrefillInput* vision  = nullptr);
+                 const VisionPrefillInput* vision  = nullptr,
+                 const ResolvedLoopParameters* loop = nullptr);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
     // Multi-slot paged chunked prefill for continuous batching (Wave 2e-2 scheduler).
@@ -208,7 +218,8 @@ public:
                              uint64_t seed, int32_t* first_token_out,
                              const VisionChunkInput* vision = nullptr, bool cold_start = false,
                              const std::function<void(int32_t)>& on_first_token = {},
-                             bool sync_after_dflash = true);
+                             bool sync_after_dflash = true,
+                             const ResolvedLoopParameters* loop = nullptr);
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
@@ -240,7 +251,8 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks, const VisionPrefillInput* vision);
+                       const PrefillHooks* hooks, const VisionPrefillInput* vision,
+                       const ResolvedLoopParameters* loop);
 
     RuntimeOptions options_;
     ModelConfig config_;

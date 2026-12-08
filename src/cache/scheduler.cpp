@@ -13,7 +13,7 @@ namespace qwengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 2u;
+constexpr std::uint32_t kStepPlanVersion = 3u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
@@ -171,6 +171,13 @@ public:
         write_u64(s.seed);
     }
 
+    void write_loop(const ResolvedLoopParameters& lp) {
+        const ResolvedLoopParameters n = lp.normalized();
+        write_i32(n.depth);
+        write_f32(n.cd_omega);
+        write_bool(n.cd_ref_first);
+    }
+
     void write_ckpt_ops(std::span<const StepPlan::CheckpointOp> ops) {
         write_u32(static_cast<std::uint32_t>(ops.size()));
         for (const auto& op : ops) {
@@ -178,6 +185,7 @@ public:
             write_i32(op.active_slot);
             write_i32(op.ckpt_slot);
             write_i32(op.dflash_tip_slot);
+            write_i32(op.loop_passes);
         }
     }
 
@@ -197,6 +205,7 @@ public:
         write_i32(pf.rope_delta);
         write_bool(pf.enable_dflash);
         write_sampling(pf.sampling);
+        write_loop(pf.loop);
         write_i32(pf.forced_token);
     }
 
@@ -268,9 +277,17 @@ public:
         return s;
     }
 
+    ResolvedLoopParameters read_loop() {
+        ResolvedLoopParameters lp;
+        lp.depth = read_i32();
+        lp.cd_omega = read_f32();
+        lp.cd_ref_first = read_bool();
+        return lp.normalized();
+    }
+
     std::vector<StepPlan::CheckpointOp> read_ckpt_ops() {
         const std::uint32_t n = read_u32();
-        require_bytes(static_cast<std::size_t>(n) * 13u);
+        require_bytes(static_cast<std::size_t>(n) * 17u);
         std::vector<StepPlan::CheckpointOp> ops;
         ops.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) {
@@ -283,6 +300,7 @@ public:
             op.active_slot = read_i32();
             op.ckpt_slot = read_i32();
             op.dflash_tip_slot = read_i32();
+            op.loop_passes = read_i32();
             ops.push_back(op);
         }
         return ops;
@@ -305,6 +323,7 @@ public:
         pf.rope_delta = read_i32();
         pf.enable_dflash = read_bool();
         pf.sampling = read_sampling();
+        pf.loop = read_loop();
         pf.forced_token = read_i32();
         return pf;
     }
@@ -341,7 +360,8 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            reset_active_slot == other.reset_active_slot &&
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
-           forced_token == other.forced_token && sampling_equal(sampling, other.sampling);
+           forced_token == other.forced_token && sampling_equal(sampling, other.sampling) &&
+           loop == other.loop;
 }
 
 bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept {
@@ -349,8 +369,9 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            pos == other.pos && last_token == other.last_token &&
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
-           enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
-           rope_delta == other.rope_delta && forced_token == other.forced_token;
+           loop == other.loop && enable_dflash == other.enable_dflash &&
+           seq_step == other.seq_step && rope_delta == other.rope_delta &&
+           forced_token == other.forced_token;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -386,6 +407,7 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_u32(e.block_table_offset);
             w.write_i32_vec(e.kv_pages_delta);
             w.write_sampling(e.sampling);
+            w.write_loop(e.loop);
             w.write_bool(e.enable_dflash);
             w.write_u32(e.seq_step);
             w.write_i32(e.rope_delta);
@@ -440,6 +462,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.block_table_offset = r.read_u32();
             e.kv_pages_delta = r.read_i32_vec();
             e.sampling = r.read_sampling();
+            e.loop = r.read_loop();
             e.enable_dflash = r.read_bool();
             e.seq_step = r.read_u32();
             e.rope_delta = r.read_i32();
@@ -532,6 +555,7 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     pending.page_vision_hashes = std::move(spec.page_vision_hashes);
     pending.max_new_tokens = spec.max_new_tokens;
     pending.sampling = spec.sampling;
+    pending.loop = spec.loop.normalized();
     pending.stop_tokens = std::move(spec.stop_tokens);
     pending.allow_prefix_reuse = spec.allow_prefix_reuse;
     pending.enable_dflash = spec.enable_dflash;
@@ -641,7 +665,8 @@ void Scheduler::admit_waiting() {
             // Reserve the last prompt token so at least 1 token is always prefilled for logits.
             // Delay recording metrics until admission actually succeeds.
             match = radix_.match_prefix(pending.prompt_tokens, pending.page_vision_hashes,
-                                        /*reserve_last_token=*/true, /*record_metrics=*/false);
+                                        /*reserve_last_token=*/true, /*record_metrics=*/false,
+                                        pending.loop.cache_key());
         }
 
         const std::uint32_t prompt_len = static_cast<std::uint32_t>(pending.prompt_tokens.size());
@@ -694,6 +719,7 @@ void Scheduler::admit_waiting() {
         req.original_prompt_tokens = pending.original_prompt_tokens;
         req.max_new_tokens = pending.max_new_tokens;
         req.sampling = pending.sampling;
+        req.loop = pending.loop;
         req.stop_tokens = std::move(pending.stop_tokens);
         req.allow_prefix_reuse = pending.allow_prefix_reuse;
         req.enable_dflash = pending.enable_dflash;
@@ -766,8 +792,8 @@ bool Scheduler::commit_segment_to_radix(RunningRequest& req, std::uint32_t end_p
 
     const RadixNodeId parent =
         (req.locked_node_id == kInvalidNodeId) ? radix_.root_id() : req.locked_node_id;
-    const RadixNodeId new_node =
-        radix_.insert_or_attach(parent, tok_span, page_span, ckpt_slot, vhashes);
+    const RadixNodeId new_node = radix_.insert_or_attach(parent, tok_span, page_span, ckpt_slot,
+                                                         vhashes, req.loop.cache_key());
 
     if (new_node != req.locked_node_id) {
         radix_.lock_path(new_node);
@@ -849,6 +875,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.original_prompt_tokens = req.original_prompt_tokens;
     resumed.max_new_tokens = req.max_new_tokens;
     resumed.sampling = req.sampling;
+    resumed.loop = req.loop;
     resumed.stop_tokens = std::move(req.stop_tokens);
     resumed.allow_prefix_reuse = req.allow_prefix_reuse;
     resumed.enable_dflash = req.enable_dflash;
@@ -995,6 +1022,7 @@ StepPlan Scheduler::build_prefill_step() {
                 req.active_slot,
                 req.pending_restore_ckpt,
                 dflash_tips_.lookup(req.locked_node_id),
+                req.loop.depth,
             });
             req.pending_restore_ckpt = -1;
         } else if (b.start_pos == 0 && !req.has_run_any_step) {
@@ -1015,6 +1043,7 @@ StepPlan Scheduler::build_prefill_step() {
                     req.active_slot,
                     ckpt_slot,
                     -1,
+                    req.loop.depth,
                 });
                 req.in_flight_save_ckpt = ckpt_slot;
                 req.in_flight_save_pos = b.end_pos;
@@ -1052,6 +1081,7 @@ StepPlan Scheduler::build_prefill_step() {
         cp.rope_delta = req.rope_delta;
         cp.enable_dflash = req.enable_dflash;
         cp.sampling = req.sampling;
+        cp.loop = req.loop;
 
         req.in_flight_end_pos = b.end_pos;
         req.in_flight_final_chunk = b.is_final;
@@ -1074,9 +1104,11 @@ StepPlan Scheduler::build_prefill_step() {
                 candidates.reserve(kPackedShortPrefillMaxReqs);
                 std::uint32_t total_tokens = 0;
                 std::size_t total_needed_pages = 0;
+                const std::uint64_t front_loop_key = front_it->second.loop.cache_key();
                 for (std::uint64_t cid : prefilling_) {
                     auto cit = running_.find(cid);
                     if (cit == running_.end()) continue;
+                    if (cit->second.loop.cache_key() != front_loop_key) continue;
                     const ChunkBounds cb = compute_bounds(cit->second);
                     if (!is_short_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
@@ -1312,6 +1344,7 @@ StepPlan Scheduler::build_decode_step() {
                         live_req.active_slot,
                         ckpt_slot,
                         -1,
+                        live_req.loop.depth,
                     });
                 }
             }
@@ -1326,6 +1359,7 @@ StepPlan Scheduler::build_decode_step() {
         entry.block_table_offset = p.block_table_offset;
         entry.kv_pages_delta = std::move(p.delta_pages);
         entry.sampling = live_req.sampling;
+        entry.loop = live_req.loop;
         entry.enable_dflash = live_req.enable_dflash && (batch_spec_width > 1);
         if (++decode_seq_counter_ == 0u) {
             decode_seq_counter_ = 1u;
@@ -1595,6 +1629,7 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
                             req.active_slot,
                             ckpt_slot,
                             tip_slot,
+                            req.loop.depth,
                         });
                     }
                 }

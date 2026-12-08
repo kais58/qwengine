@@ -30,7 +30,7 @@ struct alignas(16) StepInDev {
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash drafts d1..dk
   int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
   int32_t rope_delta;                 // vision 3D mRoPE delta for post-vision decode (0 for text)
-  int32_t pad;                        // keep sizeof(StepInDev) a multiple of 16 bytes
+  float loop_cd_omega;                // runtime LoopCD-Hidden omega (0 = off; keeps 16B alignment)
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
@@ -174,6 +174,8 @@ struct alignas(16) BatchStepInDev {
   uint32_t seq_steps[kMaxBatchSeqs];              // [B], RNG counter for DFlash2
   int32_t rope_deltas[kMaxBatchSeqs];             // [B], mRoPE delta (0 for text)
   kernels::SamplingConfig cfgs[kMaxBatchSeqs];    // [B]
+  float loop_cd_omega;                            // runtime LoopCD-Hidden omega for CUDA graphs
+  int32_t loop_pad[3];                            // keep 16B alignment
 };
 
 struct alignas(16) BatchStepOutDev {

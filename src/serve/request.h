@@ -105,6 +105,9 @@ struct GenerationRequest {
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    std::optional<int> loop_depth;
+    std::optional<double> loop_cd_omega;
+    std::optional<bool> loop_cd_ref_first;
     std::string chat_template_kwargs_json;
     SamplingParams sampling;
 

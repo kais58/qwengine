@@ -76,8 +76,11 @@ public:
     void reset(cudaStream_t stream);
 
     // Multi-slot checkpoint & active-slot lifecycle helpers (all async on `stream`).
-    void save_checkpoint(int32_t active_slot, int32_t ckpt_slot, cudaStream_t stream);
-    void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot, cudaStream_t stream);
+    // `active_loop_passes == 0` saves/restores all allocated loop passes; `1` copies pass 0 only.
+    void save_checkpoint(int32_t active_slot, int32_t ckpt_slot, cudaStream_t stream,
+                         int32_t active_loop_passes = 0);
+    void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot, cudaStream_t stream,
+                            int32_t active_loop_passes = 0);
     void save_dflash_tip(int32_t active_slot, int32_t tip_slot, cudaStream_t stream);
     void restore_dflash_tip(int32_t tip_slot, int32_t active_slot, cudaStream_t stream);
     void clear_active_slot(int32_t active_slot, cudaStream_t stream, bool skip_gdn = false,
@@ -112,6 +115,9 @@ public:
                                           int32_t active_slot = 0) const;
 
     // QSA caches, indexer rings, and physical block tables.
+    [[nodiscard]] int32_t num_qsa_caches() const noexcept { return num_qsa_caches_; }
+    [[nodiscard]] int32_t core_gdn_first() const noexcept { return core_gdn_first_; }
+    [[nodiscard]] int32_t core_gdn_count() const noexcept { return core_gdn_count_; }
     [[nodiscard]] int32_t qsa_cache_index(int32_t layer, int32_t pass = 0) const;
     [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const {
         return qsa_.at(std::size_t(cache));
@@ -141,8 +147,9 @@ public:
     [[nodiscard]] __nv_bfloat16* dflash_v_ring(int32_t layer, int32_t active_slot = 0) const;
 
     // Device checkpoint pools (only populated when gdn_ckpt_slots > 0).
-    [[nodiscard]] const kernels::GdnCheckpointPool& gdn_ckpt_pool() const noexcept {
-        return gdn_ckpt_pool_;
+    [[nodiscard]] const kernels::GdnCheckpointPool& gdn_ckpt_pool(int32_t pass = 0) const {
+        if (pass == 0 && gdn_ckpt_pools_.empty()) return empty_gdn_ckpt_pool_;
+        return gdn_ckpt_pools_.at(std::size_t(pass));
     }
     [[nodiscard]] const kernels::PleCheckpointPool& ple_ckpt_pool() const noexcept {
         return ple_ckpt_pool_;
@@ -168,6 +175,8 @@ private:
     int32_t base_qsa_caches_   = kQsaCaches;
     int32_t core_qsa_first_    = 0;
     int32_t core_qsa_count_    = 0;
+    int32_t core_gdn_first_    = 0;
+    int32_t core_gdn_count_    = 0;
     int32_t num_qsa_caches_    = kQsaCaches;
     DeviceBuffer buffer_;  // when the state owns its memory
     unsigned char* base_       = nullptr;
@@ -186,7 +195,8 @@ private:
     std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_tip_v_{};
     unsigned char* dflash_ring_base_ = nullptr;
     std::size_t dflash_ring_bytes_   = 0;
-    kernels::GdnCheckpointPool gdn_ckpt_pool_{};
+    std::vector<kernels::GdnCheckpointPool> gdn_ckpt_pools_;
+    kernels::GdnCheckpointPool empty_gdn_ckpt_pool_{};
     kernels::PleCheckpointPool ple_ckpt_pool_{};
     std::size_t gdn_pool_bytes_ = 0;
 };

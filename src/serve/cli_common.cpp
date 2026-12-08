@@ -109,6 +109,8 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         else if (ref == "prev") options.loop_cd_ref_first = false;
         else throw std::invalid_argument("invalid --loop-cd-ref (expected first|prev): " +
                                          std::string(ref));
+    } else if (arg == "--loop-xhigh-only") {
+        options.loop_xhigh_only = true;
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--prefill-chunk") {
@@ -216,6 +218,14 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.checkpoint_interval == 0) {
         throw std::invalid_argument("--checkpoint-interval must be positive");
     }
+    if (options.loop_xhigh_only) {
+        if (options.loop_dir.empty()) {
+            throw std::invalid_argument("--loop-xhigh-only requires --loop PATH");
+        }
+        if (options.loop_depth == 1) {
+            throw std::invalid_argument("--loop-xhigh-only cannot be combined with --loop-depth 1");
+        }
+    }
 }
 
 std::string engine_flags_usage() {
@@ -226,6 +236,7 @@ std::string engine_flags_usage() {
            "  --loop-depth N            core loop passes (1=off, 2, 3; default: adapter default)\n"
            "  --loop-cd-omega F         LoopCD-Hidden extrapolation weight [0,2] (default: adapter default)\n"
            "  --loop-cd-ref first|prev  LoopCD-Hidden reference pass (default: adapter default)\n"
+           "  --loop-xhigh-only         run T=1 for normal requests; loop only on reasoning_effort=xhigh|max or explicit loop_depth\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"

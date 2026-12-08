@@ -47,9 +47,12 @@ void loop_mixer_finish(float* x_inout, const __nv_bfloat16* delta_bf16,
                        bool delta_rms_match, std::int32_t tokens, cudaStream_t stream);
 
 // Optional inference-time LoopCD-Hidden extrapolation (in-place on s_final_inout):
-//   raw = s_final + omega * (s_final - s_ref)
+//   raw = s_final + w * (s_final - s_ref)
 //   s_final = rms_match(raw, s_final)   (per-stream [4][2048] or global [8192])
+// When `omega_dev` is non-null, reads `w = *omega_dev` on device (no-op if `*omega_dev == 0`),
+// allowing CUDA-graphed steps to vary per-request `loop_cd_omega` without graph recapture.
 void loop_cd_hidden(float* s_final_inout, const float* s_ref, float omega, bool global_rms,
-                    std::int32_t tokens, cudaStream_t stream);
+                    std::int32_t tokens, cudaStream_t stream,
+                    const float* omega_dev = nullptr);
 
 }  // namespace qwengine::kernels

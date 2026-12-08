@@ -1461,6 +1461,162 @@ void test_tip_lookup_at_restore() {
     sched.validate_invariants();
 }
 
+// ---- Test 9: Per-request loop RadixTree isolation, PrefillBatch separation & StepPlan v3 ----
+void test_9_loop_isolation_and_v3_serialization() {
+    // 1. PageKey & ResolvedLoopParameters cache_key invariants.
+    const ResolvedLoopParameters lp1{1, 0.0F, true};
+    const ResolvedLoopParameters lp1_noise{1, 0.35F, false};
+    const ResolvedLoopParameters lp2{2, 0.0F, true};
+    const ResolvedLoopParameters lp3{3, 0.0F, true};
+    const ResolvedLoopParameters lp3_cd_first{3, 0.15F, true};
+    const ResolvedLoopParameters lp3_cd_prev{3, 0.15F, false};
+    require(lp1.cache_key() == 0ULL, "T=1 cache_key must be 0");
+    require(lp1_noise.cache_key() == 0ULL && lp1 == lp1_noise,
+            "T=1 normalization must ignore cd_omega/ref");
+    require(lp2.cache_key() != 0ULL && lp3.cache_key() != 0ULL &&
+                lp2.cache_key() != lp3.cache_key(),
+            "T=2 and T=3 cache_keys must be non-zero and distinct");
+    require(lp3_cd_first.cache_key() != lp3.cache_key() &&
+                lp3_cd_first.cache_key() != lp3_cd_prev.cache_key(),
+            "LoopCD omega and ref mode must produce distinct cache keys");
+
+    const auto page_toks = make_tokens(9901, kPageSize);
+    const PageKey pk_v2 = PageKey::make(page_toks, 0ULL);
+    const PageKey pk_t1 = PageKey::make(page_toks, 0ULL, lp1.cache_key());
+    const PageKey pk_t3 = PageKey::make(page_toks, 0ULL, lp3.cache_key());
+    require(pk_v2 == pk_t1 && pk_v2.hash == pk_t1.hash,
+            "T=1 PageKey hash must be bit-identical to V2 non-loop PageKey");
+    require(!(pk_t1 == pk_t3) && pk_t1.hash != pk_t3.hash,
+            "T=3 PageKey must not alias T=1 PageKey");
+
+    // 2. RadixTree prefix isolation across T=1, T=2, T=3, and T=3+LoopCD on identical tokens.
+    KvBlockAllocator kv(128);
+    ActiveSlotPool active(8);
+    GdnCheckpointPool gdn(32);
+    DFlashTipCache tips(16);
+    RadixTree tree(kv, gdn, &tips, 64);
+
+    const auto shared_prompt = make_tokens(9910, 128);
+    auto insert_for = [&](const ResolvedLoopParameters& lp) {
+        std::vector<std::int32_t> pages;
+        require(kv.alloc_n(2, pages), "alloc 2 pages");
+        const std::int32_t ck = gdn.alloc();
+        require(ck >= 0, "alloc gdn slot");
+        (void)tree.insert_or_attach(tree.root_id(), shared_prompt, pages, ck, {}, lp.cache_key());
+        kv.decref_many(pages);
+        return ck;
+    };
+    const std::int32_t ck_t1 = insert_for(lp1);
+    const std::int32_t ck_t3 = insert_for(lp3);
+    const std::int32_t ck_cd = insert_for(lp3_cd_first);
+    require(ck_t1 != ck_t3 && ck_t3 != ck_cd, "distinct checkpoint slots per loop mode");
+
+    auto m_t1 = tree.match_prefix(shared_prompt, {}, false, false, lp1.cache_key());
+    auto m_t2 = tree.match_prefix(shared_prompt, {}, false, false, lp2.cache_key());
+    auto m_t3 = tree.match_prefix(shared_prompt, {}, false, false, lp3.cache_key());
+    auto m_cd = tree.match_prefix(shared_prompt, {}, false, false, lp3_cd_first.cache_key());
+    require(m_t1.matched_tokens == 128 && m_t1.gdn_ckpt_slot == ck_t1, "T=1 hits T=1 branch");
+    require(m_t2.matched_tokens == 0 && m_t2.gdn_ckpt_slot == -1, "T=2 misses T=1/T=3 branches");
+    require(m_t3.matched_tokens == 128 && m_t3.gdn_ckpt_slot == ck_t3, "T=3 hits T=3 branch");
+    require(m_cd.matched_tokens == 128 && m_cd.gdn_ckpt_slot == ck_cd, "T=3+CD hits T=3+CD branch");
+    tree.unlock_path(m_t1.locked_node_id);
+    tree.unlock_path(m_t3.locked_node_id);
+    tree.unlock_path(m_cd.locked_node_id);
+    tree.validate_invariants();
+
+    // 3. Scheduler: mixed-depth short prefills never pack together, same-depth pack together,
+    //    and CheckpointOp::loop_passes & StepPlan v3 serialize/deserialize preserve all fields.
+    SchedulerConfig cfg;
+    cfg.max_running = 8;
+    cfg.prefill_chunk_size = 512;
+    cfg.checkpoint_interval = 64;
+    cfg.short_prefill_threshold = 256;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+    // Submit 2 T=1 prompts + 2 T=3+CD prompts (all 130 tokens so 128-tok prefix matches cached
+    // trees and 2 tokens remain -> short packable).
+    auto prompt_130 = shared_prompt;
+    prompt_130.push_back(77);
+    prompt_130.push_back(88);
+    for (int i = 0; i < 2; ++i) {
+        RequestSpec r;
+        r.prompt_tokens = prompt_130;
+        r.max_new_tokens = 4;
+        r.loop = lp1;
+        sched.submit_request(std::move(r));
+    }
+    for (int i = 0; i < 2; ++i) {
+        RequestSpec r;
+        r.prompt_tokens = prompt_130;
+        r.max_new_tokens = 4;
+        r.loop = lp3_cd_first;
+        sched.submit_request(std::move(r));
+    }
+
+    // Step 1: should pack ONLY the 2 T=1 prompts (never mixing with T=3+CD).
+    const StepPlan pb1 = sched.next_step();
+    require(pb1.kind == StepPlan::Kind::PrefillBatch && pb1.prefill_batch.size() == 2u,
+            "first PrefillBatch must pack only the 2 T=1 requests");
+    for (const auto& pf : pb1.prefill_batch) {
+        require(pf.loop == lp1 && pf.start_pos == 128, "T=1 batch hit T=1 prefix");
+    }
+    for (const auto& op : pb1.pre_ops) {
+        require(op.type == StepPlan::CheckpointOp::Restore && op.loop_passes == 1,
+                "T=1 restore op must request loop_passes=1");
+    }
+    const StepPlan pb1_rt = StepPlan::deserialize(pb1.serialize());
+    require(pb1_rt == pb1, "StepPlan v3 PrefillBatch T=1 round-trip exact");
+    const std::vector<PrefillChunkResult> pcr1{
+        PrefillChunkResult{pb1.prefill_batch[0].request_id, 100},
+        PrefillChunkResult{pb1.prefill_batch[1].request_id, 101},
+    };
+    sched.finish_prefill_batch(pcr1);
+
+    // Step 2: remaining 2 T=3+CD prompts pack together into ONE PrefillBatch.
+    const StepPlan pb2 = sched.next_step();
+    require(pb2.kind == StepPlan::Kind::PrefillBatch && pb2.prefill_batch.size() == 2u,
+            "second PrefillBatch must pack the 2 T=3+CD requests");
+    for (const auto& pf : pb2.prefill_batch) {
+        require(pf.loop == lp3_cd_first && pf.start_pos == 128, "T=3+CD batch hit T=3+CD prefix");
+    }
+    for (const auto& op : pb2.pre_ops) {
+        require(op.type == StepPlan::CheckpointOp::Restore && op.loop_passes == 3,
+                "T=3 restore op must request loop_passes=3");
+    }
+    const StepPlan pb2_rt = StepPlan::deserialize(pb2.serialize());
+    require(pb2_rt == pb2, "StepPlan v3 PrefillBatch T=3+CD round-trip exact");
+    const std::vector<PrefillChunkResult> pcr2{
+        PrefillChunkResult{pb2.prefill_batch[0].request_id, 200},
+        PrefillChunkResult{pb2.prefill_batch[1].request_id, 201},
+    };
+    sched.finish_prefill_batch(pcr2);
+
+    // Step 3: DecodeBatch carries all 4 entries with their distinct ResolvedLoopParameters!
+    const StepPlan dec = sched.next_step();
+    require(dec.kind == StepPlan::Kind::DecodeBatch && dec.decode_entries.size() == 4u,
+            "DecodeBatch carries all 4 mixed-depth requests");
+    int cnt_t1 = 0, cnt_cd = 0;
+    for (const auto& e : dec.decode_entries) {
+        if (e.loop == lp1) ++cnt_t1;
+        else if (e.loop == lp3_cd_first) ++cnt_cd;
+    }
+    require(cnt_t1 == 2 && cnt_cd == 2, "DecodeBatch preserved per-request loop configs");
+    const StepPlan dec_rt = StepPlan::deserialize(dec.serialize());
+    require(dec_rt == dec, "StepPlan v3 DecodeBatch mixed-loop round-trip exact");
+
+    std::vector<DecodeStepResult> dr;
+    for (const auto& e : dec.decode_entries) {
+        dr.push_back(DecodeStepResult{e.request_id, {dims::kEosToken}, true, FinishReason::StopToken});
+    }
+    (void)sched.finish_decode_step(dr);
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "zero leaks after loop isolation test");
+    std::cout << "  [PASS] Test 9: Loop RadixTree isolation, mixed-depth PrefillBatch separation, "
+                 "CheckpointOp::loop_passes & StepPlan v3 round-trip\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1475,6 +1631,7 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_tip_lookup_at_restore();
+    test_9_loop_isolation_and_v3_serialization();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

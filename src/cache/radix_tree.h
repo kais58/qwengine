@@ -15,23 +15,27 @@
 
 namespace qwengine::cache {
 
-// 64-token page key with 64-bit hash + exact 64-token & vision-hash comparison (zero collisions).
+// 64-token page key with 64-bit hash + exact 64-token, vision-hash & loop-key comparison.
 struct PageKey {
     std::array<TokenId, kPageSize> tokens{};
     std::uint64_t vision_hash = 0;
+    std::uint64_t loop_key = 0;
     std::uint64_t hash = 0;
 
-    // Builds a PageKey from exactly kPageSize (64) tokens and an optional vision span hash.
+    // Builds a PageKey from exactly kPageSize (64) tokens and optional vision/loop discriminators.
     [[nodiscard]] static PageKey make(std::span<const TokenId> page_tokens,
-                                      std::uint64_t vision_hash = 0);
+                                      std::uint64_t vision_hash = 0,
+                                      std::uint64_t loop_key = 0);
 
     // Builds a PageKey from 64 canonical (token_id, image_hash) pairs (image_hash == 0 for text
     // tokens, non-zero content hash for vision sentinel tokens).
     [[nodiscard]] static PageKey make_with_vision_spans(
-        std::span<const std::pair<TokenId, std::uint64_t>> token_image_pairs);
+        std::span<const std::pair<TokenId, std::uint64_t>> token_image_pairs,
+        std::uint64_t loop_key = 0);
 
     [[nodiscard]] bool operator==(const PageKey& other) const noexcept {
-        return hash == other.hash && vision_hash == other.vision_hash && tokens == other.tokens;
+        return hash == other.hash && vision_hash == other.vision_hash &&
+               loop_key == other.loop_key && tokens == other.tokens;
     }
 };
 
@@ -48,6 +52,8 @@ struct RadixNode {
     std::vector<TokenId> tokens;
     // Per-page vision hashes (size == tokens.size() / kPageSize; empty for root).
     std::vector<std::uint64_t> page_vision_hashes;
+    // Loop configuration key (0 = non-looped T=1; non-zero = specific looped depth/LoopCD mode).
+    std::uint64_t loop_key = 0;
     // Physical KV page IDs owned by this node (size == tokens.size() / kPageSize).
     std::vector<std::int32_t> kv_pages;
     // Parked GDN checkpoint slot at the end of this node (-1 if none).
@@ -126,7 +132,8 @@ public:
     [[nodiscard]] MatchResult match_prefix(std::span<const TokenId> prompt_tokens,
                                            std::span<const std::uint64_t> page_vision_hashes = {},
                                            bool reserve_last_token = false,
-                                           bool record_metrics = true);
+                                           bool record_metrics = true,
+                                           std::uint64_t loop_key = 0);
 
     void record_match_metrics(std::size_t prompt_tokens, std::size_t matched_tokens) noexcept;
 
@@ -140,7 +147,8 @@ public:
                                  std::span<const TokenId> new_tokens_aligned64,
                                  std::span<const std::int32_t> new_kv_pages,
                                  std::int32_t gdn_ckpt_slot,
-                                 std::span<const std::uint64_t> page_vision_hashes = {});
+                                 std::span<const std::uint64_t> page_vision_hashes = {},
+                                 std::uint64_t loop_key = 0);
 
     // Increments/decrements lock_ref along the path from `node_id` up to root.
     void lock_path(RadixNodeId node_id);

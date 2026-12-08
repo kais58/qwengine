@@ -982,6 +982,9 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
     dst->seq_steps[tid]     = src->seq_steps[tid];
     dst->rope_deltas[tid]   = src->rope_deltas[tid];
   }
+  if (tid == 0) {
+    dst->loop_cd_omega = src->loop_cd_omega;
+  }
   static_assert(sizeof(kernels::SamplingConfig) % 8 == 0, "SamplingConfig must be 8B aligned");
   const int cfg_words = B * static_cast<int>(sizeof(kernels::SamplingConfig) / 8);
   const auto* s_cfg   = reinterpret_cast<const uint64_t*>(src->cfgs);

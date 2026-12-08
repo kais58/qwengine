@@ -18,7 +18,8 @@ inline std::uint64_t splitmix64(std::uint64_t x) noexcept {
 }
 
 inline std::uint64_t hash_page_tokens(const std::array<TokenId, kPageSize>& tokens,
-                                      std::uint64_t vision_hash) noexcept {
+                                      std::uint64_t vision_hash,
+                                      std::uint64_t loop_key = 0) noexcept {
     std::uint64_t h = splitmix64(vision_hash ^ 0x517cc1b727220a95ULL);
     for (int i = 0; i < kPageSize; i += 2) {
         const std::uint64_t lo = static_cast<std::uint32_t>(tokens[static_cast<std::size_t>(i)]);
@@ -26,6 +27,9 @@ inline std::uint64_t hash_page_tokens(const std::array<TokenId, kPageSize>& toke
             static_cast<std::uint32_t>(tokens[static_cast<std::size_t>(i + 1)]);
         const std::uint64_t packed = lo | (hi << 32);
         h = splitmix64(h ^ packed);
+    }
+    if (loop_key != 0ULL) {
+        h = splitmix64(h ^ splitmix64(loop_key ^ 0xa0761d6478bd642fULL));
     }
     return h;
 }
@@ -37,19 +41,22 @@ inline std::uint64_t vision_hash_at(std::span<const std::uint64_t> hashes,
 
 }  // namespace
 
-PageKey PageKey::make(std::span<const TokenId> page_tokens, std::uint64_t vision_hash) {
+PageKey PageKey::make(std::span<const TokenId> page_tokens, std::uint64_t vision_hash,
+                      std::uint64_t loop_key) {
     if (page_tokens.size() != static_cast<std::size_t>(kPageSize)) {
         throw std::invalid_argument("PageKey::make: expected exactly kPageSize (64) tokens");
     }
     PageKey key;
     std::copy(page_tokens.begin(), page_tokens.end(), key.tokens.begin());
     key.vision_hash = vision_hash;
-    key.hash = hash_page_tokens(key.tokens, key.vision_hash);
+    key.loop_key = loop_key;
+    key.hash = hash_page_tokens(key.tokens, key.vision_hash, key.loop_key);
     return key;
 }
 
 PageKey PageKey::make_with_vision_spans(
-    std::span<const std::pair<TokenId, std::uint64_t>> token_image_pairs) {
+    std::span<const std::pair<TokenId, std::uint64_t>> token_image_pairs,
+    std::uint64_t loop_key) {
     if (token_image_pairs.size() != static_cast<std::size_t>(kPageSize)) {
         throw std::invalid_argument(
             "PageKey::make_with_vision_spans: expected exactly kPageSize (64) pairs");
@@ -68,7 +75,8 @@ PageKey PageKey::make_with_vision_spans(
         }
     }
     key.vision_hash = has_vision ? (vhash == 0 ? 1ULL : vhash) : 0ULL;
-    key.hash = hash_page_tokens(key.tokens, key.vision_hash);
+    key.loop_key = loop_key;
+    key.hash = hash_page_tokens(key.tokens, key.vision_hash, key.loop_key);
     return key;
 }
 
@@ -129,7 +137,7 @@ PageKey RadixTree::make_node_page_key(const RadixNode& node, std::size_t page_id
     const auto tok_span = std::span<const TokenId>(node.tokens)
                               .subspan(page_idx * static_cast<std::size_t>(kPageSize),
                                        static_cast<std::size_t>(kPageSize));
-    return PageKey::make(tok_span, node.page_vision_hashes[page_idx]);
+    return PageKey::make(tok_span, node.page_vision_hashes[page_idx], node.loop_key);
 }
 
 void RadixTree::touch_path(RadixNodeId node_id, std::uint64_t seq) {
@@ -176,7 +184,8 @@ void RadixTree::attach_checkpoint(RadixNode* node, std::int32_t gdn_ckpt_slot) {
 
 MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
                                     std::span<const std::uint64_t> page_vision_hashes,
-                                    bool reserve_last_token, bool record_metrics) {
+                                    bool reserve_last_token, bool record_metrics,
+                                    std::uint64_t loop_key) {
     const std::size_t total_pages = prompt_tokens.size() / static_cast<std::size_t>(kPageSize);
     if (!page_vision_hashes.empty() && page_vision_hashes.size() < total_pages) {
         throw std::invalid_argument(
@@ -207,7 +216,7 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
         const PageKey key = PageKey::make(
             prompt_tokens.subspan(page_off * static_cast<std::size_t>(kPageSize),
                                   static_cast<std::size_t>(kPageSize)),
-            vision_hash_at(page_vision_hashes, page_off));
+            vision_hash_at(page_vision_hashes, page_off), loop_key);
 
         const auto it = cur->children.find(key);
         if (it == cur->children.end()) {
@@ -228,7 +237,7 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
             const PageKey actual = PageKey::make(
                 prompt_tokens.subspan((page_off + p) * static_cast<std::size_t>(kPageSize),
                                       static_cast<std::size_t>(kPageSize)),
-                vision_hash_at(page_vision_hashes, page_off + p));
+                vision_hash_at(page_vision_hashes, page_off + p), loop_key);
             if (!(expected == actual)) {
                 full_edge_match = false;
                 break;
@@ -291,7 +300,8 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
                                         std::span<const TokenId> new_tokens_aligned64,
                                         std::span<const std::int32_t> new_kv_pages,
                                         std::int32_t gdn_ckpt_slot,
-                                        std::span<const std::uint64_t> page_vision_hashes) {
+                                        std::span<const std::uint64_t> page_vision_hashes,
+                                        std::uint64_t loop_key) {
     if ((new_tokens_aligned64.size() % static_cast<std::size_t>(kPageSize)) != 0) {
         throw std::invalid_argument(
             "RadixTree::insert_or_attach: new_tokens_aligned64 must be a multiple of kPageSize");
@@ -323,7 +333,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         const PageKey first_key = PageKey::make(
             new_tokens_aligned64.subspan(page_off * static_cast<std::size_t>(kPageSize),
                                          static_cast<std::size_t>(kPageSize)),
-            vision_hash_at(page_vision_hashes, page_off));
+            vision_hash_at(page_vision_hashes, page_off), loop_key);
 
         const auto child_it = cur->children.find(first_key);
         if (child_it == cur->children.end()) {
@@ -340,6 +350,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
             const RadixNodeId child_id = next_node_id_++;
             child->id = child_id;
             child->parent = cur->id;
+            child->loop_key = loop_key;
             child->tokens.assign(
                 new_tokens_aligned64.begin() +
                     static_cast<std::ptrdiff_t>(page_off * static_cast<std::size_t>(kPageSize)),
@@ -375,7 +386,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
                 new_tokens_aligned64.subspan((page_off + common_pages) *
                                                  static_cast<std::size_t>(kPageSize),
                                              static_cast<std::size_t>(kPageSize)),
-                vision_hash_at(page_vision_hashes, page_off + common_pages));
+                vision_hash_at(page_vision_hashes, page_off + common_pages), loop_key);
             if (!(child_k == new_k)) {
                 break;
             }
@@ -400,6 +411,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         const RadixNodeId split_id = next_node_id_++;
         split->id = split_id;
         split->parent = cur->id;
+        split->loop_key = child->loop_key;
         split->tokens.assign(child->tokens.begin(),
                              child->tokens.begin() + static_cast<std::ptrdiff_t>(split_tokens));
         split->page_vision_hashes.assign(
@@ -448,6 +460,7 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
         const RadixNodeId branch_id = next_node_id_++;
         branch->id = branch_id;
         branch->parent = split_id;
+        branch->loop_key = loop_key;
         branch->tokens.assign(
             new_tokens_aligned64.begin() +
                 static_cast<std::ptrdiff_t>(page_off * static_cast<std::size_t>(kPageSize)),

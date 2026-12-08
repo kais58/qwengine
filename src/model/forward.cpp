@@ -68,6 +68,36 @@ int32_t aux_stream_max_tokens() noexcept {
     return cap;
 }
 
+struct ResolvedStepLoop {
+    int32_t passes = 1;
+    float cd_omega = 0.0f;
+    bool ref_first = true;
+    bool do_cd     = false;
+};
+
+ResolvedStepLoop resolve_step_loop(const LoopWeights* lw, int32_t depth_override,
+                                   float cd_omega_override, int8_t cd_ref_override,
+                                   const float* cd_omega_dev) {
+    ResolvedStepLoop r;
+    if (!lw || !lw->loaded()) {
+        if (depth_override > 1) {
+            throw std::invalid_argument("Forward: loop_depth > 1 requires a loaded loop adapter");
+        }
+        return r;
+    }
+    const LoopConfig& lc = lw->config();
+    const int32_t P      = (depth_override > 0) ? depth_override : lc.num_passes;
+    if (P > lw->num_passes()) {
+        throw std::invalid_argument("Forward: loop_depth exceeds loaded adapter num_passes");
+    }
+    if (P <= 1) return r;
+    r.passes    = P;
+    r.cd_omega  = (cd_omega_override >= 0.0f) ? cd_omega_override : lc.loop_cd_omega;
+    r.ref_first = (cd_ref_override >= 0) ? (cd_ref_override != 0) : lc.loop_cd_ref_first;
+    r.do_cd     = (cd_omega_dev != nullptr) || (r.cd_omega != 0.0f);
+    return r;
+}
+
 }  // namespace
 
 Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
@@ -642,28 +672,34 @@ void Forward::apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx,
 
 void Forward::all_layers(const StepIo& io, cudaStream_t s,
                          const std::function<void(int32_t)>& after_layer) {
-    if (!ctx_.loop || !ctx_.loop->loaded()) {
-        bool have_attn_norm = false;
-        bool have_attn_read = false;
+    const ResolvedStepLoop rl = resolve_step_loop(
+        ctx_.loop, io.loop_depth, io.loop_cd_omega, io.loop_cd_ref_first, io.loop_cd_omega_dev);
+    bool have_attn_norm = false;
+    bool have_attn_read = false;
+
+    auto run_layer = [&](int32_t l, int32_t loop_pass, bool capture_dflash, bool allow_fuse_next,
+                         bool emit_after) {
+        const bool ablate_mlp =
+            ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
+            (io.pass != Pass::Prefill || ((ctx_.ablation->mlp_mask >> l) & 1ull));
+        const bool tp_can_fuse =
+            (ctx_.tp_size == 2) || (ctx_.tp_size == 1 && io.pass == Pass::Prefill);
+        const bool fuse_next = allow_fuse_next && tp_can_fuse && !after_layer && !gr_read_hook_ &&
+                               !ablate_mlp && io.T > k::kGrNormDownMaxTokens &&
+                               (l + 1 < dims::kLayers) && (l + 1 != dims::kPleLayer);
+        const GrWeights* next_gr = fuse_next ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
+        const std::uint32_t mlp_slot = tp2_ar_slot(l, /*is_mlp=*/true, io.T);
+        const bool pipe_next = can_pipe_tp2_ar_gr(io.T, io.pass, mlp_slot, next_gr, ablate_mlp);
+        layer(l, io, s, loop_pass, capture_dflash, have_attn_norm, next_gr, have_attn_read);
+        have_attn_norm = fuse_next && !pipe_next;
+        have_attn_read = pipe_next;
+        if (emit_after && after_layer) after_layer(l);
+    };
+
+    if (rl.passes <= 1) {
         for (int32_t l = 0; l < dims::kLayers; ++l) {
-            const bool ablate_mlp =
-                ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
-                (io.pass != Pass::Prefill || ((ctx_.ablation->mlp_mask >> l) & 1ull));
-            const bool tp_can_fuse =
-                (ctx_.tp_size == 2) || (ctx_.tp_size == 1 && io.pass == Pass::Prefill);
-            const bool fuse_next =
-                tp_can_fuse && !after_layer && !gr_read_hook_ && !ablate_mlp &&
-                io.T > k::kGrNormDownMaxTokens && (l + 1 < dims::kLayers) &&
-                (l + 1 != dims::kPleLayer);
-            const GrWeights* next_gr = fuse_next ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
-            const std::uint32_t mlp_slot = tp2_ar_slot(l, /*is_mlp=*/true, io.T);
-            const bool pipe_next =
-                can_pipe_tp2_ar_gr(io.T, io.pass, mlp_slot, next_gr, ablate_mlp);
-            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr,
-                  have_attn_read);
-            have_attn_norm = fuse_next && !pipe_next;
-            have_attn_read = pipe_next;
-            if (after_layer) after_layer(l);
+            run_layer(l, /*loop_pass=*/0, /*capture_dflash=*/true, /*allow_fuse_next=*/true,
+                      /*emit_after=*/true);
         }
         return;
     }
@@ -673,23 +709,26 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
     const LoopConfig& lc      = lw.config();
     const int32_t cs          = lc.core_start;
     const int32_t ce          = lc.core_end;
-    const int32_t P           = lc.num_passes;
+    const int32_t P           = rl.passes;
     const std::size_t x_bytes = std::size_t(io.T) * dims::kStreamHidden * sizeof(float);
 
     for (int32_t l = 0; l < cs; ++l) {
-        layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true);
-        if (after_layer) after_layer(l);
+        run_layer(l, /*loop_pass=*/0, /*capture_dflash=*/true, /*allow_fuse_next=*/(l + 1 < cs),
+                  /*emit_after=*/true);
     }
 
     check(cudaMemcpyAsync(ws.loop_anchor, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
           "loop save anchor");
 
+    have_attn_norm = false;
+    have_attn_read = false;
     for (int32_t l = cs; l < ce; ++l) {
-        layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/false);
+        run_layer(l, /*loop_pass=*/0, /*capture_dflash=*/false, /*allow_fuse_next=*/(l + 1 < ce),
+                  /*emit_after=*/false);
     }
     check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
           "loop save s_prev 0");
-    if (lc.loop_cd_omega != 0.0f && lc.loop_cd_ref_first && P > 2) {
+    if (rl.do_cd && rl.ref_first && P > 2) {
         check(cudaMemcpyAsync(ws.loop_s_ref, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
               "loop save s_ref 0");
     }
@@ -697,12 +736,14 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
     for (int32_t p = 1; p < P; ++p) {
         const bool last_pass = (p + 1 == P);
         apply_loop_workspace_entry(p, io.T, s);
+        have_attn_norm = false;
+        have_attn_read = false;
         for (int32_t l = cs; l < ce; ++l) {
             if (const LoopMixerLayerWeights* m = lw.mixer_for_layer(l)) {
                 apply_loop_mixer(*m, p, io.T, s);
             }
-            layer(l, io, s, p, /*capture_dflash=*/last_pass);
-            if (last_pass && after_layer) after_layer(l);
+            const bool allow_next = (l + 1 < ce) && (lw.mixer_for_layer(l + 1) == nullptr);
+            run_layer(l, p, /*capture_dflash=*/last_pass, allow_next, /*emit_after=*/last_pass);
         }
         if (!last_pass) {
             check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
@@ -710,14 +751,17 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
         }
     }
 
-    if (lc.loop_cd_omega != 0.0f) {
-        const float* s_ref = (lc.loop_cd_ref_first && P > 2) ? ws.loop_s_ref : ws.loop_s_prev;
-        k::loop_cd_hidden(ws.X, s_ref, lc.loop_cd_omega, lc.loop_cd_rms_global, io.T, s);
+    if (rl.do_cd) {
+        const float* s_ref = (rl.ref_first && P > 2) ? ws.loop_s_ref : ws.loop_s_prev;
+        k::loop_cd_hidden(ws.X, s_ref, rl.cd_omega, lc.loop_cd_rms_global, io.T, s,
+                          io.loop_cd_omega_dev);
     }
 
+    have_attn_norm = false;
+    have_attn_read = false;
     for (int32_t l = ce; l < dims::kLayers; ++l) {
-        layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true);
-        if (after_layer) after_layer(l);
+        run_layer(l, /*loop_pass=*/0, /*capture_dflash=*/true,
+                  /*allow_fuse_next=*/(l + 1 < dims::kLayers), /*emit_after=*/true);
     }
 }
 
@@ -749,7 +793,7 @@ void Forward::batched_ple(const BatchStepIo& bio, cudaStream_t s) {
                        ws.ple_ws, ws.ple_ws_bytes, s);
 }
 
-void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass,
                           const GrWeights* next_mlp_gr) {
     Workspace& ws          = *ctx_.ws;
     ModelState& st         = *ctx_.state;
@@ -768,20 +812,21 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s,
     dense(ws.mix, M, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
     if (!aux) dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), s);
     if (bio.is_verify) {
-        k::gdn_conv_record_batched(ws.qkvz, w.conv.data, st.gdn_pool(0), gi, bio.B, bio.T_per_seq,
-                                   bio.active_slots, st.gdn_records(0), ws.conv_out, s);
+        k::gdn_conv_record_batched(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, bio.B,
+                                   bio.T_per_seq, bio.active_slots, st.gdn_records(loop_pass),
+                                   ws.conv_out, s);
         if (aux) join_aux(s);
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
-        k::gdn_recurrent_record_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, bio.B,
-                                        bio.T_per_seq, bio.active_slots, st.gdn_records(0), ws.core,
-                                        s);
+        k::gdn_recurrent_record_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
+                                        bio.B, bio.T_per_seq, bio.active_slots,
+                                        st.gdn_records(loop_pass), ws.core, s);
     } else {
-        k::gdn_conv_decode_batched(ws.qkvz, w.conv.data, st.gdn_pool(0), gi, bio.B,
+        k::gdn_conv_decode_batched(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, bio.B,
                                    bio.active_slots, ws.conv_out, s);
         if (aux) join_aux(s);
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
-        k::gdn_recurrent_decode_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, bio.B,
-                                        bio.active_slots, ws.core, s);
+        k::gdn_recurrent_decode_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
+                                        bio.B, bio.active_slots, ws.core, s);
     }
     k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, M, s, tp);
     if (tp == 1) {
@@ -801,11 +846,11 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s,
     }
 }
 
-void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s,
+void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass,
                           const GrWeights* next_mlp_gr) {
     Workspace& ws           = *ctx_.ws;
     const QsaWeights& w     = ctx_.weights->layer(l).attn;
-    const int32_t cache     = dims::qsa_index(l);
+    const int32_t cache     = ctx_.state->qsa_cache_index(l, loop_pass);
     const QsaLayerState& st = ctx_.state->qsa(cache);
     __nv_bfloat16* rings    = ctx_.state->indexer_rings(cache);
     const int32_t M         = bio.B * bio.T_per_seq;
@@ -869,15 +914,19 @@ void Forward::batched_step(const BatchStepIo& bio, cudaStream_t s) {
     moe_io.T    = M;
     moe_io.pass = bio.is_verify ? Pass::Verify : Pass::Decode;
 
+    const ResolvedStepLoop rl = resolve_step_loop(
+        ctx_.loop, bio.loop_depth, bio.loop_cd_omega, bio.loop_cd_ref_first, bio.loop_cd_omega_dev);
     const bool has_mlp_ablation =
         ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp;
     const bool fuse_tp2_norm = (ctx_.tp_size == 2) && (M > k::kGrNormDownMaxTokens);
     bool have_attn_norm      = false;
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
+
+    auto run_batched_layer = [&](int32_t l, int32_t loop_pass, bool capture_dflash,
+                                 bool allow_fuse_next) {
         const LayerWeights& L = ctx_.weights->layer(l);
-        if (l == dims::kPleLayer) batched_ple(bio, s);
+        if (l == dims::kPleLayer && loop_pass == 0) batched_ple(bio, s);
         gr_read(L.attn_gr, ws.X, M, s, /*skip_norm=*/have_attn_norm);
-        if (bio.capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
+        if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
             const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
             if (tap_slot >= 0) {
                 k::dflash_capture_tap(ws.mix, M, 0, tap_slot, ws.dflash_feat, s);
@@ -885,18 +934,80 @@ void Forward::batched_step(const BatchStepIo& bio, cudaStream_t s) {
         }
         const GrWeights* next_mlp_gr = fuse_tp2_norm ? &L.mlp_gr : nullptr;
         if (L.qsa) {
-            batched_qsa(l, bio, s, next_mlp_gr);
+            batched_qsa(l, bio, s, loop_pass, next_mlp_gr);
         } else {
-            batched_gdn(l, bio, s, next_mlp_gr);
+            batched_gdn(l, bio, s, loop_pass, next_mlp_gr);
         }
         gr_read(L.mlp_gr, ws.X, M, s, /*skip_norm=*/fuse_tp2_norm);
         const bool fuse_next_attn =
-            fuse_tp2_norm && !has_mlp_ablation && (l + 1 < dims::kLayers) &&
+            allow_fuse_next && fuse_tp2_norm && !has_mlp_ablation && (l + 1 < dims::kLayers) &&
             (l + 1 != dims::kPleLayer);
         const GrWeights* next_attn_gr =
             fuse_next_attn ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
         moe(L.moe, l, ws.X, moe_io, s, next_attn_gr);
         have_attn_norm = fuse_next_attn;
+    };
+
+    if (rl.passes <= 1) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            run_batched_layer(l, /*loop_pass=*/0, bio.capture_dflash, /*allow_fuse_next=*/true);
+        }
+    } else {
+        const LoopWeights& lw     = *ctx_.loop;
+        const LoopConfig& lc      = lw.config();
+        const int32_t cs          = lc.core_start;
+        const int32_t ce          = lc.core_end;
+        const int32_t P           = rl.passes;
+        const std::size_t x_bytes = std::size_t(M) * dims::kStreamHidden * sizeof(float);
+
+        for (int32_t l = 0; l < cs; ++l) {
+            run_batched_layer(l, /*loop_pass=*/0, bio.capture_dflash,
+                              /*allow_fuse_next=*/(l + 1 < cs));
+        }
+
+        check(cudaMemcpyAsync(ws.loop_anchor, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+              "batched loop save anchor");
+
+        have_attn_norm = false;
+        for (int32_t l = cs; l < ce; ++l) {
+            run_batched_layer(l, /*loop_pass=*/0, /*capture_dflash=*/false,
+                              /*allow_fuse_next=*/(l + 1 < ce));
+        }
+        check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+              "batched loop save s_prev 0");
+        if (rl.do_cd && rl.ref_first && P > 2) {
+            check(cudaMemcpyAsync(ws.loop_s_ref, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+                  "batched loop save s_ref 0");
+        }
+
+        for (int32_t p = 1; p < P; ++p) {
+            const bool last_pass = (p + 1 == P);
+            apply_loop_workspace_entry(p, M, s);
+            have_attn_norm = false;
+            for (int32_t l = cs; l < ce; ++l) {
+                if (const LoopMixerLayerWeights* m = lw.mixer_for_layer(l)) {
+                    apply_loop_mixer(*m, p, M, s);
+                }
+                const bool allow_next = (l + 1 < ce) && (lw.mixer_for_layer(l + 1) == nullptr);
+                run_batched_layer(l, p, bio.capture_dflash && last_pass, allow_next);
+            }
+            if (!last_pass) {
+                check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+                      "batched loop save s_prev");
+            }
+        }
+
+        if (rl.do_cd) {
+            const float* s_ref = (rl.ref_first && P > 2) ? ws.loop_s_ref : ws.loop_s_prev;
+            k::loop_cd_hidden(ws.X, s_ref, rl.cd_omega, lc.loop_cd_rms_global, M, s,
+                              bio.loop_cd_omega_dev);
+        }
+
+        have_attn_norm = false;
+        for (int32_t l = ce; l < dims::kLayers; ++l) {
+            run_batched_layer(l, /*loop_pass=*/0, bio.capture_dflash,
+                              /*allow_fuse_next=*/(l + 1 < dims::kLayers));
+        }
     }
     final_mixer(ctx_.weights->mixer(), ws.X, M, ws.mix, s);
     lm_head(ws.mix, M, ws.logits, s);
@@ -941,11 +1052,16 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
     moe_io.T    = M;
     moe_io.pass = Pass::Prefill;
 
+    const ResolvedStepLoop rl = resolve_step_loop(
+        ctx_.loop, pio.loop_depth, pio.loop_cd_omega, pio.loop_cd_ref_first, nullptr);
+
     bool have_attn_norm = false;
     bool have_attn_read = false;
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
+
+    auto run_packed_layer = [&](int32_t l, int32_t loop_pass, bool capture_dflash,
+                                bool allow_fuse_next) {
         const LayerWeights& L = ctx_.weights->layer(l);
-        if (l == dims::kPleLayer) {
+        if (l == dims::kPleLayer && loop_pass == 0) {
             const PleWeights& pw = ctx_.weights->ple();
             if (ctx_.ple_device_table.data != nullptr) {
                 k::ple_gather_dequant_packed(ctx_.ple_device_table, pio.tokens, ple_tbl, ws.E, s);
@@ -965,7 +1081,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             gr_read(L.attn_gr, ws.X, M, s, /*skip_norm=*/have_attn_norm);
         }
 
-        if (do_capture_dflash) {
+        if (capture_dflash) {
             const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
             if (tap_slot >= 0) {
                 k::dflash_capture_tap(ws.mix, M, /*row_offset=*/0, tap_slot, ws.dflash_feat, s);
@@ -974,7 +1090,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
 
         if (L.qsa) {
             const QsaWeights& qw    = L.attn;
-            const int32_t cache     = st.qsa_cache_index(l, 0);
+            const int32_t cache     = st.qsa_cache_index(l, loop_pass);
             const QsaLayerState& qs = st.qsa(cache);
             dense(ws.mix, M, qw.qkv, k::linear_store_bf16(ws.qkv), s);
             dense(ws.mix, M, qw.idx_qk, k::linear_store_bf16(ws.idx), s);
@@ -1023,10 +1139,10 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             dense(ws.mix, M, gw.qkvz, k::linear_store_bf16(ws.qkvz), s);
             dense(ws.mix, M, gw.ab, k::linear_store_f32(ws.ab), s);
             k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, M, s, tp);
-            k::gdn_conv_prefill_packed(ws.qkvz, gw.conv.data, st.gdn_pool(0), gi, gdn_tbl,
+            k::gdn_conv_prefill_packed(ws.qkvz, gw.conv.data, st.gdn_pool(loop_pass), gi, gdn_tbl,
                                        ws.conv_out, s);
-            k::gdn_prefill_packed(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, gdn_tbl, ws.core,
-                                  ws.gdn_ws, ws.gdn_ws_bytes, s);
+            k::gdn_prefill_packed(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi, gdn_tbl,
+                                  ws.core, ws.gdn_ws, ws.gdn_ws_bytes, s);
             k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, gw.norm.data, ws.normed, M, s, tp);
             if (tp == 1) {
                 dense(ws.normed, M, gw.out, k::linear_gr_write(ws.X, ws.inj), s);
@@ -1052,8 +1168,8 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             ctx_.ablation && ctx_.ablation->dir_mlp && ctx_.ablation->w_mlp &&
             ((ctx_.ablation->mlp_mask >> l) & 1ull);
         const bool fuse_next_attn =
-            !ablate_mlp && (M > k::kGrNormDownMaxTokens) && (l + 1 < dims::kLayers) &&
-            (l + 1 != dims::kPleLayer);
+            allow_fuse_next && !ablate_mlp && (M > k::kGrNormDownMaxTokens) &&
+            (l + 1 < dims::kLayers) && (l + 1 != dims::kPleLayer);
         const GrWeights* next_attn_gr =
             fuse_next_attn ? &ctx_.weights->layer(l + 1).attn_gr : nullptr;
         const std::uint32_t mlp_slot = tp2_ar_slot(l, /*is_mlp=*/true, M);
@@ -1062,6 +1178,70 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
         moe(L.moe, l, ws.X, moe_io, s, next_attn_gr);
         have_attn_norm = fuse_next_attn && !pipe_next;
         have_attn_read = pipe_next;
+    };
+
+    if (rl.passes <= 1) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            run_packed_layer(l, /*loop_pass=*/0, do_capture_dflash, /*allow_fuse_next=*/true);
+        }
+        return;
+    }
+
+    const LoopWeights& lw     = *ctx_.loop;
+    const LoopConfig& lc      = lw.config();
+    const int32_t cs          = lc.core_start;
+    const int32_t ce          = lc.core_end;
+    const int32_t P           = rl.passes;
+    const std::size_t x_bytes = std::size_t(M) * dims::kStreamHidden * sizeof(float);
+
+    for (int32_t l = 0; l < cs; ++l) {
+        run_packed_layer(l, /*loop_pass=*/0, do_capture_dflash, /*allow_fuse_next=*/(l + 1 < cs));
+    }
+
+    check(cudaMemcpyAsync(ws.loop_anchor, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+          "packed loop save anchor");
+
+    have_attn_norm = false;
+    have_attn_read = false;
+    for (int32_t l = cs; l < ce; ++l) {
+        run_packed_layer(l, /*loop_pass=*/0, /*capture_dflash=*/false,
+                         /*allow_fuse_next=*/(l + 1 < ce));
+    }
+    check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+          "packed loop save s_prev 0");
+    if (rl.do_cd && rl.ref_first && P > 2) {
+        check(cudaMemcpyAsync(ws.loop_s_ref, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+              "packed loop save s_ref 0");
+    }
+
+    for (int32_t p = 1; p < P; ++p) {
+        const bool last_pass = (p + 1 == P);
+        apply_loop_workspace_entry(p, M, s);
+        have_attn_norm = false;
+        have_attn_read = false;
+        for (int32_t l = cs; l < ce; ++l) {
+            if (const LoopMixerLayerWeights* m = lw.mixer_for_layer(l)) {
+                apply_loop_mixer(*m, p, M, s);
+            }
+            const bool allow_next = (l + 1 < ce) && (lw.mixer_for_layer(l + 1) == nullptr);
+            run_packed_layer(l, p, do_capture_dflash && last_pass, allow_next);
+        }
+        if (!last_pass) {
+            check(cudaMemcpyAsync(ws.loop_s_prev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+                  "packed loop save s_prev");
+        }
+    }
+
+    if (rl.do_cd) {
+        const float* s_ref = (rl.ref_first && P > 2) ? ws.loop_s_ref : ws.loop_s_prev;
+        k::loop_cd_hidden(ws.X, s_ref, rl.cd_omega, lc.loop_cd_rms_global, M, s);
+    }
+
+    have_attn_norm = false;
+    have_attn_read = false;
+    for (int32_t l = ce; l < dims::kLayers; ++l) {
+        run_packed_layer(l, /*loop_pass=*/0, do_capture_dflash,
+                         /*allow_fuse_next=*/(l + 1 < dims::kLayers));
     }
 }
 

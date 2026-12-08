@@ -34,6 +34,8 @@ struct Layout {
     int32_t base_qsa          = kQsaCaches;
     int32_t core_qsa_first    = 0;
     int32_t core_qsa_count    = 0;
+    int32_t core_gdn_first    = 0;
+    int32_t core_gdn_count    = 0;
     int32_t num_qsa           = kQsaCaches;
 
     std::vector<std::size_t> gdn_pools, gdn_records;
@@ -47,8 +49,8 @@ struct Layout {
     std::size_t dflash_ring_bytes = 0;
     std::size_t dflash_tip        = 0;
     std::size_t dflash_tip_bytes  = 0;
-    std::size_t gdn_ckpt          = 0;
-    std::size_t gdn_ckpt_bytes    = 0;
+    std::vector<std::size_t> gdn_ckpts;
+    std::vector<std::size_t> gdn_ckpt_bytes;
     std::size_t ple_ckpt          = 0;
     std::size_t ple_ckpt_bytes    = 0;
     std::size_t total             = 0;
@@ -100,6 +102,8 @@ Layout build_layout(const StateOptions& o) {
         }
         l.core_qsa_first = first_q < 0 ? 0 : first_q;
         l.core_qsa_count = count_q;
+        l.core_gdn_first = dims::gdn_index(o.loop_core_start);
+        l.core_gdn_count = dims::gdn_index(o.loop_core_end) - l.core_gdn_first;
     }
     l.num_qsa = l.base_qsa + (l.loop_passes - 1) * l.core_qsa_count;
     l.gdn_pools.resize(std::size_t(l.loop_passes));
@@ -166,13 +170,21 @@ Layout build_layout(const StateOptions& o) {
     }
 
     // Device BF16 GDN + PLE/indexer checkpoint pools.
+    // Pass 0 stores all 30 GDN layers; extra loop passes p >= 1 store only the core GDN layers.
     if (o.gdn_ckpt_slots > 0) {
-        l.gdn_ckpt       = off;
-        l.gdn_ckpt_bytes = kernels::gdn_checkpoint_pool_bytes(o.gdn_ckpt_slots, o.tp_size);
-        off              = align_up(off + l.gdn_ckpt_bytes);
+        l.gdn_ckpts.resize(std::size_t(l.loop_passes));
+        l.gdn_ckpt_bytes.resize(std::size_t(l.loop_passes));
+        for (int32_t p = 0; p < l.loop_passes; ++p) {
+            const int32_t nlayers = (p == 0) ? dims::kGdnLayers : l.core_gdn_count;
+            l.gdn_ckpts[std::size_t(p)] = off;
+            l.gdn_ckpt_bytes[std::size_t(p)] =
+                nlayers > 0 ? kernels::gdn_checkpoint_pool_bytes(o.gdn_ckpt_slots, o.tp_size, nlayers)
+                            : 0u;
+            off = align_up(off + l.gdn_ckpt_bytes[std::size_t(p)]);
+        }
 
         l.ple_ckpt       = off;
-        l.ple_ckpt_bytes = kernels::ple_checkpoint_pool_bytes(o.gdn_ckpt_slots, dims::kQsaLayers);
+        l.ple_ckpt_bytes = kernels::ple_checkpoint_pool_bytes(o.gdn_ckpt_slots, l.num_qsa);
         off              = align_up(off + l.ple_ckpt_bytes);
     }
 
@@ -223,6 +235,8 @@ ModelState::ModelState(const StateOptions& options, void* memory) : options_(opt
     base_qsa_caches_ = l.base_qsa;
     core_qsa_first_  = l.core_qsa_first;
     core_qsa_count_  = l.core_qsa_count;
+    core_gdn_first_  = l.core_gdn_first;
+    core_gdn_count_  = l.core_gdn_count;
     gdn_pool_bytes_  = l.gdn_pool_bytes;
     gdn_pools_.resize(std::size_t(l.loop_passes));
     gdn_records_.resize(std::size_t(l.loop_passes));
@@ -276,10 +290,17 @@ ModelState::ModelState(const StateOptions& options, void* memory) : options_(opt
     }
 
     if (options.gdn_ckpt_slots > 0) {
-        gdn_ckpt_pool_ = kernels::gdn_checkpoint_pool_bind(
-            base + l.gdn_ckpt, l.gdn_ckpt_bytes, options.gdn_ckpt_slots, options.tp_size);
+        gdn_ckpt_pools_.resize(std::size_t(l.loop_passes));
+        for (int32_t p = 0; p < l.loop_passes; ++p) {
+            const int32_t nlayers = (p == 0) ? dims::kGdnLayers : l.core_gdn_count;
+            if (nlayers > 0) {
+                gdn_ckpt_pools_[std::size_t(p)] = kernels::gdn_checkpoint_pool_bind(
+                    base + l.gdn_ckpts[std::size_t(p)], l.gdn_ckpt_bytes[std::size_t(p)],
+                    options.gdn_ckpt_slots, options.tp_size, nlayers);
+            }
+        }
         ple_ckpt_pool_ = kernels::ple_checkpoint_pool_bind(
-            base + l.ple_ckpt, l.ple_ckpt_bytes, options.gdn_ckpt_slots, dims::kQsaLayers);
+            base + l.ple_ckpt, l.ple_ckpt_bytes, options.gdn_ckpt_slots, l.num_qsa);
     }
 }
 
@@ -303,24 +324,46 @@ void ModelState::reset(cudaStream_t stream) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-void ModelState::save_checkpoint(int32_t active_slot, int32_t ckpt_slot, cudaStream_t stream) {
+void ModelState::save_checkpoint(int32_t active_slot, int32_t ckpt_slot, cudaStream_t stream,
+                                 int32_t active_loop_passes) {
     require_active_slot(active_slot, "save_checkpoint");
-    if (gdn_ckpt_pool_.num_slots <= 0 || ckpt_slot < 0 || ckpt_slot >= gdn_ckpt_pool_.num_slots) {
+    if (gdn_ckpt_pools_.empty() || gdn_ckpt_pools_[0].num_slots <= 0 || ckpt_slot < 0 ||
+        ckpt_slot >= gdn_ckpt_pools_[0].num_slots) {
         throw std::out_of_range("save_checkpoint: ckpt_slot out of range");
     }
-    kernels::gdn_checkpoint_save_bf16(gdn_pools_[0], active_slot, gdn_ckpt_pool_, ckpt_slot,
-                                      stream);
+    const int32_t passes =
+        (active_loop_passes > 0) ? std::min(active_loop_passes, loop_passes_) : loop_passes_;
+    kernels::gdn_checkpoint_save_bf16(gdn_pools_[0], active_slot, gdn_ckpt_pools_[0], ckpt_slot,
+                                      stream, 0);
+    for (int32_t p = 1; p < passes; ++p) {
+        if (gdn_ckpt_pools_[std::size_t(p)].num_slots > 0) {
+            kernels::gdn_checkpoint_save_bf16(gdn_pools_[std::size_t(p)], active_slot,
+                                              gdn_ckpt_pools_[std::size_t(p)], ckpt_slot, stream,
+                                              core_gdn_first_);
+        }
+    }
     kernels::ple_checkpoint_save(ple_state_, indexer_rings_, active_slot, ple_ckpt_pool_, ckpt_slot,
                                  stream, max_running_);
 }
 
-void ModelState::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot, cudaStream_t stream) {
+void ModelState::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot, cudaStream_t stream,
+                                    int32_t active_loop_passes) {
     require_active_slot(active_slot, "restore_checkpoint");
-    if (gdn_ckpt_pool_.num_slots <= 0 || ckpt_slot < 0 || ckpt_slot >= gdn_ckpt_pool_.num_slots) {
+    if (gdn_ckpt_pools_.empty() || gdn_ckpt_pools_[0].num_slots <= 0 || ckpt_slot < 0 ||
+        ckpt_slot >= gdn_ckpt_pools_[0].num_slots) {
         throw std::out_of_range("restore_checkpoint: ckpt_slot out of range");
     }
-    kernels::gdn_checkpoint_restore_bf16(gdn_ckpt_pool_, ckpt_slot, gdn_pools_[0], active_slot,
-                                         stream);
+    const int32_t passes =
+        (active_loop_passes > 0) ? std::min(active_loop_passes, loop_passes_) : loop_passes_;
+    kernels::gdn_checkpoint_restore_bf16(gdn_ckpt_pools_[0], ckpt_slot, gdn_pools_[0], active_slot,
+                                         stream, 0);
+    for (int32_t p = 1; p < passes; ++p) {
+        if (gdn_ckpt_pools_[std::size_t(p)].num_slots > 0) {
+            kernels::gdn_checkpoint_restore_bf16(gdn_ckpt_pools_[std::size_t(p)], ckpt_slot,
+                                                 gdn_pools_[std::size_t(p)], active_slot, stream,
+                                                 core_gdn_first_);
+        }
+    }
     kernels::ple_checkpoint_restore(ple_ckpt_pool_, ckpt_slot, ple_state_, indexer_rings_,
                                     active_slot, stream, max_running_);
 }

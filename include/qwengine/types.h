@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,9 @@ struct EngineOptions {
     std::int32_t loop_depth = 0;  // 0 = adapter default, 1 = off, 2..3 = core loop passes
     std::optional<float> loop_cd_omega;
     std::optional<bool> loop_cd_ref_first;
+    // When true with loop_dir, normal (off/low/high) requests run T=1 with 0% loop overhead and
+    // only reasoning_effort=xhigh|max (or explicit per-request loop_depth) invokes looping.
+    bool loop_xhigh_only = false;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;
@@ -197,11 +201,54 @@ struct ThinkingControlOptions {
     std::optional<std::uint32_t> budget;
 };
 
+struct LoopExecutionOptions {
+    // Unset => server default (adapter depth, or 1 for non-xhigh when loop_xhigh_only is set).
+    // Explicit 1 => single-pass non-looped execution; 2..max_passes => recurrent passes.
+    std::optional<std::int32_t> depth;
+    std::optional<float> cd_omega;
+    std::optional<bool> cd_ref_first;
+};
+
+struct ResolvedLoopParameters {
+    std::int32_t depth = 1;
+    float cd_omega     = 0.0F;
+    bool cd_ref_first  = true;
+
+    [[nodiscard]] constexpr ResolvedLoopParameters normalized() const noexcept {
+        if (depth <= 1) {
+            return ResolvedLoopParameters{1, 0.0F, true};
+        }
+        const float omega = (cd_omega == 0.0F) ? 0.0F : cd_omega;
+        const bool ref    = (omega == 0.0F || depth <= 2) ? true : cd_ref_first;
+        return ResolvedLoopParameters{depth, omega, ref};
+    }
+
+    // 0 for non-looped (depth <= 1) so Radix prefix cache keys stay identical to V2; unique
+    // non-zero bijection for every distinct (depth, cd_omega, cd_ref_first) execution mode.
+    [[nodiscard]] std::uint64_t cache_key() const noexcept {
+        const ResolvedLoopParameters n = normalized();
+        if (n.depth <= 1) return 0ULL;
+        const std::uint64_t ref_bit = (!n.cd_ref_first && n.cd_omega != 0.0F && n.depth > 2) ? 1ULL : 0ULL;
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(n.depth)) << 33) |
+               (ref_bit << 32) |
+               static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(n.cd_omega));
+    }
+
+    [[nodiscard]] bool operator==(const ResolvedLoopParameters& other) const noexcept {
+        const ResolvedLoopParameters a = normalized();
+        const ResolvedLoopParameters b = other.normalized();
+        return a.depth == b.depth &&
+               std::bit_cast<std::uint32_t>(a.cd_omega) == std::bit_cast<std::uint32_t>(b.cd_omega) &&
+               a.cd_ref_first == b.cd_ref_first;
+    }
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
+    LoopExecutionOptions loop;
 };
 
 struct OutputOptions {

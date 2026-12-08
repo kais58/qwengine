@@ -246,7 +246,10 @@ __global__ void mixer_finish_kernel(float* __restrict__ x_inout,
 }
 
 __global__ void loop_cd_per_stream_kernel(float* __restrict__ s_final,
-                                          const float* __restrict__ s_ref, float omega) {
+                                          const float* __restrict__ s_ref, float omega,
+                                          const float* __restrict__ omega_dev) {
+    const float w = (omega_dev != nullptr) ? *omega_dev : omega;
+    if (w == 0.0f) return;
     __shared__ float smem[8];
     const int t   = blockIdx.x;
     const int h   = blockIdx.y;
@@ -265,7 +268,7 @@ __global__ void loop_cd_per_stream_kernel(float* __restrict__ s_final,
         const int d    = tid + i * kBlockThreads;
         const float mv = mf_ptr[d];
         const float rv = rf_ptr[d];
-        const float ev = mv + omega * (mv - rv);
+        const float ev = mv + w * (mv - rv);
         raw[i]         = ev;
         sum_m2 += mv * mv;
         sum_raw2 += ev * ev;
@@ -283,7 +286,10 @@ __global__ void loop_cd_per_stream_kernel(float* __restrict__ s_final,
 }
 
 __global__ void loop_cd_global_kernel(float* __restrict__ s_final,
-                                      const float* __restrict__ s_ref, float omega) {
+                                      const float* __restrict__ s_ref, float omega,
+                                      const float* __restrict__ omega_dev) {
+    const float w = (omega_dev != nullptr) ? *omega_dev : omega;
+    if (w == 0.0f) return;
     __shared__ float smem[8];
     const int t   = blockIdx.x;
     const int tid = threadIdx.x;
@@ -297,7 +303,7 @@ __global__ void loop_cd_global_kernel(float* __restrict__ s_final,
     for (int d = tid; d < dims::kStreamHidden; d += kBlockThreads) {
         const float mv = mf_ptr[d];
         const float rv = rf_ptr[d];
-        const float ev = mv + omega * (mv - rv);
+        const float ev = mv + w * (mv - rv);
         sum_m2 += mv * mv;
         sum_raw2 += ev * ev;
     }
@@ -311,7 +317,7 @@ __global__ void loop_cd_global_kernel(float* __restrict__ s_final,
     for (int d = tid; d < dims::kStreamHidden; d += kBlockThreads) {
         const float mv = mf_ptr[d];
         const float rv = rf_ptr[d];
-        mf_ptr[d]      = (mv + omega * (mv - rv)) * scale;
+        mf_ptr[d]      = (mv + w * (mv - rv)) * scale;
     }
 }
 
@@ -358,14 +364,15 @@ void loop_mixer_finish(float* x_inout, const __nv_bfloat16* delta_bf16,
 }
 
 void loop_cd_hidden(float* s_final_inout, const float* s_ref, float omega, bool global_rms,
-                    std::int32_t tokens, cudaStream_t stream) {
-    if (tokens <= 0 || omega == 0.0f) return;
+                    std::int32_t tokens, cudaStream_t stream, const float* omega_dev) {
+    if (tokens <= 0 || (omega_dev == nullptr && omega == 0.0f)) return;
     if (global_rms) {
         loop_cd_global_kernel<<<static_cast<unsigned>(tokens), kBlockThreads, 0, stream>>>(
-            s_final_inout, s_ref, omega);
+            s_final_inout, s_ref, omega, omega_dev);
     } else {
         const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(dims::kStreams));
-        loop_cd_per_stream_kernel<<<grid, kBlockThreads, 0, stream>>>(s_final_inout, s_ref, omega);
+        loop_cd_per_stream_kernel<<<grid, kBlockThreads, 0, stream>>>(s_final_inout, s_ref, omega,
+                                                                      omega_dev);
     }
     CUDA_CHECK(cudaGetLastError());
 }

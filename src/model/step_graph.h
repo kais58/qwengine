@@ -14,8 +14,10 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
+#include <tuple>
 
 namespace qwengine::model {
 
@@ -45,6 +47,9 @@ class StepRunner {
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
 
+  // Per-request recurrent-depth loop configuration (defaults to runtime adapter config).
+  void set_loop_config(const ResolvedLoopParameters& config);
+
   // After a prefill: logits of the last prefilled row, sample the first generated token, and
   // (MTP) bridge + draft. `length` = committed tokens (= prompt length).
   StepResult first_token(int32_t length);
@@ -65,7 +70,9 @@ class StepRunner {
   void warmup_graphs();
 
  private:
-  void enqueue_step(int32_t T, cudaStream_t s, bool draft);
+  using GraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (greedy, T, depth, cd_mode)
+
+  void enqueue_step(int32_t T, cudaStream_t s, bool draft, int32_t loop_depth, int32_t cd_mode);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
@@ -79,6 +86,7 @@ class StepRunner {
   bool dflash_;
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
+  ResolvedLoopParameters loop_cfg_{1, 0.0F, true};
   int32_t bg_fold_ctas_ = 128;
   DeviceBuffer dev_;
   MappedHostBuffer host_;  // StepInDev, then StepOutDev
@@ -95,9 +103,9 @@ class StepRunner {
   StepOutDev* out_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
-  // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never
-  // forces graph invalidation or re-capture.
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
+  // Graph cache keyed by (raw_greedy, T, loop_depth, cd_mode) so switching sampling or per-request
+  // loop depth never forces graph invalidation or re-capture.
+  std::map<GraphKey, std::unique_ptr<DecodeGraphExecutable>> graphs_;
 };
 
 }  // namespace qwengine::model

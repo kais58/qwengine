@@ -3,6 +3,9 @@
 #include "engine/speculation.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
+#include "serve/openai_chat.h"
+#include "serve/serve_options.h"
+#include "serve/translate.h"
 #include "text/frontend.h"
 #include "text/image_processor.h"
 
@@ -46,7 +49,122 @@ void test_reasoning_effort_and_cli() {
     serve::validate_engine_options(opts);
     require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
             "parsed EngineOptions");
-    std::cout << "  reasoning_effort & cli_common ok\n";
+
+    // Loop CLI flags + --loop-xhigh-only validation.
+    {
+        EngineOptions lo;
+        const char* largv[] = {"--model-dir", "/tmp/fake", "--loop", "/tmp/adapter",
+                               "--loop-depth", "3", "--loop-cd-omega", "0.15",
+                               "--loop-cd-ref", "prev", "--loop-xhigh-only"};
+        int j = 0;
+        while (j < 11) {
+            std::string_view arg = largv[j++];
+            auto val = [&](const char*) { return largv[j++]; };
+            require(serve::parse_engine_flag(arg, val, lo), "parse loop flags");
+        }
+        serve::validate_engine_options(lo);
+        require(lo.loop_dir == "/tmp/adapter" && lo.loop_depth == 3 &&
+                    lo.loop_cd_omega.has_value() && *lo.loop_cd_omega == 0.15F &&
+                    lo.loop_cd_ref_first.has_value() && !*lo.loop_cd_ref_first &&
+                    lo.loop_xhigh_only,
+                "parsed loop EngineOptions");
+
+        // Reject --loop-xhigh-only without --loop.
+        EngineOptions bad_no_loop = opts;
+        bad_no_loop.loop_xhigh_only = true;
+        bool threw = false;
+        try {
+            serve::validate_engine_options(bad_no_loop);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "--loop-xhigh-only without --loop must throw");
+
+        // Reject --loop-xhigh-only with --loop-depth 1.
+        EngineOptions bad_d1 = lo;
+        bad_d1.loop_depth = 1;
+        threw = false;
+        try {
+            serve::validate_engine_options(bad_d1);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "--loop-xhigh-only with --loop-depth 1 must throw");
+    }
+
+    // OpenAI Chat request per-request loop_depth / loop_cd_omega / loop_cd_ref & xhigh routing.
+    {
+        serve::ServeOptions srv;
+        srv.engine.model_dir       = "/tmp/fake";
+        srv.engine.loop_dir        = "/tmp/adapter";
+        srv.engine.loop_xhigh_only = true;
+
+        serve::RequestLimits lim;
+        const auto base_msg = serve::RequestJson::parse(
+            R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}]})");
+
+        // Default (high) under --loop-xhigh-only => explicitly forced to depth 1.
+        {
+            auto req = serve::parse_chat_completion_request(base_msg, lim);
+            auto sem = serve::resolve_prompt_semantics(req.generation, srv);
+            auto opt = serve::to_request_options(req.generation, srv, sem);
+            require(opt.execution.loop.depth.has_value() && *opt.execution.loop.depth == 1,
+                    "default effort under --loop-xhigh-only must force depth=1");
+        }
+        // reasoning_effort=xhigh under --loop-xhigh-only => unset depth (uses adapter default).
+        {
+            auto j = base_msg;
+            j["reasoning_effort"] = "xhigh";
+            auto req = serve::parse_chat_completion_request(j, lim);
+            auto sem = serve::resolve_prompt_semantics(req.generation, srv);
+            auto opt = serve::to_request_options(req.generation, srv, sem);
+            require(!opt.execution.loop.depth.has_value(),
+                    "xhigh under --loop-xhigh-only must use adapter default depth");
+        }
+        // Explicit loop_depth + loop_cd_omega + loop_cd_ref overrides xhigh-only gating.
+        {
+            auto j = base_msg;
+            j["reasoning_effort"] = "low";
+            j["loop_depth"]       = 2;
+            j["loop_cd_omega"]    = 0.25;
+            j["loop_cd_ref"]      = "prev";
+            auto req = serve::parse_chat_completion_request(j, lim);
+            auto sem = serve::resolve_prompt_semantics(req.generation, srv);
+            auto opt = serve::to_request_options(req.generation, srv, sem);
+            require(opt.execution.loop.depth == 2 &&
+                        opt.execution.loop.cd_omega == 0.25F &&
+                        opt.execution.loop.cd_ref_first == false,
+                    "explicit per-request loop fields must override xhigh-only");
+        }
+        // Explicit loop_depth=1 overrides xhigh effort.
+        {
+            auto j = base_msg;
+            j["reasoning_effort"] = "xhigh";
+            j["loop_depth"]       = 1;
+            auto req = serve::parse_chat_completion_request(j, lim);
+            auto sem = serve::resolve_prompt_semantics(req.generation, srv);
+            auto opt = serve::to_request_options(req.generation, srv, sem);
+            require(opt.execution.loop.depth == 1, "explicit loop_depth=1 must win over xhigh");
+        }
+        // Reject invalid loop_depth / loop_cd_omega / loop_cd_ref.
+        for (const char* bad_field_json : {
+                 R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"loop_depth":0})",
+                 R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"loop_depth":9})",
+                 R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"loop_cd_omega":-0.1})",
+                 R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"loop_cd_omega":2.5})",
+                 R"({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"loop_cd_ref":"middle"})",
+             }) {
+            bool rejected = false;
+            try {
+                (void)serve::parse_chat_completion_request(serve::RequestJson::parse(bad_field_json),
+                                                           lim);
+            } catch (const serve::ApiException&) {
+                rejected = true;
+            }
+            require(rejected, "invalid loop request field must throw ApiException");
+        }
+    }
+    std::cout << "  reasoning_effort, cli_common & per-request loop routing ok\n";
 }
 
 void test_image_input() {

@@ -19,6 +19,7 @@
 #include "engine/speculation.h"
 #include "kernels/vision/vision_dims.h"
 #include "model/batch_step_runner.h"
+#include "model/loop_weights.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 #include "text/frontend.h"
@@ -516,6 +517,7 @@ private:
     void run_batched_rank0();
     void run_batched_rank1();
     void start_runtime();
+    [[nodiscard]] ResolvedLoopParameters resolve_request_loop(const RequestOptions& opt) const;
     void execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
                                 const io::NgramHistory* restore_history, cudaStream_t s);
     double execute_step_plan(
@@ -539,6 +541,7 @@ private:
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    std::uint64_t single_last_loop_key_ = 0ULL;
     RuntimeStats local_;
 };
 
@@ -666,6 +669,25 @@ void Engine::Impl::start_runtime() {
         const bool large_mem = (total >= (64ULL << 30)) || (options.tp_size > 1);
         const std::int32_t min_ctx_pages =
             (ro.max_context + cache::kPageSize - 1) / cache::kPageSize;
+
+        std::int32_t planned_loop_passes = 1;
+        std::int32_t planned_core_qsa    = 0;
+        std::int32_t planned_core_gdn    = 0;
+        if (!options.loop_dir.empty() && options.loop_depth != 1) {
+            model::LoopLoadOptions probe_opt;
+            probe_opt.depth_override        = options.loop_depth;
+            probe_opt.cd_omega_override     = options.loop_cd_omega;
+            probe_opt.cd_ref_first_override = options.loop_cd_ref_first;
+            const model::LoopConfig probed  = model::LoopWeights::probe_config(options.loop_dir, probe_opt);
+            if (probed.num_passes >= 2) {
+                planned_loop_passes = probed.num_passes;
+                for (std::int32_t l = probed.core_start; l < probed.core_end; ++l) {
+                    if (dims::is_qsa_layer(l)) ++planned_core_qsa;
+                    else ++planned_core_gdn;
+                }
+            }
+        }
+
         if (options.kv_cache_pages > 0) {
             ro.kv_pages = static_cast<std::int32_t>(options.kv_cache_pages);
         } else if (large_mem) {
@@ -677,6 +699,13 @@ void Engine::Impl::start_runtime() {
             } else {
                 auto_pages = (options.kv_cache == KvCacheStorage::BF16) ? 24576 : 32768;
             }
+            if (planned_loop_passes > 1 && planned_core_qsa > 0) {
+                const std::int32_t total_qsa =
+                    dims::kQsaLayers + (planned_loop_passes - 1) * planned_core_qsa;
+                const std::int32_t scaled =
+                    ((auto_pages * dims::kQsaLayers) / total_qsa) & ~63;
+                auto_pages = std::max(scaled, min_ctx_pages);
+            }
             ro.kv_pages = std::max(auto_pages, min_ctx_pages);
         } else {
             ro.kv_pages = min_ctx_pages;
@@ -684,12 +713,28 @@ void Engine::Impl::start_runtime() {
 
         if (options.gdn_checkpoint_slots > 0) {
             ro.gdn_ckpt_slots = static_cast<std::int32_t>(options.gdn_checkpoint_slots);
-        } else if (options.tp_size > 1) {
-            ro.gdn_ckpt_slots = 2048;
-        } else if (large_mem) {
-            ro.gdn_ckpt_slots = 512;
         } else {
-            ro.gdn_ckpt_slots = 64;
+            std::int32_t default_slots = 64;
+            if (options.tp_size > 1) {
+                default_slots = 2048;
+            } else if (large_mem) {
+                default_slots = 512;
+            }
+            if (planned_loop_passes > 1 && planned_core_gdn > 0) {
+                const std::int32_t total_gdn_layers =
+                    dims::kGdnLayers + (planned_loop_passes - 1) * planned_core_gdn;
+                const std::int32_t scaled =
+                    ((default_slots * dims::kGdnLayers) / total_gdn_layers) & ~63;
+                default_slots = std::max<std::int32_t>(64, scaled);
+            }
+            ro.gdn_ckpt_slots = default_slots;
+        }
+
+        if (planned_loop_passes > 1) {
+            spdlog::info(
+                "loop auto-sizing (T={}, core_qsa={}, core_gdn={}): kv_pages={}, gdn_ckpt_slots={}",
+                planned_loop_passes, planned_core_qsa, planned_core_gdn, ro.kv_pages,
+                ro.gdn_ckpt_slots);
         }
 
         ro.dflash_tip_slots = dflash ? 64 : 0;
@@ -733,13 +778,46 @@ void Engine::Impl::start_runtime() {
                     }
                 }
             }
-            batch_runner_->warmup_graph_pairs(pairs);
+            if (!rt_->has_loop()) {
+                batch_runner_->warmup_graph_pairs(pairs);
+            } else {
+                const ResolvedLoopParameters def_loop = rt_->default_loop_params();
+                const std::int32_t def_cd_mode =
+                    (def_loop.depth >= 2 && def_loop.cd_omega != 0.0F)
+                        ? ((def_loop.cd_ref_first || def_loop.depth <= 2) ? 1 : 2)
+                        : 0;
+                if (options.loop_xhigh_only) {
+                    batch_runner_->warmup_graph_pairs(pairs, /*loop_depth=*/1, /*cd_mode=*/0);
+                    std::vector<std::pair<std::int32_t, std::int32_t>> loop_pairs;
+                    loop_pairs.emplace_back(1, 1);
+                    if (dflash) {
+                        loop_pairs.emplace_back(1, 4);
+                        loop_pairs.emplace_back(1, 8);
+                    }
+                    if (warmup_batch) {
+                        constexpr std::int32_t kHotLoopB[] = {2, 4, 8};
+                        for (const std::int32_t b : kHotLoopB) {
+                            if (b > ro.max_running) break;
+                            loop_pairs.emplace_back(b, 1);
+                            if (dflash) loop_pairs.emplace_back(b, 4);
+                        }
+                    }
+                    batch_runner_->warmup_graph_pairs(loop_pairs, def_loop.depth, def_cd_mode);
+                } else {
+                    batch_runner_->warmup_graph_pairs(pairs, def_loop.depth, def_cd_mode);
+                }
+            }
         }
         snapshot_slots = static_cast<std::uint32_t>(rt_->state().gdn_ckpt_slots());
     } else {
         runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                       /*logit_diagnostics=*/false, dflash);
         runner_->warmup_graphs();
+        if (rt_->has_loop() && options.loop_xhigh_only) {
+            runner_->set_loop_config(ResolvedLoopParameters{1, 0.0F, true});
+            runner_->warmup_graphs();
+            runner_->set_loop_config(rt_->default_loop_params());
+        }
         const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                       : engine::SpeculationController::kMaxMtpDrafts;
         const int max_mtp = options.speculative.max_mtp_drafts == 0
@@ -800,12 +878,44 @@ void Engine::Impl::start_runtime() {
     available                 = true;
 }
 
+ResolvedLoopParameters Engine::Impl::resolve_request_loop(const RequestOptions& opt) const {
+    const ResolvedLoopParameters def = rt_->default_loop_params();
+    const std::int32_t max_passes    = rt_->has_loop() ? rt_->loop_weights().num_passes() : 1;
+
+    const std::int32_t depth = opt.execution.loop.depth.value_or(def.depth);
+    if (depth < 1 || depth > 8) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "loop_depth must be in [1, 8]");
+    }
+    if (depth > max_passes) {
+        if (!rt_->has_loop()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "loop_depth > 1 requires the server to be started with --loop PATH");
+        }
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "loop_depth " + std::to_string(depth) +
+                               " exceeds loaded adapter max passes (" + std::to_string(max_passes) +
+                               ")");
+    }
+
+    const float omega = opt.execution.loop.cd_omega.value_or(def.cd_omega);
+    if (!std::isfinite(omega) || omega < 0.0F || omega > 2.0F) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "loop_cd_omega must be in [0, 2]");
+    }
+    if (omega > 0.0F && !rt_->has_loop()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "loop_cd_omega > 0 requires the server to be started with --loop PATH");
+    }
+
+    const bool ref_first = opt.execution.loop.cd_ref_first.value_or(def.cd_ref_first);
+    return ResolvedLoopParameters{depth, omega, ref_first}.normalized();
+}
+
 void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
                                           const io::NgramHistory* restore_history,
                                           cudaStream_t s) {
     for (const auto& op : ops) {
         if (op.type == cache::StepPlan::CheckpointOp::Restore) {
-            rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, s);
+            rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, s, op.loop_passes);
             if (op.dflash_tip_slot >= 0 && rt_->state().dflash_tip_slots() > 0) {
                 rt_->state().restore_dflash_tip(op.dflash_tip_slot, op.active_slot, s);
             } else if (rt_->state().has_dflash()) {
@@ -824,7 +934,7 @@ void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::Check
                 restore_history != nullptr ? *restore_history : io::NgramHistory::start(eos_token_);
             batch_runner_->reset_slot(op.active_slot, hist, s);
         } else {
-            rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, s);
+            rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, s, op.loop_passes);
             if (op.dflash_tip_slot >= 0 && rt_->state().dflash_tip_slots() > 0) {
                 rt_->state().save_dflash_tip(op.active_slot, op.dflash_tip_slot, s);
             }
@@ -925,7 +1035,7 @@ double Engine::Impl::execute_step_plan(
             pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos), {}, hist,
             &batch_runner_->slot_history(pf.active_slot), pf.is_final_chunk, &sc, sc.seed,
             pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr, cold_start, on_chunk_first,
-            /*sync_after_dflash=*/!pf.is_final_chunk);
+            /*sync_after_dflash=*/!pf.is_final_chunk, &pf.loop);
 
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
@@ -988,6 +1098,7 @@ double Engine::Impl::execute_step_plan(
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
             pr.cold_start    = cold_start;
+            pr.loop          = pf.loop;
             preqs.push_back(pr);
         }
 
@@ -1064,6 +1175,7 @@ double Engine::Impl::execute_step_plan(
             bde.sampling      = to_sampling_config(e.sampling);
             bde.seq_step      = e.seq_step;
             bde.rope_delta    = e.rope_delta;
+            bde.loop          = e.loop;
             entries.push_back(bde);
         }
         auto outputs = batch_runner_->step(entries);
@@ -1411,11 +1523,14 @@ void Engine::Impl::run_batched_rank0() {
                     continue;
                 }
 
+                const ResolvedLoopParameters resolved_loop = resolve_request_loop(rq->options);
+
                 cache::RequestSpec spec;
                 spec.prompt_tokens      = rq->prompt.token_ids;
                 spec.page_vision_hashes = compute_page_vision_hashes(rq->prompt);
                 spec.max_new_tokens     = effective;
                 spec.sampling           = rq->sampling;
+                spec.loop               = resolved_loop;
                 spec.stop_tokens.clear();  // OutputSession is authoritative for all stop semantics.
                 spec.allow_prefix_reuse =
                     rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
@@ -2056,6 +2171,9 @@ void Engine::Impl::process(RequestState& rq) {
         throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what());
     }
 
+    const ResolvedLoopParameters resolved_loop = resolve_request_loop(rq.options);
+    runner_->set_loop_config(resolved_loop);
+
     kernels::SamplingConfig sampling;
     sampling.temperature       = rq.sampling.temperature;
     sampling.top_k             = rq.sampling.top_k;
@@ -2067,7 +2185,13 @@ void Engine::Impl::process(RequestState& rq) {
     apply_draft_shape(sampling);
     runner_->set_sampling(sampling);
 
-    // Session reuse.
+    // Session reuse (partitioned by loop configuration so T=1 and T=2/3 states never alias).
+    const std::uint64_t loop_key = resolved_loop.cache_key();
+    if (loop_key != single_last_loop_key_) {
+        seq_.clear();
+        sessions_->clear();
+        single_last_loop_key_ = loop_key;
+    }
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse &&
@@ -2191,7 +2315,7 @@ void Engine::Impl::process(RequestState& rq) {
                 vpi_ptr                 = &vpi;
             }
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks, std::nullopt, vpi_ptr);
+                         &hooks, std::nullopt, vpi_ptr, &resolved_loop);
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
             sessions_->drop_above(cancelled.position);

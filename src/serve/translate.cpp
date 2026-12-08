@@ -237,6 +237,22 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
     }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
+    if (request.loop_depth) {
+        options.execution.loop.depth = static_cast<std::int32_t>(*request.loop_depth);
+    } else if (server.engine.loop_xhigh_only) {
+        const bool is_xhigh = semantics.reasoning_effort.has_value() &&
+                              (*semantics.reasoning_effort == qwengine::ReasoningEffort::XHigh ||
+                               *semantics.reasoning_effort == qwengine::ReasoningEffort::Max);
+        if (!is_xhigh) {
+            options.execution.loop.depth = 1;
+        }
+    }
+    if (request.loop_cd_omega) {
+        options.execution.loop.cd_omega = static_cast<float>(*request.loop_cd_omega);
+    }
+    if (request.loop_cd_ref_first) {
+        options.execution.loop.cd_ref_first = *request.loop_cd_ref_first;
+    }
     options.output.raw                     = false;
     options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
