@@ -290,4 +290,25 @@ void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_
                   const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
                   std::int32_t tp_size = 1);
 
+// ---------------------------------------------------------------------------------------------
+// Fused GDN prefill: causal_conv1d + SiLU + gating + L2-norm + WY prepare + BK=64 ping-pong
+// chunked scan + 4-CTA cluster gated out_norm (+ optional block-64 E4M3 quant for w.out).
+// Eliminates ws.conv_out (16 MiB wr+rd), ws.g/beta, ws.core (8 MiB wr+rd), and (when prequantizing)
+// ws.normed (8 MiB wr+rd) + separate fp8_a8_quantize launch.
+struct GdnPrefillFusedOut {
+    __nv_bfloat16* normed_bf16 = nullptr;  // [T][value_dim] BF16 (required if tail > 0 or !q_codes)
+    std::uint8_t* q_codes      = nullptr;  // [T][value_dim] E4M3FN (optional; requires T % 64 == 0)
+    float* q_scales            = nullptr;  // [value_dim/64][T] FP32 (required when q_codes != null)
+};
+
+void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w, const float* ab,
+                       const float* A_log, const float* dt_bias, const float* norm_w,
+                       const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_state_out,
+                       const float* rec_state_in, float* rec_state_out,
+                       const GdnPrefillFusedOut& out, std::int32_t tokens,
+                       __nv_bfloat16* tail_conv_scratch, float* tail_g_scratch,
+                       float* tail_beta_scratch, __nv_bfloat16* tail_core_scratch,
+                       void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                       std::int32_t tp_size = 1);
+
 } // namespace qwengine::kernels

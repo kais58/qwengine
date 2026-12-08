@@ -207,8 +207,9 @@ private:
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s);
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
-                 bool skip_norm = false);
-    void ple(const StepIo& io, cudaStream_t s);
+                 bool skip_norm = false, bool prequantized = false);
+    void ple(const StepIo& io, cudaStream_t s, const GrWeights* next_attn_gr = nullptr,
+             bool* out_gr_prequantized = nullptr);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
              const GrWeights* next_mlp_gr = nullptr);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
