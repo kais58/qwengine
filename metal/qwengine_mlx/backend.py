@@ -10,6 +10,7 @@ from mlx_lm.models.qwen4_exp.layers import _keep_last
 
 from .mapped import MappedTables
 
+DEFAULT_CONTEXT = 131072
 MODEL = "mlx-community/Qwen4-35B-A3B-4bit-text"
 REVISION = "a273992c21ffb7ce7fdfd67c360a6497d5bb364f"
 
@@ -116,6 +117,12 @@ def load_engine(model_dir=None, ple="mmap"):
     if config["model_type"] != "qwen4_moe":
         raise ValueError("Expected a Qwen4 MoE checkpoint in MLX format")
     for layer_index, layer in enumerate(model.layers):
+        # Qwen4 computes routing logits in float32. Promote the BF16 router
+        # once so each decode step reuses the same FP32 weights.
+        router = layer.mlp.gate
+        if isinstance(router, nn.Linear):
+            router.weight = router.weight.astype(mx.float32)
+            mx.eval(router.weight)
         layer.attn_hyper_connection = MetalGatedResidual(layer.attn_hyper_connection)
         layer.mlp_hyper_connection = MetalGatedResidual(layer.mlp_hyper_connection)
         if layer.ple is not None:

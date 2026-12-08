@@ -21,7 +21,7 @@ For a single response and token rates:
 
 By default, qwengine memory-maps the roughly 11.5 GB n-gram tables, fetches the packed rows for each batch, and dequantizes them on Metal. Pass `--ple gpu` to keep those tables resident as well. Both modes use the same checkpoint and Metal hash kernel.
 
-The default is direct answers with an 8,192-token context and up to 512 new tokens. Set `--reasoning-effort low|high|xhigh` for thinking, `--max-new` for a longer answer or `--ctx` for a larger context. The context covers the rendered prompt and the requested output. Interactive chat retains messages for the lifetime of the process. End it with Ctrl-D.
+The default is direct answers with a 131,072-token context and up to 512 new tokens. Set `--reasoning-effort low|high|xhigh` for thinking, `--max-new` for a longer answer or `--ctx` to set the total token budget. The context covers the rendered prompt and the requested output. Interactive chat retains messages for the lifetime of the process. End it with Ctrl-D.
 
 ## Serve on the Mac
 
@@ -39,6 +39,8 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 The server listens on loopback and admits one decoding request at a time by default. It provides `/health`, `/v1/models` and streaming chat completions (`"stream":true`). The Mac port targets text inference on one GPU. Vision, DFlash2, recurrent-depth adapters, forced JSON schemas and the DGX metrics interface are outside this backend.
 
+The server processes up to 1,024 prompt tokens at a time. It can keep up to eight prompt checkpoints under a shared 4 GiB budget, so interleaved chats can reuse their prefixes. The budget applies to retained checkpoints. Active requests and model weights use additional memory. Set `--prefill-step-size`, `--prompt-cache-entries` and `--prompt-cache-mib` to tune these limits. The CLI keeps chat history but renders and processes it again each turn.
+
 ## Mac Studio measurements
 
 On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced the same 128 greedy output tokens in both modes. These are single-request CLI measurements. Peak memory is the MLX allocator's peak and excludes the operating system's file cache.
@@ -47,6 +49,16 @@ On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced t
 | --- | ---: | ---: |
 | `--ple mmap` (default) | 39.4 | 19.84 GB |
 | `--ple gpu` | 72.7 | 31.36 GB |
+
+A second trial measured first-token latency over streaming HTTP on the same 64 GB M4 Max with GPU-resident PLE. Each trial opened project A, switched to project B with a different system prompt, then asked another question in project A. Across three trials, median first-token latency on the return to A fell from 1.81 s to 0.09 s. The server reused 2,416 of 2,436 prompt tokens, up from zero with the one-entry cache. Run `python3 scripts/bench-metal-cache.py` against a local server to repeat the comparison.
+
+Long-context retrieval on the same Studio recovered three distinct passphrases near the start, middle and end of each ledger. The follow-up asked for the middle passphrase again. Times below are request start to first streamed content, one run per length. The 32K and 64K runs used a 3 GiB prompt cache. The 128K run used 4 GiB.
+
+| Input tokens | Initial request | Cached follow-up |
+| ---: | ---: | ---: |
+| 32,666 | 21.01 s | 0.22 s |
+| 65,422 | 44.43 s | 0.23 s |
+| 130,800 | 92.80 s | 0.81 s |
 
 ## Checkpoint and verification
 

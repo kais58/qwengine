@@ -6,7 +6,7 @@ from pathlib import Path
 from mlx_lm import stream_generate
 from mlx_lm.sample_utils import make_sampler
 
-from .backend import load_engine
+from .backend import DEFAULT_CONTEXT, load_engine
 
 
 def positive(value):
@@ -34,7 +34,7 @@ def main():
         "--chat", action="store_true", help="keep a conversation in this terminal"
     )
     p.add_argument("--max-new", type=positive, default=512)
-    p.add_argument("--ctx", type=positive, default=8192)
+    p.add_argument("--ctx", type=positive, default=DEFAULT_CONTEXT)
     p.add_argument(
         "--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off"
     )
