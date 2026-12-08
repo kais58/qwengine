@@ -47,6 +47,8 @@ The server processes up to 1,024 prompt tokens per step with one active decoder.
 
 ## Mac Studio measurements
 
+On the 64 GB M4 Max, the GPU-resident HTTP server streams a median **102.4 generated tokens/s**, up from 83.1 across 18 short-prompt runs. Larger Metal command buffers speed up serial generation through 32,768 active tokens. Longer contexts use the native MLX settings. [Decode benchmarks and raw runs](benchmarks/metal/results/2026-12-08-decode/)
+
 The [answer-recovery measurements](benchmarks/metal/results/2026-12-08-answer-recovery/) compare the original empty answers with the budgeted decoder on the same Studio. The [M4 Max HTTP benchmark report](benchmarks/metal/results/2026-12-08-m4-max/README.md) covers single-stream throughput, reasoning budgets, concurrent requests, long-context retrieval, prefix retention, tool calls and structured output. The [benchmark client and run instructions](benchmarks/metal/) reproduce these workloads.
 
 On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced the same 128 greedy output tokens in both modes. These are single-request CLI measurements. Peak memory is the MLX allocator's peak and excludes the operating system's file cache.
