@@ -110,10 +110,17 @@ private:
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
-    void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
-                      std::size_t end) const noexcept;
+    void gather_tokens_slice(const std::int32_t* tokens, int t_begin, int t_end,
+                             const NgramHistory& history, std::uint8_t* staging) const noexcept;
+
+    struct FastDivU64 {
+        std::uint64_t d   = 1;
+        std::uint64_t inv = 0;  // floor(2^64 / d) for d >= 2
+    };
 
     PleParams params_{};
+    FastDivU64 head_div_[kNgramHeads]{};
+    FastDivU64 shard_div_{};
     std::vector<MappedFile> mappings_;
     std::vector<ShardLocation> shard_locs_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
@@ -124,12 +131,13 @@ private:
     std::condition_variable pool_cv_;
     std::condition_variable pool_done_cv_;
     std::vector<std::thread> workers_;
-    bool pool_stop_              = false;
-    std::uint64_t job_gen_       = 0;
-    std::size_t workers_pending_ = 0;
-    const std::uint64_t* job_ids_ = nullptr;
-    std::uint8_t* job_staging_    = nullptr;
-    std::size_t job_total_        = 0;
+    bool pool_stop_                  = false;
+    std::uint64_t job_gen_           = 0;
+    std::size_t workers_pending_     = 0;
+    const std::int32_t* job_tokens_  = nullptr;
+    int job_T_                       = 0;
+    NgramHistory job_history_{};
+    std::uint8_t* job_staging_       = nullptr;
 
     // Non-blocking sequential page-cache pre-warmer for host-RAM mode.
     std::atomic<bool> prewarm_stop_{false};

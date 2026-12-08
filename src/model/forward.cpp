@@ -179,8 +179,16 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
         if (pipe_gr && next_gr != nullptr) {
             const std::size_t q_codes_bytes =
                 ((std::size_t(t_len) * dims::kStreamHidden + 255u) & ~std::size_t(255u));
+            const std::size_t q_scales_bytes =
+                ((std::size_t(t_len) * (dims::kStreamHidden / 64u) * sizeof(float) + 255u) &
+                 ~std::size_t(255u));
             auto* q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
             auto* q_scales = reinterpret_cast<float*>(q_codes + q_codes_bytes);
+            void* gr_scratch = q_codes + q_codes_bytes + q_scales_bytes;
+            const std::size_t gr_scratch_bytes =
+                ws.linear_ws_bytes > (q_codes_bytes + q_scales_bytes)
+                    ? (ws.linear_ws_bytes - (q_codes_bytes + q_scales_bytes))
+                    : 0u;
 
             comm::GrNormNextQuantParams np{};
             np.hc_norm     = next_gr->hc_norm.data;
@@ -192,18 +200,26 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
             comm::launch_tp2_sum_gr_write_norm_stripe(
                 s, h, slot, t_off, t_len, inj_s, x_s, np, /*stream_x=*/true, &wp);
 
-            k::linear_fp8(ws.Xn, t_len, fp8(next_gr->down),
-                          k::linear_silu_quarter(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded),
-                          ws.linear_ws, ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
-            const k::Fp8LinearPath up_path =
-                (t_len >= 64 && k::linear_fp8_has_a8(next_gr->up.n, next_gr->up.k) &&
-                 ctx_.fp8_path != k::Fp8LinearPath::A16)
-                    ? k::Fp8LinearPath::A8
-                    : ctx_.fp8_path;
-            k::linear_fp8(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded, t_len,
-                          fp8(next_gr->up),
-                          k::linear_gr_mix(ws.mix + std::size_t(t_off) * dims::kHidden, ws.Xn),
-                          ws.linear_ws, ws.linear_ws_bytes, s, up_path);
+            if ((t_len % 16) == 0 && gr_scratch_bytes >= k::gr_read_a8_scratch_bytes(t_len)) {
+                k::gr_read_a8_prequantized(
+                    q_codes, q_scales, ws.Xn, t_len, next_gr->down.codes, next_gr->down.scales,
+                    next_gr->up.codes, next_gr->up.scales,
+                    ws.mix + std::size_t(t_off) * dims::kHidden, gr_scratch, gr_scratch_bytes, s,
+                    /*discard_xn_q=*/true, /*discard_xn=*/true);
+            } else {
+                k::linear_fp8(ws.Xn, t_len, fp8(next_gr->down),
+                              k::linear_silu_quarter(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded),
+                              ws.linear_ws, ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
+                const k::Fp8LinearPath up_path =
+                    (t_len >= 64 && k::linear_fp8_has_a8(next_gr->up.n, next_gr->up.k) &&
+                     ctx_.fp8_path != k::Fp8LinearPath::A16)
+                        ? k::Fp8LinearPath::A8
+                        : ctx_.fp8_path;
+                k::linear_fp8(ws.r + std::size_t(t_off) * dims::kGrLowRankPadded, t_len,
+                              fp8(next_gr->up),
+                              k::linear_gr_mix(ws.mix + std::size_t(t_off) * dims::kHidden, ws.Xn),
+                              ws.linear_ws, ws.linear_ws_bytes, s, up_path);
+            }
         } else if (fuse_norm) {
             comm::GrNormNextQuantParams np{};
             np.hc_norm = next_gr->hc_norm.data;
@@ -308,8 +324,42 @@ void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
 }
 
 void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
-                      bool skip_norm) {
+                      bool skip_norm, bool prequantized) {
     Workspace& ws = *ctx_.ws;
+    const bool use_fused_a8 =
+        !ctx_.dense_bf16 && (ctx_.fp8_path != k::Fp8LinearPath::A16) && !gr_read_hook_ &&
+        ((!skip_norm) || prequantized) &&
+        ((ctx_.fp8_path == k::Fp8LinearPath::A8) ||
+         (T >= k::linear_fp8_a8_min_tokens(w.down.n, w.down.k)));
+    if (use_fused_a8) {
+        const std::size_t q_codes_bytes =
+            ((std::size_t(T) * dims::kStreamHidden + 255u) & ~std::size_t(255u));
+        const std::size_t q_scales_bytes =
+            ((std::size_t(T) * (dims::kStreamHidden / 64u) * sizeof(float) + 255u) &
+             ~std::size_t(255u));
+        const std::size_t q_used = q_codes_bytes + q_scales_bytes;
+        if (ws.linear_ws_bytes >= q_used) {
+            auto* q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+            auto* q_scales = reinterpret_cast<float*>(q_codes + q_codes_bytes);
+            if (!skip_norm) {
+                k::gr_norm_quant(X, T, w.hc_norm.data, w.inject.data, ws.Xn,
+                                 w.inject.data ? ws.inj : nullptr, q_codes, q_scales, s);
+            }
+            const std::size_t tail_bytes = ws.linear_ws_bytes - q_used;
+            const std::size_t need_full  = k::gr_read_a8_scratch_bytes(T);
+            void* scratch                = ws.r;
+            std::size_t scratch_bytes =
+                std::size_t(ws.options.max_tokens) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16);
+            if (tail_bytes >= need_full) {
+                scratch       = q_codes + q_used;
+                scratch_bytes = tail_bytes;
+            }
+            k::gr_read_a8_prequantized(q_codes, q_scales, ws.Xn, T, w.down.codes, w.down.scales,
+                                       w.up.codes, w.up.scales, ws.mix, scratch, scratch_bytes, s,
+                                       /*discard_xn_q=*/true, /*discard_xn=*/true);
+            return;
+        }
+    }
     if (skip_norm) {
         dense(ws.Xn, T, w.down, k::linear_silu_quarter(ws.r), s);
     } else {
@@ -336,30 +386,75 @@ void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, 
     dense(mix, rows, ctx_.weights->draft_head(), k::linear_store_f32(logits), s);
 }
 
-void Forward::ple(const StepIo& io, cudaStream_t s) {
+void Forward::ple(const StepIo& io, cudaStream_t s, const GrWeights* next_attn_gr,
+                  bool* out_gr_prequantized) {
     Workspace& ws       = *ctx_.ws;
     const PleWeights& w = ctx_.weights->ple();
+    const bool prequant_e =
+        (io.pass == Pass::Prefill) && !ctx_.dense_bf16 && (ctx_.fp8_path != k::Fp8LinearPath::A16) &&
+        ((ctx_.fp8_path == k::Fp8LinearPath::A8) ||
+         (io.T >= k::linear_fp8_a8_min_tokens(w.key.n, w.key.k) &&
+          io.T >= k::linear_fp8_a8_min_tokens(w.value.n, w.value.k)));
+    std::uint8_t* e_q_codes = nullptr;
+    float* e_q_scales       = nullptr;
+    if (prequant_e) {
+        const std::size_t q_codes_bytes =
+            ((std::size_t(io.T) * dims::kHidden + 255u) & ~std::size_t(255u));
+        e_q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+        e_q_scales = reinterpret_cast<float*>(e_q_codes + q_codes_bytes);
+    }
     if (ctx_.ple_device_table.data != nullptr) {
         k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
-                              io.ple_prev1, io.ple_prev2, ws.E, s);
+                              io.ple_prev1, io.ple_prev2, ws.E, s, e_q_codes, e_q_scales);
     } else {
         const uint8_t* rows = io.ple_rows ? io.ple_rows : ctx_.ple_rows;
-        k::ple_dequant(rows, io.T, ctx_.ple_weight_scale, ws.E, s);
+        k::ple_dequant(rows, io.T, ctx_.ple_weight_scale, ws.E, s, e_q_codes, e_q_scales);
         if (io.ple_done) check(cudaEventRecord(io.ple_done, s), "ple_done record");
     }
-    const cudaStream_t aux = fork_aux(io.pass, io.T, s);
-    if (aux) {
-        dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
-    }
-    dense(ws.E, io.T, w.key, k::linear_store_bf16(ws.K), s);
-    if (aux) {
-        join_aux(s);
+    if (prequant_e) {
+        k::linear_fp8(ws.E, io.T, fp8(w.key), k::linear_store_bf16(ws.K), ws.linear_ws,
+                      ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
+        k::linear_fp8(ws.E, io.T, fp8(w.value), k::linear_store_bf16(ws.V), ws.linear_ws,
+                      ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
     } else {
-        dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), s);
+        const cudaStream_t aux = fork_aux(io.pass, io.T, s);
+        if (aux) {
+            dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), aux);
+        }
+        dense(ws.E, io.T, w.key, k::linear_store_bf16(ws.K), s);
+        if (aux) {
+            join_aux(s);
+        } else {
+            dense(ws.E, io.T, w.value, k::linear_store_bf16(ws.V), s);
+        }
     }
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
-    k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(io.active_slot), ws.c_record, io.T,
-               /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
+    if (io.pass == Pass::Prefill && next_attn_gr != nullptr) {
+        const bool quant_next =
+            !ctx_.dense_bf16 && (ctx_.fp8_path != k::Fp8LinearPath::A16) &&
+            ((ctx_.fp8_path == k::Fp8LinearPath::A8) ||
+             (io.T >= k::linear_fp8_a8_min_tokens(next_attn_gr->down.n, next_attn_gr->down.k)));
+        k::PleNextGrNormParams np{};
+        np.hc_norm = next_attn_gr->hc_norm.data;
+        np.inject  = next_attn_gr->inject.data;
+        np.Xn      = ws.Xn;
+        np.inj_out = ws.inj;
+        if (quant_next) {
+            const std::size_t q_codes_bytes =
+                ((std::size_t(io.T) * dims::kStreamHidden + 255u) & ~std::size_t(255u));
+            np.xn_q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+            np.xn_q_scales = reinterpret_cast<float*>(np.xn_q_codes + q_codes_bytes);
+        }
+        k::ple_mix_gr_norm(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(io.active_slot),
+                           ws.c_record, io.T, np, ws.ple_ws, ws.ple_ws_bytes, s,
+                           /*discard_k=*/true);
+        if (out_gr_prequantized) *out_gr_prequantized = quant_next;
+    } else {
+        k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(io.active_slot), ws.c_record,
+                   io.T, /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s,
+                   /*discard_k=*/io.pass == Pass::Prefill);
+        if (out_gr_prequantized) *out_gr_prequantized = false;
+    }
 }
 
 void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
@@ -379,15 +474,33 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     }
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
     if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+    bool gdn_out_prequant = false;
     switch (io.pass) {
     case Pass::Prefill: {
         __nv_bfloat16* conv_dst = st.gdn_conv(gi, loop_pass, io.active_slot);
         float* rec_dst          = st.gdn_recurrent(gi, loop_pass, io.active_slot);
-        k::gdn_conv_prefill(ws.qkvz, w.conv.data, io.cold_start ? nullptr : conv_dst, conv_dst,
-                            ws.conv_out, T, s, tp);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
-        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, io.cold_start ? nullptr : rec_dst, rec_dst,
-                       ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s, tp);
+        const std::uint32_t tp2_slot = (tp == 2) ? tp2_ar_slot(l, /*is_mlp=*/false, T) : 0u;
+        const bool tp2_half_proj =
+            (tp == 2) && !ctx_.dense_bf16 && (T >= 512) &&
+            (tp2_slot == 128u || tp2_slot == 129u);
+        gdn_out_prequant = !tp2_half_proj && !ctx_.dense_bf16 &&
+                           (ctx_.fp8_path != k::Fp8LinearPath::A16) && !proj_in_hook_ &&
+                           ((T % k::gdn_dims::kChunk) == 0) &&
+                           ((ctx_.fp8_path == k::Fp8LinearPath::A8) ||
+                            (T >= k::linear_fp8_a8_min_tokens(w.out.n, w.out.k)));
+        k::GdnPrefillFusedOut fout{};
+        if (gdn_out_prequant) {
+            const std::size_t q_codes_bytes =
+                ((std::size_t(T) * std::size_t(w.out.k) + 255u) & ~std::size_t(255u));
+            fout.q_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+            fout.q_scales = reinterpret_cast<float*>(fout.q_codes + q_codes_bytes);
+        } else {
+            fout.normed_bf16 = ws.normed;
+        }
+        k::gdn_prefill_fused(ws.qkvz, w.conv.data, ws.ab, w.A_log.data, w.dt_bias.data,
+                             w.norm.data, io.cold_start ? nullptr : conv_dst, conv_dst,
+                             io.cold_start ? nullptr : rec_dst, rec_dst, fout, T, ws.conv_out,
+                             ws.g, ws.beta, ws.core, ws.gdn_ws, ws.gdn_ws_bytes, s, tp);
         break;
     }
     case Pass::Decode:
@@ -407,7 +520,9 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
                                 st.gdn_control(), st.gdn_records(loop_pass), T, ws.core, s);
         break;
     }
-    k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, T, s, tp);
+    if (io.pass != Pass::Prefill) {
+        k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, T, s, tp);
+    }
     if (proj_in_hook_ && io.pass == Pass::Prefill) {
         check(cudaStreamSynchronize(s), "proj_in_hook gdn");
         proj_in_hook_(l, 0, ws.normed, dims::kGdnValueDim / tp, T);
@@ -421,11 +536,31 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         target_X = ws.X_mtp;
     }
     if (tp == 1) {
-        dense(ws.normed, T, w.out, k::linear_gr_write(target_X, ws.inj), s);
+        if (gdn_out_prequant) {
+            k::linear_fp8(ws.normed, T, fp8(w.out), k::linear_gr_write(target_X, ws.inj),
+                          ws.linear_ws, ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
+        } else {
+            dense(ws.normed, T, w.out, k::linear_gr_write(target_X, ws.inj), s);
+        }
     } else {
         const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, T);
-        tp2_prefill_attn_proj_and_ar(slot, ws.normed, w.out, target_X, T, io.pass, next_mlp_gr,
-                                     ablate_attn, s);
+        if (gdn_out_prequant) {
+            const auto h = ctx_.comm->device_handle();
+            auto* tx_ptr = h.tx_buf_as<__nv_bfloat16>(slot);
+            k::linear_fp8(ws.normed, T, fp8(w.out), k::linear_store_bf16(tx_ptr), ws.linear_ws,
+                          ws.linear_ws_bytes, s, k::Fp8LinearPath::A8Prequantized);
+            if (T > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr && !ablate_attn) {
+                const comm::GrNormNextParams np{next_mlp_gr->hc_norm.data, next_mlp_gr->inject.data,
+                                                ws.Xn, ws.inj};
+                comm::launch_tp2_allreduce_gr_write_norm(s, h, slot, tx_ptr, ws.inj, target_X, T,
+                                                         np);
+            } else {
+                comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, target_X, T);
+            }
+        } else {
+            tp2_prefill_attn_proj_and_ar(slot, ws.normed, w.out, target_X, T, io.pass, next_mlp_gr,
+                                         ablate_attn, s);
+        }
     }
     if (ablate_attn) {
         step_ablate_delta_add(
@@ -681,9 +816,15 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
                     bool skip_attn_gr_read) {
     Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
-    if (l == dims::kPleLayer && loop_pass == 0) ple(io, s);
+    bool attn_gr_prequant = false;
+    if (l == dims::kPleLayer && loop_pass == 0) {
+        const bool fuse_ple_gr =
+            (io.pass == Pass::Prefill) && !skip_attn_gr_read && !skip_attn_gr_norm && !gr_read_hook_;
+        ple(io, s, fuse_ple_gr ? &L.attn_gr : nullptr, &attn_gr_prequant);
+        if (fuse_ple_gr) skip_attn_gr_norm = true;
+    }
     if (!skip_attn_gr_read) {
-        gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm);
+        gr_read(L.attn_gr, ws.X, io.T, s, skip_attn_gr_norm, attn_gr_prequant);
     }
     if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
         const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
@@ -1080,7 +1221,6 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
         const GrWeights* next_mlp_gr  = fuse_mlp_norm ? &L.mlp_gr : nullptr;
         const bool pipe_mlp =
             (tp == 2) && can_pipe_tp2_ar_gr(M, Pass::Prefill, attn_slot, next_mlp_gr, false);
-
         if (L.qsa) {
             const QsaWeights& qw    = L.attn;
             const int32_t cache     = st.qsa_cache_index(l, 0);

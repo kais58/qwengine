@@ -19,6 +19,18 @@ target_link_libraries(test_ple_and_kernels PRIVATE
   CUDA::cudart)
 add_test(NAME ple_and_kernels COMMAND test_ple_and_kernels)
 
+add_executable(test_gr_gdn_ple_fusion test_gr_gdn_ple_fusion.cu)
+qwengine_internal_includes(test_gr_gdn_ple_fusion)
+target_link_libraries(test_gr_gdn_ple_fusion PRIVATE
+  qwengine_kernels_gr
+  qwengine_kernels_gdn
+  qwengine_kernels_ple
+  qwengine_kernels_linear
+  qwengine_io
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME gr_gdn_ple_fusion COMMAND test_gr_gdn_ple_fusion)
+
 add_executable(test_text_and_spec test_text_and_spec.cpp)
 qwengine_internal_includes(test_text_and_spec)
 target_link_libraries(test_text_and_spec PRIVATE

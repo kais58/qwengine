@@ -23,9 +23,11 @@ namespace qwengine::kernels {
 
 // E[t][i] = bf16(e4m3(rows[t*2048 + i]) * weight_scale) from raw FP8 E4M3 rows [T][16][128].
 // `rows` may live in host-mapped pinned memory or device memory and must be 16-byte aligned.
-// E is BF16 [T][2048].
+// E is BF16 [T][2048]. When e_q_codes/e_q_scales are non-null, also writes block-64 dynamic E4M3
+// activation quantization of E (Holder L1 bound) for A8Prequantized ple.key and ple.value.
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
-                 cudaStream_t stream);
+                 cudaStream_t stream, std::uint8_t* e_q_codes = nullptr,
+                 float* e_q_scales = nullptr);
 
 // Device-resident contiguous FP8-E4M3 PLE table ([total_rows][128]) + hash parameters.
 struct PleDeviceTable {
@@ -38,11 +40,13 @@ struct PleDeviceTable {
 };
 
 // Fused device-side n-gram hash + gather from VRAM-resident FP8 PLE table + BF16 dequant into
-// E [T][2048]. When `history_dev` is non-null (CUDA-graph decode/verify), reads {prev1, prev2}
+// E [T][2048] (+ optional block-64 dynamic E4M3 activation quantization when e_q_codes != null).
+// When `history_dev` is non-null (CUDA-graph decode/verify), reads {prev1, prev2}
 // from device memory; otherwise uses {prev1_host, prev2_host} directly (eager prefill).
 void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
                         const std::int32_t* history_dev, std::int32_t prev1_host,
-                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream,
+                        std::uint8_t* e_q_codes = nullptr, float* e_q_scales = nullptr);
 
 // Batched n-gram hash + gather + BF16 dequant across B sequences, each T_per_seq tokens, in one
 // launch. `history_dev` holds per-sequence {prev1, prev2} pairs: indexed by `active_slots[b]` when
@@ -75,7 +79,24 @@ struct PleMixWeights {
 void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
-             cudaStream_t stream);
+             cudaStream_t stream, bool discard_k = false);
+
+// Prefill fused PLE mix + Layer-1 attn_gr norm + inject + optional block-64 E4M3 quantization of
+// Xn straight from the updated X registers (eliminates Layer-1's 64 MiB X re-read and gr_norm +
+// fp8_a8_quantize launches). Always commits conv_state.
+struct PleNextGrNormParams {
+    const float* hc_norm        = nullptr;  // [8192]
+    const __nv_bfloat16* inject = nullptr;  // [4][8192]
+    __nv_bfloat16* Xn           = nullptr;  // [T][8192]
+    float* inj_out              = nullptr;  // [T][4]
+    std::uint8_t* xn_q_codes    = nullptr;  // [T][8192] optional
+    float* xn_q_scales          = nullptr;  // [128][T] optional
+};
+
+void ple_mix_gr_norm(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_state, __nv_bfloat16* c_record,
+                     std::int32_t T, const PleNextGrNormParams& next_gr, void* workspace,
+                     std::size_t workspace_bytes, cudaStream_t stream, bool discard_k = true);
 
 // Batched PLE mix across B sequences (each T_per_seq tokens) in one launch per phase.
 // `conv_state_pool` is BF16 [max_slots][9][8192] indexed by `active_slots[b]` (or `b` if null).

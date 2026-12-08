@@ -158,12 +158,21 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
     }
 
     params_.total_rows = params_.shard_rows * kNgramShards;
+    auto make_fast_div = [](std::uint64_t d) -> FastDivU64 {
+        FastDivU64 fd{d, 0};
+        if (d >= 2) {
+            fd.inv = static_cast<std::uint64_t>((static_cast<unsigned __int128>(1) << 64) / d);
+        }
+        return fd;
+    };
+    shard_div_ = make_fast_div(params_.shard_rows);
     for (int h = 0; h < kNgramHeads; ++h) {
         if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0 ||
             static_cast<std::uint64_t>(params_.head_offsets[h] + params_.head_sizes[h]) >
                 params_.total_rows) {
             throw std::runtime_error("PleStore: head range exceeds total PLE rows");
         }
+        head_div_[h] = make_fast_div(static_cast<std::uint64_t>(params_.head_sizes[h]));
     }
 }
 
@@ -254,28 +263,36 @@ void PleStore::stop_prewarm() {
 void PleStore::ensure_gather_pool() {
     if (!workers_.empty()) return;
     const unsigned hw       = std::thread::hardware_concurrency();
-    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
+    const std::size_t total_threads = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
+    const std::size_t count = total_threads - 1U;  // caller executes slice 0
     pool_stop_              = false;
     workers_.reserve(count);
     for (std::size_t w = 0; w < count; ++w) {
-        workers_.emplace_back([this, w, count] {
+        workers_.emplace_back([this, w, total_threads] {
             std::uint64_t seen = 0;
             for (;;) {
-                const std::uint64_t* ids = nullptr;
-                std::uint8_t* staging    = nullptr;
-                std::size_t total        = 0;
+                const std::int32_t* tokens = nullptr;
+                int T                      = 0;
+                NgramHistory hist{};
+                std::uint8_t* staging = nullptr;
                 {
                     std::unique_lock lock(pool_mu_);
                     pool_cv_.wait(lock, [&] { return pool_stop_ || job_gen_ != seen; });
                     if (pool_stop_) return;
                     seen    = job_gen_;
-                    ids     = job_ids_;
+                    tokens  = job_tokens_;
+                    T       = job_T_;
+                    hist    = job_history_;
                     staging = job_staging_;
-                    total   = job_total_;
                 }
-                const std::size_t begin = (total * w) / count;
-                const std::size_t end   = (total * (w + 1)) / count;
-                gather_slice(ids, staging, begin, end);
+                const int slice_id = static_cast<int>(w + 1U);
+                const int t_begin  = static_cast<int>((std::size_t(T) * std::size_t(slice_id)) /
+                                                      total_threads);
+                const int t_end    = static_cast<int>((std::size_t(T) * std::size_t(slice_id + 1)) /
+                                                      total_threads);
+                if (t_begin < t_end) {
+                    gather_tokens_slice(tokens, t_begin, t_end, hist, staging);
+                }
                 {
                     std::lock_guard lock(pool_mu_);
                     if (--workers_pending_ == 0) pool_done_cv_.notify_one();
@@ -298,77 +315,127 @@ void PleStore::stop_gather_pool() {
     workers_.clear();
 }
 
-void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
-                            std::size_t end) const noexcept {
-    constexpr std::size_t kPrefetchAhead = 8;
-    const std::uint64_t sr               = params_.shard_rows;
-    const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* {
-        const std::uint64_t row   = ids[i];
-        const std::uint64_t shard = row / sr;
-        const std::uint64_t local = row - shard * sr;
-        return shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
-    };
-    const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
-    for (std::size_t i = begin; i < pre_end; ++i) {
-        const std::uint8_t* p = row_ptr(i);
-        __builtin_prefetch(p, 0, 0);
-        __builtin_prefetch(p + 64, 0, 0);
+void PleStore::gather_tokens_slice(const std::int32_t* tokens, int t_begin, int t_end,
+                                   const NgramHistory& history,
+                                   std::uint8_t* staging) const noexcept {
+    if (t_begin >= t_end) return;
+    std::int32_t prev1;
+    std::int32_t prev2;
+    if (t_begin == 0) {
+        prev1 = history.prev1;
+        prev2 = history.prev2;
+    } else if (t_begin == 1) {
+        prev1 = tokens[0];
+        prev2 = history.prev1;
+    } else {
+        prev1 = tokens[t_begin - 1];
+        prev2 = tokens[t_begin - 2];
     }
-    for (std::size_t i = begin; i < end; ++i) {
-        if (i + kPrefetchAhead < end) {
-            const std::uint8_t* p = row_ptr(i + kPrefetchAhead);
+
+    const std::int64_t m0 = params_.multipliers[0];
+    const std::int64_t m1 = params_.multipliers[1];
+    const std::int64_t m2 = params_.multipliers[2];
+    const std::int32_t eos = params_.eos;
+    const FastDivU64 sdiv  = shard_div_;
+    const auto* bases      = shard_base_.data();
+
+    auto fast_rem_signed = [](std::int64_t v, const FastDivU64& fd) noexcept -> std::int64_t {
+        if (fd.d <= 1) return 0;
+        const bool neg = v < 0;
+        const std::uint64_t av = neg ? (0ULL - static_cast<std::uint64_t>(v))
+                                     : static_cast<std::uint64_t>(v);
+        const std::uint64_t q =
+            static_cast<std::uint64_t>((static_cast<unsigned __int128>(av) * fd.inv) >> 64);
+        std::uint64_t r = av - q * fd.d;
+        if (r >= fd.d) r -= fd.d;
+        return neg ? -static_cast<std::int64_t>(r) : static_cast<std::int64_t>(r);
+    };
+
+    auto row_to_ptr = [&](std::uint64_t row) noexcept -> const std::uint8_t* {
+        std::uint64_t shard = 0;
+        std::uint64_t local = row;
+        if (sdiv.d >= 2) {
+            shard = static_cast<std::uint64_t>(
+                (static_cast<unsigned __int128>(row) * sdiv.inv) >> 64);
+            local = row - shard * sdiv.d;
+            if (local >= sdiv.d) {
+                local -= sdiv.d;
+                ++shard;
+            }
+        }
+        return bases[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+    };
+
+    auto fill_token_ptrs = [&](int t, const std::uint8_t* dst_ptrs[kNgramHeads]) noexcept {
+        const std::int32_t x0     = tokens[t];
+        const std::int32_t h1     = prev1;
+        const std::int32_t h2     = (prev1 == eos) ? eos : prev2;
+        const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * m0) ^
+                                    (static_cast<std::int64_t>(h1) * m1);
+        const std::int64_t mixed3 = mixed2 ^ (static_cast<std::int64_t>(h2) * m2);
+        for (int h = 0; h < kNgramHeadsPerOrder; ++h) {
+            const auto row = static_cast<std::uint64_t>(
+                fast_rem_signed(mixed2, head_div_[h]) + params_.head_offsets[h]);
+            const std::uint8_t* p = row_to_ptr(row);
+            dst_ptrs[h]           = p;
             __builtin_prefetch(p, 0, 0);
             __builtin_prefetch(p + 64, 0, 0);
         }
-        std::memcpy(staging + i * kNgramRowBytes, row_ptr(i), kNgramRowBytes);
+        for (int h = kNgramHeadsPerOrder; h < kNgramHeads; ++h) {
+            const auto row = static_cast<std::uint64_t>(
+                fast_rem_signed(mixed3, head_div_[h]) + params_.head_offsets[h]);
+            const std::uint8_t* p = row_to_ptr(row);
+            dst_ptrs[h]           = p;
+            __builtin_prefetch(p, 0, 0);
+            __builtin_prefetch(p + 64, 0, 0);
+        }
+        prev2 = prev1;
+        prev1 = x0;
+    };
+
+    // Double-buffered 1-token-ahead pointer queue (16 rows = 32 cache lines prefetched ahead).
+    const std::uint8_t* ptrs[2][kNgramHeads];
+    fill_token_ptrs(t_begin, ptrs[0]);
+    for (int t = t_begin; t < t_end; ++t) {
+        const int cur = (t - t_begin) & 1;
+        if (t + 1 < t_end) {
+            fill_token_ptrs(t + 1, ptrs[cur ^ 1]);
+        }
+        std::uint8_t* out = staging + static_cast<std::size_t>(t) * kNgramHeads * kNgramRowBytes;
+        for (int h = 0; h < kNgramHeads; ++h) {
+            std::memcpy(out + static_cast<std::size_t>(h) * kNgramRowBytes, ptrs[cur][h],
+                        kNgramRowBytes);
+        }
     }
 }
 
 void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                              std::uint8_t* staging) {
     if (T <= 0) return;
-    constexpr int kStackMaxT     = 16;
-    constexpr int kParallelMinT  = 64;
-    std::uint64_t stack_ids[kStackMaxT * kNgramHeads];
-    const std::uint8_t* stack_ptrs[kStackMaxT * kNgramHeads];
-    std::vector<std::uint64_t> heap_ids;
-    std::uint64_t* ids = stack_ids;
-    const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
-    if (T > kStackMaxT) {
-        heap_ids.resize(n);
-        ids = heap_ids.data();
-    }
-    ngram_row_ids(params_, tokens, T, history, ids);
-    const std::uint64_t sr = params_.shard_rows;
-    if (T <= kStackMaxT) {
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::uint64_t row   = ids[i];
-            const std::uint64_t shard = row / sr;
-            const std::uint64_t local = row - shard * sr;
-            const std::uint8_t* src =
-                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
-            stack_ptrs[i] = src;
-            __builtin_prefetch(src, 0, 0);
-            __builtin_prefetch(src + 64, 0, 0);
-        }
-        for (std::size_t i = 0; i < n; ++i) {
-            std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
-        }
-    } else if (T >= kParallelMinT) {
+    constexpr int kParallelMinT = 64;
+    const std::size_t n         = static_cast<std::size_t>(T) * kNgramHeads;
+    if (T >= kParallelMinT) {
         ensure_gather_pool();
+        const std::size_t total_threads = workers_.size() + 1U;
         {
             std::lock_guard lock(pool_mu_);
-            job_ids_         = ids;
+            job_tokens_      = tokens;
+            job_T_           = T;
+            job_history_     = history;
             job_staging_     = staging;
-            job_total_       = n;
             workers_pending_ = workers_.size();
             ++job_gen_;
         }
         pool_cv_.notify_all();
+        // Calling thread executes slice 0 concurrently with worker pool!
+        const int t_end0 = static_cast<int>(std::size_t(T) / total_threads);
+        if (t_end0 > 0) {
+            gather_tokens_slice(tokens, 0, t_end0, history, staging);
+        }
         std::unique_lock lock(pool_mu_);
         pool_done_cv_.wait(lock, [&] { return workers_pending_ == 0; });
     } else {
-        gather_slice(ids, staging, 0, n);
+        gather_tokens_slice(tokens, 0, T, history, staging);
     }
     lookups_ += n;
 }
