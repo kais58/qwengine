@@ -862,10 +862,10 @@ __global__ __launch_bounds__(kThreads) void gr_norm_quant_kernel(
 }
 
 // ------------------------------------------------------------------ gr_down_a8_quant (BN=256)
-// Single-read over Xn_q_codes: each CTA owns BM=16 tokens x ALL BN=256 output rows (8 warps =
-// 1x8, BK=64, S=2 -> 34 KiB SMEM, 2 CTAs/SM). With SplitK=3 at T=512 -> 96 CTAs = 2x48 SMs!
+// Single-read over Xn_q_codes: each CTA owns BM=16 tokens x all BN=256 output rows (8 warps =
+// 1x8, BK=64, S=2 -> 34 KiB SMEM, 2 CTAs/SM). With SplitK=3 at T=512 -> 96 CTAs = 2x48 SMs.
 // Because splits start/end on even 64B K-tiles (128B L2 lines) and BN=256 covers all rows, no
-// other CTA ever reads the same Xn_q line, so DiscardXnQ safely discards Xn_q from L2!
+// other CTA ever reads the same Xn_q line, so DiscardXnQ safely discards Xn_q from L2.
 template <int SplitK, bool FullTokens, bool DiscardXnQ>
 __global__ __launch_bounds__(256, 2) void gr_down_a8_bn256_kernel(
     const std::uint8_t* __restrict__ xn_q_codes, const float* __restrict__ xn_q_scales,
@@ -1150,9 +1150,9 @@ __global__ __launch_bounds__(128) void gr_down_splitk_reduce_quant_kernel(
 }
 
 // ------------------------------------------------------------------ gr_up_mix_a8 (BN=256)
-// BM=32, BN=256 (64 dims = 128B L2 cache line per stream!), BK=64, S=2 -> 36 KiB SMEM, 2 CTAs/SM.
+// BM=32, BN=256 (64 dims = 128B L2 cache line per stream), BK=64, S=2 -> 36 KiB SMEM, 2 CTAs/SM.
 // 8 warps = 2 token warps x 4 row warps. Reuses SMEM as stream-major s_out[32][4][68] for zero-
-// conflict LDS.128 epilogue + 128B-coalesced Xn loads & mix stores + optional L2 discard of Xn!
+// conflict LDS.128 epilogue + 128B-coalesced Xn loads & mix stores + optional L2 discard of Xn.
 template <bool FullTokens, bool DiscardXn, bool RowFast>
 __global__ __launch_bounds__(256, 2) void gr_up_mix_a8_kernel(
     const std::uint8_t* __restrict__ r_q_codes, const float* __restrict__ r_q_scales,
@@ -1165,7 +1165,7 @@ __global__ __launch_bounds__(256, 2) void gr_up_mix_a8_kernel(
     constexpr int THREADS  = 256;
     constexpr int TILES_K  = kDownRows / BK;  // 4
     constexpr int ROW_TILES = kWidth / BN;    // 32
-    constexpr int DIMS_CTA = BN / 4;          // 64 dims = 128B per stream!
+    constexpr int DIMS_CTA = BN / 4;          // 64 dims = 128B per stream.
 
     __shared__ __align__(16) unsigned char shared_raw[S * (BM + BN) * BK];
     auto* act_smem = reinterpret_cast<std::uint8_t*>(shared_raw);

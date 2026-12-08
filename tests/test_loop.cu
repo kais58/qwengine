@@ -478,7 +478,7 @@ void test_loop_cd_omega_dev_and_graph(cudaStream_t s) {
     CUDA_CHECK(cudaMemcpy(d_ref.p, h_ref.data(), d_ref.bytes, cudaMemcpyHostToDevice));
 
     for (bool global_rms : {false, true}) {
-        // Capture ONE graph reading runtime omega from d_omega.
+        // Capture one graph reading runtime omega from d_omega.
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
@@ -684,7 +684,7 @@ void test_state_tp2_multipass_checkpoint(cudaStream_t s) {
         std::exit(1);
     }
 
-    // Verify active_loop_passes=1 fast path touches ONLY pass 0 and leaves pass 1/2 untouched.
+    // Verify active_loop_passes=1 fast path touches only pass 0 and leaves pass 1/2 untouched.
     const auto sentinel_p1 = fill_rec(9, 1, 3, 9.0f);
     const auto sentinel_p2 = fill_rec(20, 2, 3, 11.0f);
     st.save_checkpoint(1, 0, s, /*active_loop_passes=*/1);
@@ -1111,7 +1111,7 @@ void test_loop_tp1_vs_tp2_parity(cudaStream_t s) {
             CUDA_CHECK(cudaStreamSynchronize(s));
         };
         exec_step(/*is_prefill=*/true, h_x_pref, T_pref, out_pref);
-        // Run TWO verify+fold rounds so round 2 reads the folded pass 0..P-1 states!
+        // Run two verify+fold rounds so round 2 reads the folded pass 0..P-1 states.
         std::vector<float> tmp_ver;
         exec_step(/*is_prefill=*/false, h_x_ver, T_ver, tmp_ver);
         exec_step(/*is_prefill=*/false, h_x_ver, T_ver, out_ver);

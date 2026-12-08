@@ -206,7 +206,7 @@ public:
                  const ResolvedLoopParameters* loop = nullptr);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
-    // Multi-slot paged chunked prefill for continuous batching (Wave 2e-2 scheduler).
+    // Multi-slot paged chunked prefill for continuous batching.
     // If `block_table` is non-empty, uploads it to `state().block_table_slot(active_slot)` at
     // logical page 0 before running; if empty, uses the already-uploaded block table for the slot.
     // Advances device PLE history for `active_slot` and optionally writes `history_out`.
@@ -232,7 +232,7 @@ public:
     void drain_async_prefill();
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
-    // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
+    // Runs one embed + one set of dense/MoE GEMMs + one set of TP=2 AllReduces across all K seqs,
     // computes last-token logits + sampled first generated token for all K requests in one shot
     // (invoking `on_first_tokens` as soon as host tokens arrive, before DFlash2 KV materialization),
     // advances device PLE history for every active slot, and materializes DFlash2 context KV.

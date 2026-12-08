@@ -265,7 +265,7 @@ __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::in
     destination[2 * G::kConvC] = h2;
 }
 
-// Zero-smem, zero-barrier T=1 decode path: prefetches the recurrent state tile BEFORE pdl_wait()
+// Zero-smem, zero-barrier T=1 decode path: prefetches the recurrent state tile before pdl_wait()
 // (overlapping gdn_conv + gdn_gating), then runs bit-exact FP32 recurrence in registers.
 template <int TpSize, bool Batched>
 __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int tile,
@@ -363,7 +363,7 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     }
 }
 
-// Verify record path: prefetches the recurrent state tile BEFORE pdl_wait() (overlapping
+// Verify record path: prefetches the recurrent state tile before pdl_wait() (overlapping
 // gdn_conv_record + gdn_gating), stages all tokens via cp_async into smem (avoiding L1 thrash on
 // coherent strided views), and uses #pragma unroll 1 to keep register pressure low for PDL overlap.
 template <int TpSize, bool Batched>

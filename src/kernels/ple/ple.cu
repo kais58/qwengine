@@ -610,7 +610,7 @@ __launch_bounds__(kConvThreads) __global__
     store_vec(x + 4, x1);
 }
 
-// Fused Phase 2 + Layer-1 attn_gr norm + inject + optional block-64 E4M3 quantization!
+// Fused Phase 2 + Layer-1 attn_gr norm + inject + optional block-64 E4M3 quantization.
 // Grid: T CTAs (1 CTA per token), Block: 256 threads (8 warps, 8 contiguous dims/thread).
 template <bool QuantA8>
 __launch_bounds__(kMixThreads) __global__ void ple_conv_gr_norm_quant_kernel(
@@ -675,7 +675,7 @@ __launch_bounds__(kMixThreads) __global__ void ple_conv_gr_norm_quant_kernel(
         st_cs_f4_ple(x4, make_float4(xn_v[0], xn_v[1], xn_v[2], xn_v[3]));
         st_cs_f4_ple(x4 + 1, make_float4(xn_v[4], xn_v[5], xn_v[6], xn_v[7]));
 
-        // Fused Layer-1 attn_gr RMSNorm + BF16 Xn + optional block-64 E4M3 quant + inject dot!
+        // Fused Layer-1 attn_gr RMSNorm + BF16 Xn + optional block-64 E4M3 quant + inject dot.
         float sq = 0.0f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) sq = fmaf(xn_v[e], xn_v[e], sq);

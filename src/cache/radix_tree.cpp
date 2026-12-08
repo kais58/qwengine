@@ -767,7 +767,7 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
             remove_leaf_and_cascade(best->id);
             ++freed;
         } else {
-            // Interior checkpoint eviction frees ONLY the GDN checkpoint slot and preserves KV
+            // Interior checkpoint eviction frees only the GDN checkpoint slot and preserves KV
             // pages so descendants remain reachable.
             gdn_pool_.free(best->gdn_ckpt_slot);
             best->gdn_ckpt_slot = -1;

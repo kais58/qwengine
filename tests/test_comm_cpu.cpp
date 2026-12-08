@@ -274,7 +274,7 @@ void test_topk_merge_oracle() {
     };
     const TopKPair peer[4] = {
         {6.25f, 10},
-        {5.0f, 42},   // ties with local {5.0f, 100}; lower token_id 42 must win!
+        {5.0f, 42},   // ties with local {5.0f, 100}; lower token_id 42 must win.
         {3.5f, 75},   // ties with local {3.5f, 50} and {3.5f, 200}
         {1.0f, 999},
     };

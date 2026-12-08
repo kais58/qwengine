@@ -1395,7 +1395,7 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
 
     if (sstate[2] > 0) {
         int4 kv_codes[ChunkKeys * (kD / 16) / kThreads];
-        // Issue K[0] loads BEFORE loading qa[16][4] from SMEM to hide K[0] latency.
+        // Issue K[0] loads before loading qa[16][4] from SMEM to hide K[0] latency.
         fetch_k8v8_scales_phys<true, KvHeads, ChunkKeys>(cache, kv_head, sphys_base, sksc_base,
                                                          thread);
         fetch_k8v8_codes_phys<true, KvHeads, ChunkKeys>(cache, kv_head, sphys_base, kv_codes,
@@ -1423,7 +1423,7 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
             unpack_k8v8_codes_n<ChunkKeys>(kv_codes, skv, thread);
             __syncthreads();
 
-            // 2. Issue V[cur] scales & codes BEFORE QK^T MMA to hide V DRAM latency.
+            // 2. Issue V[cur] scales & codes before QK^T MMA to hide V DRAM latency.
             fetch_k8v8_scales_phys<false, KvHeads, ChunkKeys>(cache, kv_head, sphys_cur, svscale,
                                                               thread);
             fetch_k8v8_codes_phys<false, KvHeads, ChunkKeys>(cache, kv_head, sphys_cur, kv_codes,
@@ -1552,7 +1552,7 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
             dense_next += ChunkKeys;
             __syncthreads();
 
-            // 5. Issue K[next] loads BEFORE PV MMA to hide K DRAM latency behind PV compute.
+            // 5. Issue K[next] loads before PV MMA to hide K DRAM latency behind PV compute.
             const bool has_next = sstate[2 + next] > 0;
             if (has_next) {
                 fetch_k8v8_scales_phys<true, KvHeads, ChunkKeys>(cache, kv_head, sphys_next,

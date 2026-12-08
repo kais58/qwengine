@@ -1761,7 +1761,7 @@ __global__ void __launch_bounds__(kThreads, 2) chunk_prepare_fused_kernel(
     }
     __syncthreads();
 
-    // 3. Exact FP32 forward substitution with fused V shift-register conv1d + SiLU!
+    // 3. Exact FP32 forward substitution with fused V shift-register conv1d + SiLU.
     const bool is_u                   = tid < kD;
     const int col                     = tid & (kD - 1);
     const int h0                      = qh * G::kGroup;
@@ -1838,7 +1838,7 @@ __global__ void __launch_bounds__(kThreads, 2) chunk_prepare_fused_kernel(
 
 // Stage 2 fused: 4-CTA cluster (h, vtile=0..3) with BK=64 swizzled ping-pong buf[2],
 // zero exposed cp.async stalls, fused cluster gdn_out_norm (+ optional block-64 E4M3 quant),
-// and safe rank-0 L2 discard of dead ws.W/U/aqk lines!
+// and safe rank-0 L2 discard of dead ws.W/U/aqk lines.
 struct ScanFusedSmem {
     static constexpr int kSBytes       = 2 * kVTile * 64 * sizeof(__nv_bfloat16);  // 8192 B
     static constexpr int kBufBytes     = 2 * kBT * 64 * sizeof(__nv_bfloat16);     // 16384 B
@@ -1855,7 +1855,7 @@ struct ScanFusedSmem {
     static constexpr int kOffCtaSs     = kOffSsLocal + 2 * kBT * sizeof(float);    // 44032 (1024 B)
     static constexpr int kOffInvRms    = kOffCtaSs + 4 * kBT * sizeof(float);      // 45056 (256 B)
     static constexpr int kOffCtaQMax   = kOffInvRms + kBT * sizeof(float);         // 45312 (512 B)
-    static constexpr int kTotalBytes   = kOffCtaQMax + 2 * kBT * sizeof(float);    // 45824 B (<= 48 KiB!)
+    static constexpr int kTotalBytes   = kOffCtaQMax + 2 * kBT * sizeof(float);    // 45824 B (<= 48 KiB)
 };
 static_assert(ScanFusedSmem::kTotalBytes == 45824);
 static_assert(ScanFusedSmem::kTotalBytes <= 48 * 1024);
@@ -1997,7 +1997,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
         cp_wait<2>();
         __syncthreads();  // W_lo ready in buf0; S_lo/S_hi, eg, ekd visible.
 
-        // (a) v_new = U - W S^T (split into W_lo and W_hi ping-pong!).
+        // (a) v_new = U - W S^T (split into W_lo and W_hi ping-pong).
         {
             float acc[2][4] = {};
             run_mma_64(buf0, S_lo, acc);
@@ -2005,7 +2005,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
             cp_wait<1>();
             __syncthreads();  // W_hi ready in buf1; done reading buf0.
 
-            // Overlap Q_lo -> buf0 with W_hi MMA + U subtraction! (queue: [Aqk, Q_lo])
+            // Overlap Q_lo -> buf0 with W_hi MMA + U subtraction (queue: [Aqk, Q_lo])
             cp_tile_64x64_swz(buf0, ws.qn + cqh * (kBT * kD), kD, tid);
             cp_commit();
 
@@ -2031,9 +2031,9 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
         }
 
         cp_wait<0>();
-        __syncthreads();  // Aqk ready in A_bf16; Q_lo ready in buf0; Vn/Vn_dec visible; buf1 free!
+        __syncthreads();  // Aqk ready in A_bf16; Q_lo ready in buf0; Vn/Vn_dec visible; buf1 free.
 
-        // Overlap Q_hi -> buf1 with Q_lo MMA! (queue: [Q_hi])
+        // Overlap Q_hi -> buf1 with Q_lo MMA (queue: [Q_hi])
         cp_tile_64x64_swz(buf1, ws.qn + cqh * (kBT * kD) + 64, kD, tid);
         cp_commit();
 
@@ -2043,16 +2043,16 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
             run_mma_64(buf0, S_lo, o);
 
             cp_wait<0>();
-            __syncthreads();  // Q_hi ready in buf1; done reading buf0!
+            __syncthreads();  // Q_hi ready in buf1; done reading buf0.
 
-            // Overlap K_lo -> buf0 with Q_hi MMA! (queue: [K_lo])
+            // Overlap K_lo -> buf0 with Q_hi MMA (queue: [K_lo])
             cp_tile_64x64_swz(buf0, ws.kn + cqh * (kBT * kD), kD, tid);
             cp_commit();
 
             run_mma_64(buf1, S_hi, o);
-            __syncthreads();  // Done reading buf1 AND S_lo/S_hi (S_lo now free for c_stage!).
+            __syncthreads();  // Done reading buf1 and S_lo/S_hi (S_lo now free for c_stage).
 
-            // Overlap K_hi -> buf1 with Phase (b2) + fused out_norm + S decay! (queue: [K_lo, K_hi])
+            // Overlap K_hi -> buf1 with Phase (b2) + fused out_norm + S decay (queue: [K_lo, K_hi])
             cp_tile_64x64_swz(buf1, ws.kn + cqh * (kBT * kD) + 64, kD, tid);
             cp_commit();
 
@@ -2108,7 +2108,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
         }
         __syncthreads();
 
-        // Cluster-fused gdn_out_norm (+ optional block-64 E4M3 quantization)!
+        // Cluster-fused gdn_out_norm (+ optional block-64 E4M3 quantization).
         if (tid < kBT) {
             const float ss32 = s_ss_local[tid] + s_ss_local[kBT + tid];
             *cluster.map_shared_rank(s_cta_ss + vtile * kBT + tid, 0) = ss32;
@@ -2125,7 +2125,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
                     *cluster.map_shared_rank(s_inv_rms + tid, r) = inv;
                 }
             }
-            // All 4 ranks have finished reading ws.W[ch], ws.U[ch], ws.aqk[ch]; discard dead lines!
+            // All 4 ranks have finished reading ws.W[ch], ws.U[ch], ws.aqk[ch]; discard dead lines.
             const __nv_bfloat16* w_base = ws.W + ch * (kBT * kD);
             const __nv_bfloat16* u_base = ws.U + ch * (kBT * kD);
             const __nv_bfloat16* a_base = ws.aqk + ch * (kBT * kBT);
@@ -2222,7 +2222,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
         }
 
         cp_wait<0>();
-        __syncthreads();  // K_lo ready in buf0, K_hi ready in buf1!
+        __syncthreads();  // K_lo ready in buf0, K_hi ready in buf1.
 
         // (c) S = S e^{G_63} + Vn_dec^T K in FP32 registers (wk=0,1 read buf0; wk=2,3 read buf1).
         const __nv_bfloat16* const k_half_src = (wk < 2) ? buf0 : buf1;

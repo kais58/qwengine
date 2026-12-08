@@ -28,17 +28,13 @@ attention layers, 256 GPU-resident NVFP4 routed experts per layer, FP8-E4M3
 RAM/mmap-backed PLE n-gram table, FP8-row dense weights, and MTP + prompt-lookup
 speculative decoding) loaded directly from Hugging Face safetensors directories.
 
-Modifications in this fork (totally-tim/qwengine): multi-node TP=2 serving over
-custom dual-rail zero-copy libibverbs RoCEv2 RDMA for 2x NVIDIA DGX Spark (GB10
-sm_121a), 1M-token K8V8 paged KV + TinyLFU scan-resistant Level-3 GDN Radix prefix
-caching, continuous batching with adaptive mixed prefill chunking, native CUDA 13.0
-zero-spill FP16 MMA NVFP4 MoE decode and TM=16 batched MoE, fused GR/GDN/PLE prefill
-kernels, full-range FP32-accumulated FP8 A8 quantization/MMA, 10x BF16-MMA fused
-QSA prefill indexer and pipelined register-Q QSA attention, TP=2 DFlash2 512-token
-prompt supplement and lossless adaptive Sequoia speculative tree verification,
-native thinking-safe JSON Object / JSON Schema constrained decoding, logit-level
-tool_choice enforcement, native TP=2 recurrent-depth looping (--loop), Qwen4-VL
-Vision 3D mRoPE, idle rank heartbeat, and Prometheus /metrics observability.
+Modifications in this fork (totally-tim/qwengine): tensor-parallel serving across
+two NVIDIA DGX Spark systems (GB10, sm_121a) over a libibverbs RoCEv2 transport,
+a paged KV cache with a radix prefix cache and continuous batching, a 1,048,576-token
+context window, DFlash2 speculative decoding at TP=2 with speculative tree
+verification, JSON Object and JSON Schema constrained decoding, tool_choice
+enforcement, recurrent-depth looping at TP=2, Qwen4-VL image input, FP32-accumulated
+FP8 activation GEMMs, and SGLang-compatible metrics and server-info endpoints.
 
 Vendored dependencies retain their original copyright and license notices:
 - cpp-httplib: third_party/cpp-httplib/LICENSE
@@ -50,6 +46,8 @@ Vendored dependencies retain their original copyright and license notices:
 - spdlog: third_party/spdlog/LICENSE
   Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT License.
   Its bundled fmt code also retains its own copyright and MIT license notices.
+- stb_image: third_party/stb/LICENSE
+  Copyright (c) 2017 Sean Barrett; MIT License or public domain (Unlicense).
 - utf8proc: third_party/utf8proc/LICENSE.md
   Includes the original Public Software Group and subsequent contributor
   notices, along with the Unicode data notices reproduced in that file.

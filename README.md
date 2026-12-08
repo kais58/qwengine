@@ -1,146 +1,164 @@
-# qwengine — High-Throughput TP=2 & Single-GPU Blackwell Inference Engine for Qwen4-35B-A3B
+# qwengine for two DGX Sparks
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** (built on [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine), Apache-2.0) targeting **NVIDIA Blackwell** GPUs — both single-GPU (`sm_120a` RTX 5090 / RTX PRO 6000) and **2× NVIDIA DGX Spark (`sm_121a` GB10, 128 GB unified RAM each) over dual-rail ConnectX-7 200 Gb/s RoCEv2 RDMA**.
+This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwengine), a C++20 and CUDA inference engine for Qwen4-35B-A3B. Upstream runs the model on one Blackwell GPU. This fork adds tensor parallelism across two NVIDIA DGX Spark machines (GB10, `sm_121a`, 128 GB unified memory each), a continuous-batching scheduler, and a 1,048,576-token context window. The single-GPU `sm_120a` path (RTX 5090, RTX PRO 6000) is kept but was not re-tested for this fork; see the upstream README for it.
 
-Loads Hugging Face safetensors checkpoints directly with zero offline weight conversion, serves **1M-token contexts** (`1,048,576` tokens) with continuous batching up to `cap=32`, and beats SGLang TP=2 across **every** single-stream, multi-concurrency (`c=1..24`), prefix-cache, and cold prefill (`32K`, `128K`, `256K`, `>1M`) workload on 2× DGX Spark while adding native thinking-safe `json_schema` constrained decoding, Vision 3D mRoPE, and native TP=2 recurrent-depth looping (`--loop`).
+## What the fork adds
 
----
+- TP=2 across two Sparks over both ConnectX-7 ports. A custom `libibverbs` RoCEv2 transport does the AllReduce, and decode runs it inside CUDA graphs. Prefill AllReduce is bit-exact BF16 and pipelines the transfer behind the kernel that produces it.
+- A paged K8V8 KV cache with 64-token pages, plus a radix prefix cache that also stores Gated DeltaNet state checkpoints. Eviction weighs access frequency (a TinyLFU sketch) so long one-off prompts do not flush hot multi-turn sessions.
+- Continuous batching for up to 32 running requests. While other requests are decoding, prefill drops to 256-token chunks so token gaps stay short; otherwise it uses `--prefill-chunk`.
+- DFlash2 speculative decoding at TP=2, with a 49,152-row draft head and a 512-token prompt supplement. At TP=2, greedy and low-temperature requests verify a Sequoia-style tree of 3 to 8 draft nodes per step instead of one chain; `QWENGINE_SPEC_TREE=off` turns this off.
+- `response_format` with `json_object` and `json_schema`, enforced by a token mask during decoding. The mask is off inside `<think>` blocks, so reasoning is unconstrained.
+- `tool_choice` set to `required` or a named function is enforced by logit masking. Also `repetition_penalty`, a `thinking_budget` that closes the reasoning block before the limit, and parallel tool calls.
+- Recurrent-depth looping (`--loop`) at TP=2. With `--loop-xhigh-only`, requests run one pass unless they ask for `reasoning_effort: xhigh` or set `loop_depth`.
+- Qwen4-VL image input with 3D mRoPE.
+- FP8 activation quantization for the A8 GEMMs now uses full-range block-64 E4M3 scales and FP32 MMA accumulation. The previous FP16-accumulated path underflowed on long prefills.
+- SGLang-compatible `/metrics`, `/get_server_info`, `/get_load` and `/tokenize` endpoints, and an idle heartbeat between ranks so rank 0 stops serving when rank 1 dies.
 
-## Highlights (2× DGX Spark TP=2 Super-Build)
+## Measured results
 
-- **CUDA-Graph-Native Dual-Rail Zero-Copy `libibverbs` RDMA AllReduce:** Custom `rocep1s0f0` + `roceP2p1s0f0` RoCEv2 transport (`0.565 ms` 80-op decode AllReduce graph — `7.5×` faster than NCCL on small payloads), 2 MiB THP-aligned RDMA slabs, 2-half producer-overlapped bit-exact BF16 prefill AllReduce (`CosSim = 1.0000000`) with 256-token L2-hot consumer stripes, 4-CTA/SM zero-spill fused `AR+GR+norm+quant`, 60 s device trailer deadlines, and an idle Rank 0↔Rank 1 heartbeat that flips `/health` to `503` within `< 5 s` on silent peer loss.
-- **Full-Precision Prefill & Decode Kernel Stack (Zero Spills on GB10 CUDA 13.0):**
-  - **Full-range FP32-accumulated FP8 A8 GEMMs (`scale = max / 448`):** Replaced `kHolderFactor + f16acc` across all 5 quantizer/MMA sites (`fp8_a8`, `gr`, `gdn/prefill`, `ple`, `allreduce`), eliminating `~68×` activation underflow and Layer-39 divergence on `T >= 256` prefills with zero register spills across all 23+ kernels.
-  - **12 Fused GR / GDN-Prefill / PLE Kernels:** Fused `gr_norm_quant`, `BN256+SplitK gr_down_a8_quant`, `MUFU.TANH` `gr_up_mix_a8` with L2 cache-line discard, fused GDN prefill (`conv+gating+WY+BK64 scan+out_norm`), and vectorized PLE gather/mix (`-22` to `-25 ms/chunk`).
-  - **10× Bit-Exact BF16-MMA QSA Prefill Indexer & Pipelined Register-Q K8V8 QSA Attention:** Eliminates the `O(T × nb)` global score matrix and `327K` bitmap cliff, paired with Layer-36 preemption-safe async multi-chunk prefill (`6,367 tok/s` at `>1M` tokens — **`2.30×`** faster than SGLang).
-  - **Zero-Spill CUDA 13.0 FP16 MMA NVFP4 MoE Decode (`M <= 24`) + `TM=16 reg64` Batched MoE (`M = 25..256`):** Native PTX 8.7 Blackwell MoE kernels tuned for 48-SM GB10 (`918–935 tok/s` aggregate at `c=24`, `42–43 tok/s` per stream).
-- **Next-Gen Lossless Speculative Decoding (DFlash2 + Sequoia Tree + PromptLookup):**
-  - **TP=2 `49K + 512` Per-Sequence & Batched Prompt Supplement** in the DFlash2 draft head (`0` extra RDMA collectives), `L(B,T)`-calibrated lossless batch-adaptive `SPEC_CONF`, split verify/tail CUDA-graph pipelining, and Blackwell PDL.
-  - **Lossless CUDA-Graphed Adaptive Sequoia Speculative Tree (`QWENGINE_SPEC_TREE=auto`):** Uses adaptive top-2 branching + PromptLookup grafting on low-temp/greedy & high-confidence lookup (`+16–24%` on hard prose/reasoning, `420 tok/s` on prompt-lookup repeat, `100%` bit-exact greedy parity vs `--spec none`) and Track 6's calibrated linear `SPEC_CONF` on high-temp free generation.
-- **1M-Token Continuous Batching, Smooth Mixed-Load Scheduling & Anti-Thrash Radix Cache:**
-  - `K8V8` 64-token paged KV cache (`4,980,736` tokens / `77,824` pages) + `2,048` BF16 GDN checkpoints (`~40 GiB` `MemAvailable` per Spark).
-  - **Adaptive Mixed Prefill Chunking (`256`-tok chunks while decoding, `2048` standalone & short bursts):** Cuts mixed `128K` cold prefill + `4×256` interactive inter-token `gap_p95` from `0.374 s → 0.101 s` (`3.7×` smoother, `0` stalls `> 1 s`).
-  - **TinyLFU Scan-Resistant Radix Eviction:** Retains `8/8` (`99.62%` hit, `0.066 s` TTFT) hot multi-turn agentic sessions across `2× 128K` one-shot cold scans.
-- **Production Intelligence & Agentic Capabilities:**
-  - **Native Thinking-Safe Structured Outputs (`response_format: json_object` & `json_schema`):** Pure C++20/CUDA constrained decoding with a precomputed `248,320`-token `VocabIndex` (`48 ms` startup, `14.3 µs` p50 mask latency), dormant during `<think>...</think>` so chain-of-thought stays unlobotomized, with multi-token structural fast-forward (`26/26` schema compliance, up to `408 tok/s`, `2×` faster E2E wall time than unconstrained JSON, full continuous-batching compatibility).
-  - **Logit-Level `tool_choice` (`required` & named function), `repetition_penalty`, `thinking_budget` Soft-Landing, & Parallel Multi-Tool XML Parsing.**
-  - **Native TP=2 Recurrent-Depth Looping (`--loop`, Open-Channel v4 + LoopCD-Hidden):** Full `T=1/2/3` + per-request `loop_depth` / `--loop-xhigh-only` routing with `0.0%` overhead at `T=1` and replicated `22.8 MiB` loop weights (`0` extra RDMA collectives).
-  - **Qwen4-VL Vision 3D mRoPE** + full OpenAI `/v1/chat/completions`, `/v1/models`, `/health`, `/get_server_info`, and `sglang:*` Prometheus `/metrics`.
+All numbers come from one run of each harness on two DGX Sparks (CUDA 13.0, driver 580.178), serving [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with the [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter and the launch flags shown under [Run on two Sparks](#run-on-two-sparks).
 
----
+The baseline is SGLang at TP=2 on the same machines and checkpoints, with a BF16 KV cache, DFlash2 speculative decoding, at most 24 running requests and 2,048-token prefill chunks, measured on 2026-12-07. qwengine was measured at commit `e3e6e74` on 2026-12-08. Both columns come from the same benchmark script.
 
-## Measured Performance (2× NVIDIA DGX Spark / GB10 `sm_121a`, TP=2)
+### Single stream, 384 output tokens
 
-Measured on 2× NVIDIA DGX Spark (`sm_121a`, `aarch64`, 128 GB unified LPDDR5X each, dual-rail ConnectX-7 200 Gb/s RoCEv2, CUDA 13.0 on Driver 580.178) serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` at `--ctx 1048576 --kv k8v8 --dense fp8 --max-running 32 --prefill-chunk 2048 --checkpoint-interval 2048`:
+| Prompt, reasoning effort | SGLang decode tok/s | qwengine decode tok/s | Ratio |
+| --- | ---: | ---: | ---: |
+| JSON, off | 191.1 | 335.5 | 1.76 |
+| Code, off | 100.2 | 160.4 | 1.60 |
+| Prose, off | 65.9 | 121.6 | 1.85 |
+| JSON, high | 126.6 | 176.6 | 1.40 |
+| Code, high | 86.8 | 166.1 | 1.91 |
+| Prose, high | 70.5 | 148.2 | 2.10 |
+| Mean of the six | 106.9 | 184.7 | 1.73 |
 
-| Workload (`measured`) | SGLang TP=2 (BF16 KV + DFlash2) | **qwengine TP=2 (This Repo)** | Speedup vs SGLang |
-|---|---:|---:|---:|
-| Short `c=1` `json_off` / `code_off` | `174.8 / 140.6 tok/s` | **`335.5 / 197.4 tok/s`** | **`1.92×` / `1.40×`** |
-| Short `c=1` 6-workload mean (`off` + `high`) | `~108 tok/s` | **`189.5–196.6 tok/s`** | **`1.75–1.82×`** |
-| `c=4` aggregate (per-stream / `p95 TTFT`) | `265.1 tok/s` | **`341.0 tok/s`** (`90.7/s`, `0.091 s`) | **`1.29×`** |
-| `c=8` aggregate (per-stream / `p95 TTFT`) | `404.9 tok/s` | **`514.5 tok/s`** (`67.7/s`, `0.119 s`) | **`1.27×`** |
-| `c=16` aggregate (per-stream / `p95 TTFT`) | `565.5 tok/s` | **`700–751.6 tok/s`** (`50–52/s`, `0.196 s`) | **`1.24–1.33×`** |
-| **`c=24` aggregate (per-stream / `p95 TTFT`)** | `670.4 tok/s` | **`917.9–935.0 tok/s`** (`42–43/s`, `0.279 s`) | **`1.37–1.39×`** |
-| `32K` cold prefill / warm TTFT / warm decode | `7,372 tok/s` / `0.117 s` / `106` | **`7,482–7,612 tok/s`** / **`0.076 s`** / **`193–199 tok/s`** | **`1.02–1.03×`** pp / **`1.85×`** dec |
-| `128K` cold prefill / warm TTFT / warm decode | `7,843 tok/s` / `0.220 s` / `101` | **`8,129–8,258 tok/s`** / **`0.091 s`** / **`152–155 tok/s`** | **`1.04–1.05×`** pp / **`1.52×`** dec |
-| `256K` cold prefill (3/3 needles) / warm TTFT | — | **`6,992–7,125 tok/s`** / **`0.104 s`** (`99.98%` hit) | — |
-| **`1,026,196` (>1M) cold prefill / cold decode** | `2,766` / `62.2 tok/s` | **`6,367.4` / `129.6 tok/s`** (`3/3` needles) | **`2.30×` pp / `2.08×` dec** |
-| **`1,026,196` (>1M) warm hit / TTFT** | `99.95%` / `0.707 s` | **`99.992%`** / **`0.209 s`** (`126.4 tok/s` dec) | **`3.39×` faster TTFT** |
-| Mixed `128K` cold + `4×256` interactive `gap_p95` | — | **`0.101 s`** (`5,504 tok/s`, `0` stalls `> 1 s`) | — |
-| Native thinking-safe `json_schema` (`26/26` PASS) | — | **`214–408 tok/s`** (`2.03×` faster E2E vs unconstrained) | — |
-| Cold boot (both ranks ready) / free RAM per node | `~225 s` / `14–16 GiB` | **`9 s`** / **`~40 GiB` free** (`4.98M` KV tokens) | **`25×` faster boot** |
+### Concurrent requests
 
-### Single-GPU Performance (RTX 5090 `sm_120a` & Single DGX Spark `sm_121a`)
+Each level sends one wave of identical code prompts with reasoning off and 256 output tokens; aggregate throughput includes time to first token. An earlier SGLang sweep with a different client and settings recorded 713.6 tok/s at 16 and 798.2 tok/s at 24 concurrent code requests. qwengine has not been run through that sweep, so those numbers are not comparable with this table.
 
-Single-GPU (`--tp-size 1`) execution retains full compatibility with upstream [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) across RTX 5090 (`sm_120a`), RTX PRO 6000 (`sm_120a`), and single DGX Spark (`sm_121a`), including direct safetensors loading, DFlash2/MTP speculation, and recurrent-depth looping (`--loop`).
+| Concurrency | SGLang aggregate tok/s | qwengine aggregate tok/s | Ratio | SGLang per-stream median | qwengine per-stream median | SGLang p95 TTFT | qwengine p95 TTFT |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 125.2 | 176.5 | 1.41 | 130.3 | 185.4 | 0.083 s | 0.061 s |
+| 2 | 162.0 | 241.0 | 1.49 | 86.6 | 138.5 | 0.098 s | 0.115 s |
+| 4 | 253.7 | 341.0 | 1.34 | 71.9 | 90.7 | 0.110 s | 0.091 s |
+| 8 | 326.4 | 458.9 | 1.41 | 47.4 | 60.2 | 0.191 s | 0.187 s |
+| 16 | 388.2 | 699.7 | 1.80 | 27.6 | 49.8 | 0.338 s | 0.215 s |
+| 24 | 523.4 | 917.9 | 1.75 | 24.2 | 41.9 | 0.271 s | 0.279 s |
 
----
+### Long context
+
+| Prompt | Metric | SGLang | qwengine |
+| --- | --- | ---: | ---: |
+| 32,010 tokens | Cold prefill | 7,372 tok/s | 7,482 tok/s |
+| | Cold needle found | no | yes |
+| | Warm TTFT | 0.383 s | 0.085 s |
+| | Warm decode | 87.1 tok/s | 193.3 tok/s |
+| 127,868 tokens | Cold prefill | 7,843 tok/s | 8,129 tok/s |
+| | Warm TTFT | 0.194 s | 0.091 s |
+| | Warm decode | 101.2 tok/s | 151.6 tok/s |
+| 8 agent sessions, second turn | Prefix cache hit rate | 99.56% | 99.56% |
+| | Median TTFT | 0.161 s | 0.069 s |
+
+Further checks on the same `e3e6e74` server, without an SGLang comparison:
+
+- A 271,179-token prompt with three needles prefilled cold at 6,992 tok/s and found all three. The warm repeat hit 99.7% of the prefix cache with a TTFT of 0.292 s.
+- During a cold 138,944-token prefill (5,504 tok/s), four concurrent 256-token streams had a p95 inter-token gap of 0.101 s and no gap over 1 s.
+- All 26 structured-output cases produced schema-valid JSON (13 of 13 semantic checks passed), at 151 to 408 tok/s per case. Five invalid schemas were rejected with HTTP 400.
+- Up to six concurrent tool-call requests on a cold cache each returned exactly one correct `get_weather` call.
+
+The 1M-token and cache-churn runs below used the earlier commit `5b99340`, before the FP8 accumulation fix, and have not been repeated on `e3e6e74`.
+
+| Run on `5b99340` | Result |
+| --- | --- |
+| 1,026,196-token prompt, cold | 6,367 tok/s prefill, 129.6 tok/s decode, 3 of 3 needles found |
+| Same prompt, warm | 99.992% prefix cache hit, 0.209 s TTFT, 126.4 tok/s decode, 3 of 3 needles found |
+| 8 hot 16K sessions, then two cold 127K scans | All 8 sessions kept a 99.6% hit rate after the scans, median TTFT 0.066 s, 0 tokens evicted |
 
 ## Requirements
 
-- **Hardware:**
-  - Single-GPU: NVIDIA Blackwell (`sm_120a` RTX 5090 32 GB / RTX PRO 6000 96 GB, or single DGX Spark `sm_121a`), driver `>= 580`
-  - 2-Node TP=2: 2× NVIDIA DGX Spark (`sm_121a`, 128 GB unified RAM each) connected via direct dual-rail ConnectX-7 RoCEv2 (`libibverbs` / `rdma-core` installed, `LimitMEMLOCK=infinity`)
-- **Toolchain:** Linux `x86_64` or `aarch64`, CMake `>= 3.24`, C++20 compiler (GCC `<= 16`), CUDA Toolkit `>= 13.0` (`nvcc`)
+- Two DGX Sparks connected port to port on both ConnectX-7 rails, with `rdma-core` installed. The RDMA buffers are pinned, so the server needs `LimitMEMLOCK=infinity` under systemd or `ulimit -l unlimited` in a shell.
+- CUDA Toolkit 13.0 or newer with `nvcc` at `/usr/local/cuda/bin/nvcc` (the `spark` presets use that path), and an NVIDIA driver 580 or newer.
+- CMake 3.24 or newer and a C++20 compiler that CUDA accepts (GCC 16 or older).
 
----
-
-## Build & Test
+## Build and test
 
 ```bash
-# NVIDIA DGX Spark (GB10 sm_121a, CUDA 13.0+) — Release
+# DGX Spark, release build
 cmake --preset spark
 cmake --build --preset spark -j
 
-# NVIDIA DGX Spark — Dev build with full 13-suite CPU + GPU CTest
+# DGX Spark, with tests and benchmarks
 cmake --preset spark-dev
 cmake --build --preset spark-dev -j
 ctest --preset spark-dev --output-on-failure
 
-# RTX 5090 (sm_120a, x86_64)
+# RTX 5090 or RTX PRO 6000 (sm_120a)
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j
 ```
 
----
+Both `spark` presets build into `build/`. The CPU-only tests are `text_and_spec`, `comm_cpu`, `radix_scheduler`, `structured_output` and `spec_tree`; select them with `ctest --preset spark-dev -R '<name>'`. `structured_output` skips its full-vocabulary check unless `QWENGINE_MODEL_DIR` or `QWENGINE_TEST_TOKENIZER` points at the tokenizer. The other tests need a GPU.
 
-## Running 2× DGX Spark TP=2 Server (`qwengine-serve`)
+## Run on two Sparks
 
-Ensure `LimitMEMLOCK=infinity` (or `ulimit -l unlimited`) on both nodes so `ibv_reg_mr()` can pin the RDMA slabs. Set `QWENGINE_PLE_VRAM=0` on 128 GB DGX Sparks to leave ~40 GiB free per node for 4.98M K8V8 KV tokens + 2,048 GDN checkpoints (host `mmap` PLE adds `< 0.5 ms/chunk`).
+Rank 0 serves HTTP and hosts the rendezvous. Rank 1 connects to it and has no HTTP listener. Each rank waits up to 60 seconds for the other, so start them close together. The example addresses are the ConnectX-7 link addresses.
 
-**Node 0 (Rank 0 — HTTP API + RDMA rendezvous master, e.g. `192.168.100.10`):**
+`QWENGINE_PLE_VRAM=0` keeps the 19 GiB PLE table in host memory through `mmap`, which leaves more unified memory for KV pages.
+
+Rank 0:
+
 ```bash
-QWENGINE_PLE_VRAM=0 QWENGINE_DRAFT_VOCAB=49152 \
-./build/apps/qwengine-serve \
+QWENGINE_PLE_VRAM=0 ./build/apps/qwengine-serve \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
   --dflash-dir /path/to/Qwen4-35B-A3B-Dflash2 \
-  --ctx 1048576 \
-  --kv k8v8 \
-  --max-running 32 \
-  --prefill-chunk 2048 \
-  --checkpoint-interval 2048 \
+  --ctx 1048576 --kv k8v8 \
+  --max-running 32 --prefill-chunk 2048 --checkpoint-interval 2048 \
   --tp-size 2 --tp-rank 0 \
   --tp-master 192.168.100.10 --tp-port 29550 \
   --tp-rail-a rocep1s0f0 --tp-rail-b roceP2p1s0f0 --tp-gid 3 \
   --host 0.0.0.0 --port 8080
 ```
 
-**Node 1 (Rank 1 — worker, e.g. `192.168.100.11`):**
+Rank 1:
+
 ```bash
-QWENGINE_PLE_VRAM=0 QWENGINE_DRAFT_VOCAB=49152 \
-./build/apps/qwengine-serve \
+QWENGINE_PLE_VRAM=0 ./build/apps/qwengine-serve \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
   --dflash-dir /path/to/Qwen4-35B-A3B-Dflash2 \
-  --ctx 1048576 \
-  --kv k8v8 \
-  --max-running 32 \
-  --prefill-chunk 2048 \
-  --checkpoint-interval 2048 \
+  --ctx 1048576 --kv k8v8 \
+  --max-running 32 --prefill-chunk 2048 --checkpoint-interval 2048 \
   --tp-size 2 --tp-rank 1 \
   --tp-master 192.168.100.10 --tp-port 29550 \
   --tp-rail-a rocep1s0f0 --tp-rail-b roceP2p1s0f0 --tp-gid 3
 ```
 
-### Optional Recurrent-Depth Looping (`--loop`) on TP=2
+With these flags the server sized its KV cache to 4,980,736 tokens. `--kv-pages` and `--gdn-checkpoints` override the automatic sizing. `qwengine-serve --help` lists every flag.
 
-Pass any Open-Channel v4 `loop_adapter_mlx.{safetensors,json}` directory (such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)) to both ranks. Add `--loop-xhigh-only` to keep `off`/`low`/`high` at `T=1` (`0.0%` overhead) while automatically engaging multi-pass recurrent depth on `reasoning_effort="xhigh"` (or per-request `loop_depth` / `loop_cd_omega`).
+To add recurrent-depth looping, pass the same Open-Channel v4 adapter directory to both ranks with `--loop /path/to/adapter`, for example [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B). Add `--loop-xhigh-only` to keep ordinary requests at one pass.
 
-### Endpoints
+While idle, rank 0 pings rank 1 every 3 seconds. If rank 1 does not answer within 9 seconds, rank 0 marks itself unavailable, returns 503 on `/health` for one second and exits so a supervisor can restart the pair.
 
-- `GET /health` (flips to `503` within `< 5 s` if peer rank dies while idle)
-- `GET /v1/models`
-- `GET /metrics` (`sglang:*` Prometheus gauges/counters)
-- `GET /get_server_info`
-- `POST /tokenize`
-- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort` `off|low|high|xhigh`, `thinking_budget`, `tools` & logit-enforced `tool_choice`, `response_format` `json_object`/`json_schema`, `repetition_penalty`, Vision `image_url`, `stream_options.include_usage`)
+## Endpoints
 
----
+| Method and path | Purpose |
+| --- | --- |
+| `POST /v1/chat/completions` | OpenAI chat completions, streaming or not |
+| `GET /v1/models` | Served model ID |
+| `GET /health` | 200 when ready, 503 when the engine is unavailable |
+| `GET /metrics` | Prometheus metrics with SGLang's `sglang:*` names |
+| `GET /get_server_info`, `GET /get_model_info`, `GET /get_load` | SGLang-compatible server, model and load info |
+| `POST /tokenize` | Token IDs for a string |
 
-## Credits & License
+`/v1/chat/completions` accepts `reasoning_effort` (`off`, `low`, `high`, `xhigh`), `thinking_budget`, `tools` and `tool_choice`, `response_format`, `repetition_penalty`, `image_url` content parts and `stream_options.include_usage`.
 
-- **Upstream Engine:** [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) (Apache License 2.0) and upstream contributors (`monsterlag`, `Michael Enochian`, `patp`), derived in part from `fngine`, `ingine`, `Cinference`, and `NInfer`.
-- **NVFP4 Quantization & DFlash2 Drafter:** [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
-- **Recurrent-Depth Loop Architecture:** Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License).
-- **Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+## Credits and license
 
-Distributed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+The engine is [satellitedown/qwengine](https://github.com/satellitedown/qwengine), which is derived in part from fngine, ingine, Cinference and NInfer. [NOTICE](NOTICE) lists their sources and licenses.
+
+- Base model: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+- NVFP4 quantizations: [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and [Integral-Inference/Qwen4-35B-A3B-NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+- DFlash2 drafter: [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+- Recurrent-depth loop format and adapter: Jason Titus, [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT).
+
+Licensed under the Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

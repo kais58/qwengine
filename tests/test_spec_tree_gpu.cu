@@ -50,7 +50,7 @@ __nv_bfloat16 f2bf(float x) { return __float2bfloat16(x); }
 float bf2f(__nv_bfloat16 x) { return __bfloat162float(x); }
 
 // Builds a bushy 16-node tree that forces peak_checkpoints == 3 (complete binary tree of 15 nodes
-// plus one extra depth-4 child on node 7) so every SMEM checkpoint slot 0..2 is exercised!
+// plus one extra depth-4 child on node 7) so every SMEM checkpoint slot 0..2 is exercised.
 k::SpecTreeDesc make_bushy_16_tree(int32_t slot, int32_t pos0) {
     k::SpecTreeDesc t;
     k::spec_tree_init_root(t, 100);
@@ -105,7 +105,7 @@ void test_ple_tree_gpu() {
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
     k::SpecTreeDesc tree = make_bushy_16_tree(kSlot, 50);
-    // Put an EOS at node 3 to test EOS reset inside tree!
+    // Put an EOS at node 3 to test EOS reset inside tree.
     tree.tokens[3] = 248046;
 
     // Synthesize small FP8-E4M3 PLE table.
@@ -191,8 +191,8 @@ void test_ple_tree_gpu() {
     CUDA_CHECK(cudaDeviceSynchronize());
     auto X_tree_h = d2h<float>(X_tree_d.p, X_init_h.size());
 
-    // Compare EVERY node u against sequential ple_gather_dequant + ple_mix(commit_state=true)
-    // along root->u path!
+    // Compare every node u against sequential ple_gather_dequant + ple_mix(commit_state=true)
+    // along root->u path.
     DeviceBuffer E_seq_d(8 * 2048 * sizeof(__nv_bfloat16));
     DeviceBuffer X_seq_d(8 * 8192 * sizeof(float));
     DeviceBuffer K_seq_d(8 * 8192 * sizeof(__nv_bfloat16));
@@ -350,8 +350,8 @@ void test_gdn_tree_gpu() {
     auto conv_tree_h = d2h<__nv_bfloat16>(conv_out_tree_d.p, std::size_t(kM) * c_ch);
     auto core_tree_h = d2h<__nv_bfloat16>(core_tree_d.p, std::size_t(kM) * v_dim);
 
-    // Compare EVERY node u against sequential T=1 gdn_conv_decode + gdn_recurrent_decode along
-    // root->u using slot 0 as scratch!
+    // Compare every node u against sequential T=1 gdn_conv_decode + gdn_recurrent_decode along
+    // root->u using slot 0 as scratch.
     k::GdnStepControl ctrl_h{0, 0, 1, 0};
     DeviceBuffer ctrl_d(sizeof(ctrl_h));
     CUDA_CHECK(cudaMemcpy(ctrl_d.p, &ctrl_h, sizeof(ctrl_h), cudaMemcpyHostToDevice));
@@ -447,7 +447,7 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
     std::mt19937 rng(303 + p0 + static_cast<int>(fmt) * 1000);
     std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
 
-    // Non-identity shuffled physical block table to verify paged addressing too!
+    // Non-identity shuffled physical block table to verify paged addressing too.
     std::vector<int32_t> bt_h(num_pages);
     for (int i = 0; i < num_pages; ++i) bt_h[i] = num_pages - 1 - i;
     DeviceBuffer bt_d(bt_h.size() * sizeof(int32_t));
@@ -517,7 +517,7 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
     auto ring_snap = d2h<__nv_bfloat16>(idx_ring_d.p, 16 * 128);
     auto blk_snap  = d2h<__nv_bfloat16>(idx_blk_d.p, std::size_t(max_blocks) * 128);
 
-    // Run 16-node bushy tree QSA!
+    // Run 16-node bushy tree QSA.
     k::SpecTreeDesc tree = make_bushy_16_tree(kSlot, p0);
     std::vector<int32_t> tree_pos_h(kM);
     for (int u = 0; u < kM; ++u) tree_pos_h[u] = p0 + tree.depth[u];
@@ -582,12 +582,12 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
     auto tsel_h = d2h<int32_t>(tsel_d.p, std::size_t(kM) * 512);
     auto tcnt_h = d2h<int32_t>(tcnt_d.p, kM);
 
-    // Verify kv_buf, idx_ring_d, idx_blk_d were NOT mutated before commit!
+    // Verify kv_buf, idx_ring_d, idx_blk_d were not mutated before commit.
     auto ring_after = d2h<__nv_bfloat16>(idx_ring_d.p, 16 * 128);
     require(std::memcmp(ring_after.data(), ring_snap.data(), ring_snap.size() * sizeof(__nv_bfloat16)) == 0,
             label + ": tree mutated indexer ring before commit");
 
-    // Compare every node u against sequential linear execution along root->u!
+    // Compare every node u against sequential linear execution along root->u.
     DeviceBuffer pqkv1_d(8 * kQkvCols * sizeof(__nv_bfloat16));
     DeviceBuffer pidx1_d(8 * 640 * sizeof(__nv_bfloat16));
     DeviceBuffer ppos1_d(8 * sizeof(int32_t));
@@ -598,7 +598,7 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
     DeviceBuffer pcnt1_d(8 * sizeof(int32_t));
     DeviceBuffer pout1_d(8 * kQHeads * kHeadDim * sizeof(__nv_bfloat16));
 
-    // Also capture next-token reference after committing path root->1->3->7->15!
+    // Also capture next-token reference after committing path root->1->3->7->15.
     std::vector<__nv_bfloat16> next_qkv_h(kQkvCols), next_idx_h(640);
     for (auto& x : next_qkv_h) x = f2bf(dist(rng));
     for (auto& x : next_idx_h) x = f2bf(dist(rng));
@@ -677,7 +677,7 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
                                        " at node " + std::to_string(u));
 
         if (u == 15) {
-            // Run 1 more token at p0 + 5 on top of reference committed state!
+            // Run 1 more token at p0 + 5 on top of reference committed state.
             const std::vector<int32_t> npos{p0 + 5};
             h2d(pqkv1_d.p, next_qkv_h);
             h2d(pidx1_d.p, next_idx_h);
@@ -716,7 +716,7 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
         }
     }
 
-    // Now test qsa_tree_commit on clean pre-tree state and verify next token at p0+5 matches BIT-EXACT!
+    // Now test qsa_tree_commit on clean pre-tree state and verify next token at p0+5 matches bit-exact.
     h2d(kv_buf.p, kv_snap);
     h2d(idx_ring_d.p, ring_snap);
     h2d(idx_blk_d.p, blk_snap);
@@ -800,7 +800,7 @@ void test_head_topk_tree_gpu() {
     std::uniform_real_distribution<float> dist(-2.0f, 5.0f);
 
     k::SpecTreeDesc tree = make_bushy_16_tree(0, 10);
-    // Repeat token 121 on path 0->1->3->7->15 so frequency_penalty sees count 2 along that path!
+    // Repeat token 121 on path 0->1->3->7->15 so frequency_penalty sees count 2 along that path.
     tree.tokens[1]  = 121;
     tree.tokens[7]  = 121;
     tree.tokens[15] = 121;
@@ -809,7 +809,7 @@ void test_head_topk_tree_gpu() {
 
     std::vector<float> logits_h(std::size_t(kM) * kVLocal);
     for (auto& x : logits_h) x = dist(rng);
-    // Put high logits on ancestor tokens so penalty actually shifts the Top-20 ranking!
+    // Put high logits on ancestor tokens so penalty actually shifts the Top-20 ranking.
     for (int u = 0; u < kM; ++u) {
         logits_h[std::size_t(u) * kVLocal + (121 - kVOff)] = 6.5f;
         logits_h[std::size_t(u) * kVLocal + (100 - kVOff)] = 6.2f;
@@ -838,7 +838,7 @@ void test_head_topk_tree_gpu() {
     CUDA_CHECK(cudaDeviceSynchronize());
     auto got = d2h<k::LocalTopKEntry>(out_d.p, std::size_t(kM) * kK);
 
-    // CPU exact reference per node u!
+    // CPU exact reference per node u.
     for (int u = 0; u < kM; ++u) {
         std::vector<std::pair<float, int32_t>> ref;
         ref.reserve(kVLocal);
@@ -951,7 +951,7 @@ void test_dflash_select_and_verify_gpu() {
                     "expected_gain not monotone");
         }
 
-        // Now test step_tree_verify_accept in greedy mode walking child-1 at depth 1 (runner-up!).
+        // Now test step_tree_verify_accept in greedy mode walking child-1 at depth 1 (runner-up).
         if (mode == 0 && tr.num_children[0] >= 2) {
             const int ch1 = tr.children[0][1];
             model::TreeStepInDev tin{};
@@ -963,7 +963,7 @@ void test_dflash_select_and_verify_gpu() {
             tin.cfg            = cfg;
 
             // Craft local_topk so root's argmax is child 1 (`tr.tokens[ch1]`), and ch1's argmax
-            // is bonus token 9999!
+            // is bonus token 9999.
             std::vector<k::LocalTopKEntry> ltopk(16 * 20, k::LocalTopKEntry{-100.0f, -1});
             for (int u = 0; u < 16; ++u) {
                 ltopk[u * 20 + 0] = k::LocalTopKEntry{10.0f, 9999};
@@ -990,7 +990,7 @@ void test_dflash_select_and_verify_gpu() {
             require(out.commit.path[0] == 0 && out.commit.path[1] == ch1,
                     "step_tree_verify_accept wrong commit path");
 
-            // Also verify step_gather_dflash_taps copies row 0 and row ch1!
+            // Also verify step_gather_dflash_taps copies row 0 and row ch1.
             constexpr std::size_t kTapCols = k::kDflashNumTaps * k::kDflashHidden;
             std::vector<__nv_bfloat16> src_taps(16 * kTapCols);
             for (int r = 0; r < 16; ++r) {

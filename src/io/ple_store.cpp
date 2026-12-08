@@ -453,7 +453,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             ++job_gen_;
         }
         pool_cv_.notify_all();
-        // Calling thread executes slice 0 concurrently with worker pool!
+        // Calling thread executes slice 0 concurrently with worker pool.
         const int t_end0 = static_cast<int>(std::size_t(T) / total_threads);
         if (t_end0 > 0) {
             gather_tokens_slice(tokens, 0, t_end0, history, staging);

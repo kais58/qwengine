@@ -206,7 +206,7 @@ public:
     void batched_step(const BatchStepIo& bio, cudaStream_t s);
 
     // Packed multi-request short prefill across K text-only sequences (M_total = sum(T_k)).
-    // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs.
+    // Runs one embed + one set of dense/MoE GEMMs + one set of TP=2 AllReduces across all K seqs.
     void packed_prefill(const PackedPrefillIo& pio, cudaStream_t s);
 
     // Packed DFlash2 context KV materialization across K variable-length sequences in pio.

@@ -898,7 +898,7 @@ private:
                 if (items.get<bool>()) {
                     item_id = kNodeAnyJson;
                 } else {
-                    // items: false -> no items beyond prefixItems!
+                    // items: false -> no items beyond prefixItems.
                     std::uint32_t prefix_count = 0;
                     if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
                         prefix_count = static_cast<std::uint32_t>(schema.at("prefixItems").size());
@@ -1087,7 +1087,7 @@ bool thread_can_accept_eos(const Thread& th, const CompiledSchema& schema) noexc
 // closing '}' or additionalProperties are allowed at ObjectStart / ObjectAfterComma / ObjectAfterValue.
 struct ObjectChoices {
     std::uint32_t first_req      = 0;
-    std::uint32_t max_pick       = 0;  // exclusive! eligible declared props are [prop_idx, max_pick)
+    std::uint32_t max_pick       = 0;  // exclusive; eligible declared props are [prop_idx, max_pick)
     bool can_close               = false;
     bool can_take_additional     = false;
     bool can_emit_any_prop       = false;
@@ -1311,7 +1311,7 @@ void step_literal_byte(const Thread& th, unsigned char b, const CompiledSchema& 
     const std::uint32_t lo  = f.prop_idx;
     const std::uint32_t hi  = f.hi_idx;
 
-    // 1. Check if the shortest literal in [lo, hi) already completed at `pos`: can pop and re-dispatch!
+    // 1. Check if the shortest literal in [lo, hi) already completed at `pos`: can pop and re-dispatch.
     if (lo < hi && lits[lo].size() == pos) {
         Thread nt = th;
         nt.stack.pop_back();
@@ -1610,7 +1610,7 @@ void step_byte_thread(const Thread& th, unsigned char b, const CompiledSchema& s
 
     switch (f.kind) {
     case Frame::Kind::RootDone:
-        // Allow trailing JSON whitespace ONLY within the same closing token (before advance_token
+        // Allow trailing JSON whitespace only within the same closing token (before advance_token
         // sets f.flag = true); after that, only EOS is allowed.
         if (!f.flag && is_json_ws(b) && f.ws_count < kMaxWsBytes) {
             Thread nt = th;
@@ -1963,8 +1963,8 @@ VocabIndex::build(std::shared_ptr<const Tokenizer> tokenizer,
         }
 
         // 3. String body & escape & partial UTF-8 classification.
-        // Note: simulate_string_from rejects unescaped control chars (< 0x20) BEFORE '"',
-        // while properly allowing post-quote JSON whitespace like '",\n  "' as CloseSuffix!
+        // Note: simulate_string_from rejects unescaped control chars (< 0x20) before '"',
+        // while properly allowing post-quote JSON whitespace like '",\n  "' as CloseSuffix.
         const auto b0 = static_cast<unsigned char>(b[0]);
         if (b0 >= 0x80 && b0 <= 0xBF) {
             // Starts with UTF-8 continuation byte: valid iff no control char appears before '"'.
@@ -2327,7 +2327,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         return count_mask_bits(mask_out, mask_words);
     }
 
-    // Fast path: all threads already finished at RootDone -> ONLY EOS tokens are allowed!
+    // Fast path: all threads already finished at RootDone -> only EOS tokens are allowed.
     if (is_root_done()) {
         for (TokenId eos : vocab_->eos_token_ids()) {
             if (eos >= 0 && static_cast<std::size_t>(eos) < vocab_->vocab_size()) {
@@ -2546,7 +2546,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
                 break;
             }
 
-            // Bulk-enable stay-in-string tokens in ~1.5 us via precomputed 31 KiB bitsets!
+            // Bulk-enable stay-in-string tokens in ~1.5 us via precomputed 31 KiB bitsets.
             if (rem_cp >= vocab_->max_stay_cp()) {
                 if (can_close_now && !has_key_collision_guard) {
                     or_masks(mask_out, vocab_->mask_string_stay_and_close().data(), mw);
@@ -2589,7 +2589,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
                 }
             }
 
-            // StayNormal + EndEscape + EndUtf8 are already folded into mask_string_stay_* above!
+            // StayNormal + EndEscape + EndUtf8 are already folded into mask_string_stay_* above.
             need_str_close_sfx = true;
             break;
         }

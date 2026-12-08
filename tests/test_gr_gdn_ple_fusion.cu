@@ -1,4 +1,4 @@
-// GPU + CPU correctness tests and micro-benchmark for V3 Track 8 prefill kernel fusions:
+// GPU + CPU correctness tests and micro-benchmark for the fused GR/GDN/PLE prefill kernels:
 //   1. GR: gr_norm_quant, gr_down_a8_quant (BN256+SplitK & BN64), gr_up_mix_a8, gr_read_a8_prequantized
 //   2. GDN: gdn_prefill_fused (conv + gating + L2-norm + WY + BK=64 scan + cluster out_norm + A8 quant)
 //   3. PLE: ple_dequant / ple_gather_dequant (+ A8 quant), ple_mix (vectorized + discard), ple_mix_gr_norm
@@ -320,7 +320,7 @@ void test_a8_vs_a16_precision_regression() {
 
     // 1. fp8_a8 (N=2048, K=2048 StoreBf16) vs A16 BF16/FP32 reference at T=525.
     //    Includes block-64 channel outliers + small channels (where Holder L1 scaling inflated
-    //    scales by 3.35x-68x and caused ~2.5-5% relL2) AND a full-scale product guard that would
+    //    scales by 3.35x-68x and caused ~2.5-5% relL2) and a full-scale product guard that would
     //    overflow FP16 accumulation (>65504) if f16acc were ever reintroduced.
     {
         constexpr int32_t N = dims::kHidden;
@@ -597,7 +597,7 @@ void test_gdn_prefill_fused_case(int32_t T, int32_t tp_size, bool cold_start, bo
         std::exit(1);
     }
 
-    // Also test quant-only output -> linear_fp8(w.out, A8Prequantized) vs unfused A8!
+    // Also test quant-only output -> linear_fp8(w.out, A8Prequantized) vs unfused A8.
     if (test_quant && (T % 64) == 0) {
         if (!cold_start) {
             d_cs_fus.copy_from_host(h_cs_init.data(), d_cs_fus.bytes);
@@ -936,7 +936,7 @@ void run_benchmarks() {
                          static_cast<__nv_bfloat16*>(d_mix.p), nullptr, false);
         });
 
-        // Full chain (warm L2 Xn + Xn_q, testing L2 discard impact realistically!)
+        // Full chain (warm L2 Xn + Xn_q, testing L2 discard impact realistically)
         const double t_chain_base = bench_us([&] {
             gr_norm_quant(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_hc.p),
                           static_cast<const __nv_bfloat16*>(d_inj_w.p),
@@ -1267,7 +1267,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
     }
 
-    std::cout << "Running V3 Track 8 GR/GDN/PLE fusion tests...\n";
+    std::cout << "Running GR/GDN/PLE fusion tests...\n";
     test_fast_divmod_cpu();
 
     test_gr_norm_quant_case(301, true);
@@ -1294,7 +1294,7 @@ int main(int argc, char** argv) {
     test_ple_fusions(256);
     test_ple_fusions(2048);
 
-    std::cout << "ALL V3 TRACK 8 FUSION TESTS PASSED.\n";
+    std::cout << "All GR/GDN/PLE fusion tests passed.\n";
 
     if (do_bench) run_benchmarks();
     return 0;

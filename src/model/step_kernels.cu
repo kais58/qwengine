@@ -1615,7 +1615,7 @@ __global__ void scatter_slot_tree_dists_kernel(
   }
   __syncthreads();
 
-  // 2. Mirror child-0 spine into slot_linear_dists_pool[slot * 8 + d] for seamless B=1 -> B>1.
+  // 2. Mirror child-0 spine into slot_linear_dists_pool[slot * 8 + d] for B=1 -> B>1.
   if (tid == 0 && slot_linear_dists_pool != nullptr) {
     auto* ldst = slot_linear_dists_pool + static_cast<std::size_t>(slot) * kStepMaxTokens;
     if (!en || tmp_tree_dists == nullptr || next_tree_dev == nullptr) {

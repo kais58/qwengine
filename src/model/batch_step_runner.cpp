@@ -266,7 +266,7 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
     // Dynamic lossless speculative tree verification (QWENGINE_SPEC_TREE=0|auto|1):
     // Default `auto` on TP>1 + DFlash2: uses Adaptive Sequoia Tree (M in [3..8]) on greedy/low-temp
     // decoding (temp <= 0.35) and high-confidence PromptLookup matches (when B=1 and no conflicting
-    // constraints), while retaining Track 6's SPEC_CONF linear/batch path otherwise.
+    // constraints), while keeping the calibrated SPEC_CONF linear/batch path otherwise.
     if (rt_.has_dflash()) {
         if (rt_.options().tp_size > 1) {
             spec_tree_mode_ = k::SpecTreeMode::Auto;
@@ -1200,7 +1200,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
         slot_counts_dirty_[std::size_t(slot)] = true;
     }
 
-    // Obtain current SpecTreeDesc (upgrade linear drafts seamlessly if coming from B>1 batch).
+    // Obtain current SpecTreeDesc (upgrade linear drafts if coming from B>1 batch).
     k::SpecTreeDesc tree;
     const bool greedy = !(e.sampling.temperature > 0.0f);
     if (slot_has_tree_[std::size_t(slot)] && !spec_tree_force_linear_) {
@@ -1658,7 +1658,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
     const BatchSpecRule* rule = spec_rule_for(B_bucket);
 
     // Strictly causal per-slot source choice (PromptLookup vs DFlash2):
-    // uses ONLY committed-history lookup_prob and draw-independent slot_draft_expected_.
+    // uses only committed-history lookup_prob and draw-independent slot_draft_expected_.
     std::array<uint8_t, kMaxBatchSeqs> slot_use_lookup{};
     int32_t max_kd_batch     = 0;
     int32_t max_forced_batch = 0;
@@ -1826,7 +1826,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
         primary_T        = kd + 1;
     }
 
-    // Coalesce all entries whose context window fits `primary_T` into ONE forward pass so mixed
+    // Coalesce all entries whose context window fits `primary_T` into one forward pass so mixed
     // tail/checkpoint spec_widths never trigger multiple 40-layer forward passes per step.
     std::vector<const BatchDecodeEntry*> g_main, g_fallback;
     std::vector<uint8_t> lk_main, lk_fallback;
@@ -1866,7 +1866,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     }
 
     const auto t_step_begin = std::chrono::steady_clock::now();
-    // Harvest any deferred tail (next_drafts, draft_conf, draft_conf_expected) before selecting T!
+    // Harvest any deferred tail (next_drafts, draft_conf, draft_conf_expected) before selecting T.
     finish_pending_tail();
 
     std::vector<BatchDecodeOutput> outputs(entries.size());

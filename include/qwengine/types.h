@@ -243,7 +243,7 @@ struct ResolvedLoopParameters {
         return ResolvedLoopParameters{depth, omega, ref};
     }
 
-    // 0 for non-looped (depth <= 1) so Radix prefix cache keys stay identical to V2; unique
+    // 0 for non-looped (depth <= 1) so Radix prefix cache keys stay identical to non-looped builds; unique
     // non-zero bijection for every distinct (depth, cd_omega, cd_ref_first) execution mode.
     [[nodiscard]] std::uint64_t cache_key() const noexcept {
         const ResolvedLoopParameters n = normalized();

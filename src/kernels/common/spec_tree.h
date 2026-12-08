@@ -5,7 +5,7 @@
 //
 // Theorem (3-checkpoint sufficiency): Under max-checkpoint-child-last DFS, the minimum number of
 // nodes in a tree requiring k simultaneous checkpoints satisfies f(0) = 1, f(k) >= 1 + 2*f(k-1),
-// giving f(1) = 3, f(2) = 7, f(3) = 15, f(4) = 31. Therefore EVERY tree with <= 30 nodes
+// giving f(1) = 3, f(2) = 7, f(3) = 15, f(4) = 31. Therefore every tree with <= 30 nodes
 // (including every M <= 16 or M <= 24 tree) is guaranteed to execute with <= 3 GDN state
 // checkpoints in SMEM while reading GDN recurrent state from DRAM only once.
 
@@ -377,7 +377,7 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
         cur = found;
         ++matched;
     }
-    if (matched >= k) return;  // entire lookup chain already in tree!
+    if (matched >= k) return;  // entire lookup chain already in tree.
     if (tree.num_children[cur] >= kSpecTreeMaxChildren) return;
 
     // Protect cur and all its ancestors (plus node 0's primary child-0 if cur == 0).
@@ -404,8 +404,8 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
         int victim = -1;
         for (int u = tree.num_nodes - 1; u >= 1; --u) {
             if (!alive[u] || protected_node[u]) continue;
-            // Must be a leaf among alive nodes AND the last alive child of its parent
-            // (preserves exact sequential without-replacement SpecInfer distribution!).
+            // Must be a leaf among alive nodes and the last alive child of its parent
+            // (preserves exact sequential without-replacement SpecInfer distribution).
             bool has_alive_child = false;
             for (int i = 0; i < tree.num_children[u]; ++i) {
                 if (alive[tree.children[u][i]]) {

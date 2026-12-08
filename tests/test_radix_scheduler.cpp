@@ -176,7 +176,7 @@ void test_allocators_and_vision_keys() {
     tips.validate_invariants();
 
     // Vision-span PageKey disambiguation: identical 64 sentinel tokens with different image hashes
-    // MUST NOT collide in RadixTree.
+    // must not collide in RadixTree.
     KvBlockAllocator vkv(64);
     GdnCheckpointPool vgdn(16);
     RadixTree vtree(vkv, vgdn);
@@ -236,10 +236,10 @@ void test_1_eight_alternating_agent_sessions() {
 
     // Subtest 1A: 8 completely independent sessions (16K..32K distinct contexts, zero shared prefix)
     // seeded on Turn 0, then 4 alternating multi-turn exchanges (S0..S7 x 4 = 32 turns) with
-    // diverging tails. Assert aggregate follow-up cache hit rate > 95% and ZERO thrashing!
+    // diverging tails. Assert aggregate follow-up cache hit rate > 95% and zero thrashing.
     std::vector<std::vector<TokenId>> sessions(8);
     for (std::size_t s = 0; s < 8; ++s) {
-        // 16K, 18K, 20K, 22K, 24K, 26K, 28K, 30K tokens (non-aligned tails too!)
+        // 16K, 18K, 20K, 22K, 24K, 26K, 28K, 30K tokens (non-aligned tails too)
         const std::size_t base_len = 16384 + s * 2048 + 37;
         sessions[s] = make_tokens(static_cast<std::uint32_t>(100 + s), base_len);
 
@@ -291,7 +291,7 @@ void test_1_eight_alternating_agent_sessions() {
     sched.validate_invariants();
 
     // Subtest 1B: 8 sessions sharing a 16K system prompt + diverging 2K..16K tails over 4
-    // alternating turns, including cold start in aggregate hit rate -> STILL > 95%!
+    // alternating turns, including cold start in aggregate hit rate -> still > 95%.
     KvBlockAllocator kv2(kKvPages);
     ActiveSlotPool active2(32);
     GdnCheckpointPool gdn2(kGdnSlots);
@@ -349,7 +349,7 @@ void test_2_branching_probe() {
     Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
     // Seed with 12,840 tokens (200 * 64 + 40). Scheduler must split the tail at 12,800 so a
-    // prompt-end aligned GDN checkpoint exists at 12,800!
+    // prompt-end aligned GDN checkpoint exists at 12,800.
     const auto seed_prompt = make_tokens(4242, 12840);
     {
         RequestSpec seed;
@@ -377,8 +377,8 @@ void test_2_branching_probe() {
     require(hit_rate > 0.99,
             "expected branching hit rate > 99%, got " + std::to_string(hit_rate));
 
-    // 2nd branching call: diverges 30 tokens BEFORE aligned_prompt_end (replacing final 70 tokens)
-    // -> must hit the prompt-end -64 checkpoint at 12800 - 64 = 12736 (99.19%) on try #1!
+    // 2nd branching call: diverges 30 tokens before aligned_prompt_end (replacing final 70 tokens)
+    // -> must hit the prompt-end -64 checkpoint at 12800 - 64 = 12736 (99.19%) on try #1.
     auto branch2_prompt = seed_prompt;
     auto branch2_tail = make_tokens(88888, 70);
     std::copy(branch2_tail.begin(), branch2_tail.end(), branch2_prompt.begin() + 12770);
@@ -458,7 +458,7 @@ void test_3_mid_prompt_divergence() {
     const auto [h50_1024, h90_1024] = run_for_interval(1024);
     const auto [h50_2048, h90_2048] = run_for_interval(2048);
 
-    // Also test mid-edge split while the original branch is STILL actively locked!
+    // Also test mid-edge split while the original branch is still actively locked.
     {
         KvBlockAllocator kv(128);
         GdnCheckpointPool gdn(16);
@@ -478,7 +478,7 @@ void test_3_mid_prompt_divergence() {
                 "match_a locked");
 
         // Insert branch B diverging after page 2 (128 tokens) -> triggers mid-edge split while
-        // node_a is locked!
+        // node_a is locked.
         auto toks_b = toks_a;
         auto diff = make_tokens(222, 128);
         std::copy(diff.begin(), diff.end(), toks_b.begin() + 128);
@@ -490,14 +490,14 @@ void test_3_mid_prompt_divergence() {
         kv.decref_many(pages_b);
 
         require(node_b != node_a, "split created distinct branch");
-        tree.validate_invariants();  // Verifies split inherited lock_ref == 1!
+        tree.validate_invariants();  // Verifies split inherited lock_ref == 1.
 
-        // Unlock node_a cleanly -> all locks must return to 0!
+        // Unlock node_a cleanly -> all locks must return to 0.
         tree.unlock_path(match_a.locked_node_id);
         require(tree.all_locks_released(), "all locks released after split + unlock");
         tree.validate_invariants();
 
-        // Both branch A and branch B must still match 256 tokens with their original checkpoints!
+        // Both branch A and branch B must still match 256 tokens with their original checkpoints.
         auto m_a2 = tree.match_prefix(toks_a);
         require(m_a2.matched_tokens == 256 && m_a2.gdn_ckpt_slot == ckpt_a,
                 "branch A intact after split");
@@ -520,7 +520,7 @@ void test_3_mid_prompt_divergence() {
 // ---- Test 4: state_cost eviction (deep 32K tips vs cheap interior checkpoints + locked nodes) ----
 void test_4_state_cost_eviction() {
     // 2 sessions * 32 chunks (32,768 tokens each at 1024 interval) = 64 checkpoints total.
-    // Set GDN checkpoint pool capacity to EXACTLY 64 so pool is 100% full!
+    // Set GDN checkpoint pool capacity to exactly 64 so pool is 100% full.
     constexpr std::size_t kChunksPerSession = 32;  // 32 * 1024 = 32,768 tokens
     constexpr std::size_t kSessions = 2;
     constexpr std::size_t kTotalCkpts = kSessions * kChunksPerSession;  // 64
@@ -558,29 +558,29 @@ void test_4_state_cost_eviction() {
     require(gdn.free_slots() == 0 && gdn.used_slots() == kTotalCkpts, "GDN pool 100% full");
     const std::size_t kv_used_before = kv.used_pages();
 
-    // Lock session 0's oldest interior node (depth 1024) so eviction MUST NOT touch it!
+    // Lock session 0's oldest interior node (depth 1024) so eviction must not touch it.
     const RadixNodeId locked_interior = interior_nodes[0][0];
     tree.lock_path(locked_interior);
 
-    // Evict 20 GDN checkpoints: MUST drop cheap interior checkpoints first, keep BOTH deep 32K
-    // tips intact, keep ALL interior KV pages intact, and NEVER evict the locked node!
+    // Evict 20 GDN checkpoints: must drop cheap interior checkpoints first, keep both deep 32K
+    // tips intact, keep all interior KV pages intact, and never evict the locked node.
     const std::size_t freed = tree.evict_gdn_checkpoints(20);
     require(freed == 20 && gdn.free_slots() == 20, "evicted exactly 20 GDN slots");
     require(tree.find_node(locked_interior) != nullptr &&
                 tree.find_node(locked_interior)->has_checkpoint(),
             "locked interior checkpoint must NEVER be evicted");
 
-    // Both deep 32K tips MUST survive and remain 100% matchable at full 32,768 depth!
+    // Both deep 32K tips must survive and remain 100% matchable at full 32,768 depth.
     for (std::size_t s = 0; s < kSessions; ++s) {
         const RadixNode* tip = tree.find_node(tip_nodes[s]);
         require(tip != nullptr && tip->has_checkpoint() && tip->depth_tokens == 32768,
                 "deep 32K tip must survive interior eviction");
     }
-    // Interior checkpoint eviction MUST keep KV pages intact so 32K descendants remain reachable!
+    // Interior checkpoint eviction must keep KV pages intact so 32K descendants remain reachable.
     require(kv.used_pages() == kv_used_before,
             "interior GDN eviction must preserve KV pages for descendants");
 
-    // Verify both 32K sessions still match 100% (32,768 tokens) after interior eviction!
+    // Verify both 32K sessions still match 100% (32,768 tokens) after interior eviction.
     for (std::size_t s = 0; s < kSessions; ++s) {
         auto m = tree.match_prefix(sess_tokens[s]);
         require(m.matched_tokens == 32768 && m.matched_kv_pages.size() == 512,
@@ -588,8 +588,8 @@ void test_4_state_cost_eviction() {
         tree.unlock_path(m.locked_node_id);
     }
 
-    // Unlock the locked interior node, then evict ALL checkpoints -> leaf checkpoint eviction must
-    // cascade-evict unshared KV pages and unlocked checkpointless ancestor chains!
+    // Unlock the locked interior node, then evict all checkpoints -> leaf checkpoint eviction must
+    // cascade-evict unshared KV pages and unlocked checkpointless ancestor chains.
     tree.unlock_path(locked_interior);
     tree.evict_gdn_checkpoints(kTotalCkpts);
     require(gdn.used_slots() == 0, "all GDN slots evicted");
@@ -685,7 +685,7 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
     require(sched.decoding_count() == 6 && sched.prefilling_count() == 0,
             "all 6 decode streams active");
 
-    // Now submit a 128K (131,072-token) cold prompt!
+    // Now submit a 128K (131,072-token) cold prompt.
     RequestSpec cold128k;
     cold128k.prompt_tokens = make_tokens(128000, 131072);
     cold128k.max_new_tokens = 16;
@@ -758,8 +758,8 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
     }
 
     // Verify Short-Prompt Fast Admission (<= 256 tokens): while 7 decode streams are active,
-    // submit 6 short 64-token prompts -> ALL 6 must pack into ONE PrefillBatch immediately before
-    // any decode step!
+    // submit 6 short 64-token prompts -> all 6 must pack into one PrefillBatch immediately before
+    // any decode step.
     for (int i = 0; i < 6; ++i) {
         RequestSpec r;
         r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(900 + i), 64);
@@ -781,7 +781,7 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
     require(sched.decoding_count() == 13,
             "all 6 short prompts joined decode batch immediately in 1 step (total 13)");
 
-    // Verify adaptive speculative width drop at high_batch_threshold (12) on the very next decode!
+    // Verify adaptive speculative width drop at high_batch_threshold (12) on the very next decode.
     bool observed_high_batch_width = false;
     {
         StepPlan plan = sched.next_step();
@@ -816,7 +816,7 @@ void test_5_mixed_128k_prefill_and_6_decodes() {
 
 // ---- Test 6: Cancellation (waiting / prefill / decode) & Preemption leak check ----
 void test_6_cancellation_and_preemption_leak_check() {
-    // Part A: Cancellation mid-waiting, mid-prefill (preserving committed chunks!), mid-decode.
+    // Part A: Cancellation mid-waiting, mid-prefill (preserving committed chunks), mid-decode.
     {
         KvBlockAllocator kv(512);
         ActiveSlotPool active(8);
@@ -831,42 +831,42 @@ void test_6_cancellation_and_preemption_leak_check() {
         cfg.short_prefill_threshold = 0;  // Strict FIFO order for mid-prefill R1 cancellation test.
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
-        // R1: 4096-tok prompt (will cancel mid-prefill after 2 chunks = 2048 committed tokens!).
+        // R1: 4096-tok prompt (will cancel mid-prefill after 2 chunks = 2048 committed tokens).
         const auto p1 = make_tokens(601, 4096);
         RequestSpec spec1;
         spec1.prompt_tokens = p1;
         spec1.max_new_tokens = 32;
         const std::uint64_t r1 = sched.submit_request(std::move(spec1));
-        // R2: 128-tok prompt (will enter decode, then cancel mid-decode!).
+        // R2: 128-tok prompt (will enter decode, then cancel mid-decode).
         const auto p2 = make_tokens(602, 128);
         RequestSpec spec2;
         spec2.prompt_tokens = p2;
         spec2.max_new_tokens = 64;
         const std::uint64_t r2 = sched.submit_request(std::move(spec2));
-        // R3: waiting (max_running = 2, will cancel while still waiting!).
+        // R3: waiting (max_running = 2, will cancel while still waiting).
         const auto p3 = make_tokens(603, 128);
         RequestSpec spec3;
         spec3.prompt_tokens = p3;
         spec3.max_new_tokens = 32;
         const std::uint64_t r3 = sched.submit_request(std::move(spec3));
 
-        // Step 1: admits R1 & R2; R3 stays waiting. Cancel R3 immediately while waiting!
+        // Step 1: admits R1 & R2; R3 stays waiting. Cancel R3 immediately while waiting.
         StepPlan s1 = sched.next_step();  // R1 chunk 0 [0..1024)
         require(sched.waiting_count() == 1, "R3 waiting");
         require(sched.cancel_request(r3), "cancel waiting R3");
         require(sched.waiting_count() == 0, "R3 immediately removed from waiting_");
         sched.finish_prefill_chunk(PrefillChunkResult{s1.prefill.request_id, std::nullopt});
 
-        // Step 2: R1 chunk 1 [1024..2048) -> cancel R1 while in-flight!
+        // Step 2: R1 chunk 1 [1024..2048) -> cancel R1 while in-flight.
         StepPlan s2 = sched.next_step();
         require(s2.kind == StepPlan::Kind::PrefillChunk && s2.prefill.request_id == r1,
                 "R1 chunk 1");
         require(sched.cancel_request(r1), "cancel R1 mid-prefill");
-        // Finish in-flight chunk -> should commit [1024..2048) AND reap R1 immediately!
+        // Finish in-flight chunk -> should commit [1024..2048) and reap R1 immediately.
         sched.finish_prefill_chunk(PrefillChunkResult{r1, std::nullopt});
         require(sched.running_count() == 1, "R1 reaped after in-flight chunk finished");
 
-        // Verify R1's committed 2048 tokens survived in RadixTree and are reusable!
+        // Verify R1's committed 2048 tokens survived in RadixTree and are reusable.
         auto probe_r1 = tree.match_prefix(p1);
         require(probe_r1.matched_tokens == 2048,
                 "R1's 2048 completed prefill tokens must remain cached after cancel");
@@ -883,7 +883,7 @@ void test_6_cancellation_and_preemption_leak_check() {
                 r2, r2_finished_prefill ? std::optional<TokenId>(42) : std::nullopt});
         }
 
-        // Step 4: R2 runs 1 decode step, then cancel R2 between steps!
+        // Step 4: R2 runs 1 decode step, then cancel R2 between steps.
         StepPlan s4 = sched.next_step();
         require(s4.kind == StepPlan::Kind::DecodeBatch, "R2 decode");
         std::vector<DecodeStepResult> dr4{DecodeStepResult{r2, {43, 44}, false}};
@@ -898,7 +898,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         require(kv.used_pages() + kv.free_pages() == kv.capacity_pages(), "kv conservation");
         sched.validate_invariants();
 
-        // Evict entire Radix tree and assert ZERO leaked KV pages / GDN slots / DFlash tips!
+        // Evict entire Radix tree and assert zero leaked KV pages / GDN slots / DFlash tips.
         tree.evict_all_unlocked();
         require(kv.used_pages() == 0 && kv.free_pages() == kv.capacity_pages(),
                 "zero leaked KV pages after cancel drain");
@@ -906,11 +906,11 @@ void test_6_cancellation_and_preemption_leak_check() {
                 "zero leaked GDN/DFlash slots after cancel drain");
     }
 
-    // Part B: Forced tiny-KV-pool preemption!
+    // Part B: Forced tiny-KV-pool preemption.
     {
         // Only 20 KV pages total (1,280 tokens). Submit 3 requests, each 256-tok prompt (4 pages)
-        // + 320 generated tokens (5 pages) = 9 pages each (27 pages total > 20 capacity!).
-        // All 3 can start (12 pages), then decode growth MUST trigger preemption!
+        // + 320 generated tokens (5 pages) = 9 pages each (27 pages total > 20 capacity).
+        // All 3 can start (12 pages), then decode growth must trigger preemption.
         KvBlockAllocator kv(20);
         ActiveSlotPool active(4);
         GdnCheckpointPool gdn(32);
@@ -1021,7 +1021,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
         // Turn 1: 256-tok prompt + 65 generated tokens -> processed pos = 256 + 64 = 320 (aligned
-        // to 64!) so gen-end saves a GDN checkpoint AND attaches a DFlash2 tip slot to that leaf.
+        // to 64) so gen-end saves a GDN checkpoint and attaches a DFlash2 tip slot to that leaf.
         const auto p_base = make_tokens(9100, 256);
         RequestSpec t1;
         t1.prompt_tokens = p_base;
@@ -1057,7 +1057,7 @@ void test_6_cancellation_and_preemption_leak_check() {
                 "aligned gen-end must save checkpoint + warm DFlash2 tip slot");
         require(tips.used_slots() == 1, "1 warm leaf tip cached");
 
-        // Turn 2 continues the session -> MUST observe Restore op with that warm dflash_tip_slot!
+        // Turn 2 continues the session -> must observe Restore op with that warm dflash_tip_slot.
         auto p_turn2 = p_base;
         p_turn2.insert(p_turn2.end(), comp[0].generated_tokens.begin(),
                        comp[0].generated_tokens.end());
@@ -1084,7 +1084,7 @@ void test_6_cancellation_and_preemption_leak_check() {
             }
         }
         require(saw_warm_tip_restore, "continuing warm leaf must restore warm DFlash2 tip ring");
-        // Extending Turn 1's leaf turned it into an interior node -> its tip MUST be invalidated!
+        // Extending Turn 1's leaf turned it into an interior node -> its tip must be invalidated.
         require(tips.used_slots() == 0,
                 "interior node DFlash2 tip must be invalidated (zero cross-session leak)");
 
@@ -1192,7 +1192,7 @@ void test_7_step_plan_serialization_round_trip() {
                 e.kv_pages_delta = {100 + i, 200 + i};
             }
             e.sampling = ResolvedSamplingParameters{
-                i == 0 ? -0.0F : 0.7F,  // Exercise signed-zero bit exactness!
+                i == 0 ? -0.0F : 0.7F,  // Exercise signed-zero bit exactness.
                 20 + i,
                 0.95F,
                 0.01F * static_cast<float>(i),
@@ -1283,7 +1283,7 @@ void test_8_packed_short_prefill_batch() {
             "expected all 24 short prompts packed into 1 step, got " +
                 std::to_string(batch_plan.prefill_batch.size()));
 
-    // Verify bit-for-bit binary serialization round-trip of the 24-request PrefillBatch plan!
+    // Verify bit-for-bit binary serialization round-trip of the 24-request PrefillBatch plan.
     const auto bytes = batch_plan.serialize();
     const StepPlan decoded = StepPlan::deserialize(bytes);
     require(batch_plan == decoded, "PrefillBatch StepPlan mismatch after deserialize");
@@ -1379,7 +1379,7 @@ void test_8_packed_short_prefill_batch() {
     }
 
     // Also verify short prompts arriving mid-long-prefill (while decoding_ is still empty)
-    // immediately preempt the long prefill and pack into a single PrefillBatch on the next step!
+    // immediately preempt the long prefill and pack into a single PrefillBatch on the next step.
     {
         RequestSpec long_spec;
         long_spec.prompt_tokens = make_tokens(9601, 8192);
@@ -1535,7 +1535,7 @@ void test_9_adaptive_mixed_chunking_and_warm_batch() {
     cfg.min_uncached_prompt_split_tokens = 128;
     Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
-    // 9A: Standalone 16K cold prefill (decoding_ == 0) MUST use full 2048-token chunks (0% loss).
+    // 9A: Standalone 16K cold prefill (decoding_ == 0) must use full 2048-token chunks (0% loss).
     {
         RequestSpec standalone;
         standalone.prompt_tokens = make_tokens(9010, 16384);
@@ -1566,13 +1566,13 @@ void test_9_adaptive_mixed_chunking_and_warm_batch() {
     }
 
     // 9B: Mixed 16K cold prefill + 4 active decode streams -> dynamically shrinks to 384-tok chunks
-    // while decodes run, then immediately expands back to full 2048-tok chunks once decodes end!
+    // while decodes run, then immediately expands back to full 2048-tok chunks once decodes end.
     {
         std::uint32_t tok = 100;
         for (int i = 0; i < 4; ++i) {
             RequestSpec r;
             r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(9100 + i), 100);
-            r.max_new_tokens = 20;  // Finishes mid-prefill so we verify recovery back to 2048!
+            r.max_new_tokens = 20;  // Finishes mid-prefill so we verify recovery back to 2048.
             (void)sched.submit_request(std::move(r));
         }
         // Pack all 4 short prompts into 1 PrefillBatch.
@@ -1675,10 +1675,10 @@ void test_9_adaptive_mixed_chunking_and_warm_batch() {
         (void)sched.take_completed();
     }
 
-    // 9D: Warm-tail single-pass & concurrent warm PrefillBatch packing!
+    // 9D: Warm-tail single-pass & concurrent warm PrefillBatch packing.
     // Seed a 16,000-token prefix (aligned_prompt_end = 15,936), then send 4 concurrent warm
     // follow-up requests each with 74 uncached tokens (total 16,010, < 192 uncached threshold):
-    // ALL 4 must skip the redundant 64+10 split and pack into ONE single PrefillBatch!
+    // all 4 must skip the redundant 64+10 split and pack into one single PrefillBatch.
     {
         const auto base_prefix = make_tokens(9500, 15980);
         RequestSpec seed;
@@ -1712,7 +1712,7 @@ void test_9_adaptive_mixed_chunking_and_warm_batch() {
         (void)sched.take_completed();
     }
 
-    // 9E: Short PrefillBatch waves arriving while decoding_ > 0 MUST still pack up to full
+    // 9E: Short PrefillBatch waves arriving while decoding_ > 0 must still pack up to full
     // prefill_chunk_size (2048), never shattered by mixed_prefill_chunk_size (384/256).
     {
         for (int i = 0; i < 2; ++i) {
@@ -1772,9 +1772,9 @@ void test_10_anti_thrash_churn_and_tinylfu() {
     // Tight KV & GDN pool replicating bounded multi-tenant eviction pressure:
     //   8 hot 16K sessions = 8 * 256 = 2,048 KV pages (~72 GDN checkpoints at 2048 stride + A-64/A)
     //   1 in-flight 128K cold scan = 2,048 KV pages (64 GDN checkpoints)
-    //   Total pool: 4,608 KV pages (294,912 tokens) and 150 GDN checkpoint slots!
-    //   When a 2nd one-shot 128K cold scan arrives, eviction MUST purge Scan #1 (cold tier) and
-    //   retain 100% (8/8) of the hot multi-turn agentic sessions!
+    //   Total pool: 4,608 KV pages (294,912 tokens) and 150 GDN checkpoint slots.
+    //   When a 2nd one-shot 128K cold scan arrives, eviction must purge Scan #1 (cold tier) and
+    //   retain 100% (8/8) of the hot multi-turn agentic sessions.
     constexpr std::size_t kKvPages = 4608;
     constexpr std::size_t kGdnSlots = 150;
     KvBlockAllocator kv(kKvPages);
@@ -1789,7 +1789,7 @@ void test_10_anti_thrash_churn_and_tinylfu() {
     cfg.checkpoint_interval = 2048;
     Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
-    // 1. Prime 8 distinct 16K agentic sessions (Turn 1 cold) and warm them (Turn 2 hit -> hot!).
+    // 1. Prime 8 distinct 16K agentic sessions (Turn 1 cold) and warm them (Turn 2 hit -> hot).
     std::vector<std::vector<TokenId>> hot_prefixes(8);
     for (std::size_t s = 0; s < 8; ++s) {
         hot_prefixes[s] = make_tokens(static_cast<std::uint32_t>(1000 + s), 16000);
@@ -1811,8 +1811,8 @@ void test_10_anti_thrash_churn_and_tinylfu() {
         require(hit > 0.99, "Turn 2 hot session warmup hit expected >99%, got " + std::to_string(hit));
     }
 
-    // 2. Interleave 2 giant one-shot 128K (131,072-token) cold scans!
-    //    Scan #1 fills the remaining capacity; Scan #2 forces heavy KV + GDN eviction!
+    // 2. Interleave 2 giant one-shot 128K (131,072-token) cold scans.
+    //    Scan #1 fills the remaining capacity; Scan #2 forces heavy KV + GDN eviction.
     for (int scan = 0; scan < 2; ++scan) {
         RequestSpec cold_scan;
         cold_scan.prompt_tokens = make_tokens(static_cast<std::uint32_t>(50000 + scan), 131072);
@@ -1826,7 +1826,7 @@ void test_10_anti_thrash_churn_and_tinylfu() {
     require(post_scan.evicted_tokens_total > 0 && post_scan.evicted_gdn_slots_total > 0,
             "2x128K scans in bounded pool must actually exercise KV + GDN eviction");
 
-    // 3. Turn 3 across ALL 8 hot agentic sessions -> MUST retain 8/8 (>99% hit rate)!
+    // 3. Turn 3 across all 8 hot agentic sessions -> must retain 8/8 (>99% hit rate).
     std::size_t hot_retained = 0;
     std::size_t total_t3_prompt = 0;
     std::size_t total_t3_cached = 0;
@@ -1873,7 +1873,7 @@ void test_10_anti_thrash_churn_and_tinylfu() {
             stree.record_match_metrics(64, 0);
         }
 
-        // Insert a fresh deeper cold node; old_hot has demoted to cold & is older + shallower -> evicted first!
+        // Insert a fresh deeper cold node; old_hot has demoted to cold & is older + shallower -> evicted first.
         const auto fresh_deep = make_tokens(60002, 2048);
         std::vector<std::int32_t> p_fresh;
         require(skv.alloc_n(32, p_fresh), "alloc fresh_deep");
@@ -1925,7 +1925,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     const PageKey pk_t1 = PageKey::make(page_toks, 0ULL, lp1.cache_key());
     const PageKey pk_t3 = PageKey::make(page_toks, 0ULL, lp3.cache_key());
     require(pk_v2 == pk_t1 && pk_v2.hash == pk_t1.hash,
-            "T=1 PageKey hash must be bit-identical to V2 non-loop PageKey");
+            "T=1 PageKey hash must be bit-identical to the non-loop PageKey");
     require(!(pk_t1 == pk_t3) && pk_t1.hash != pk_t3.hash,
             "T=3 PageKey must not alias T=1 PageKey");
 
@@ -1993,7 +1993,7 @@ void test_9_loop_isolation_and_v3_serialization() {
         sched.submit_request(std::move(r));
     }
 
-    // Step 1: should pack ONLY the 2 T=1 prompts (never mixing with T=3+CD).
+    // Step 1: should pack only the 2 T=1 prompts (never mixing with T=3+CD).
     const StepPlan pb1 = sched.next_step();
     require(pb1.kind == StepPlan::Kind::PrefillBatch && pb1.prefill_batch.size() == 2u,
             "first PrefillBatch must pack only the 2 T=1 requests");
@@ -2012,7 +2012,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     };
     sched.finish_prefill_batch(pcr1);
 
-    // Step 2: remaining 2 T=3+CD prompts pack together into ONE PrefillBatch.
+    // Step 2: remaining 2 T=3+CD prompts pack together into one PrefillBatch.
     const StepPlan pb2 = sched.next_step();
     require(pb2.kind == StepPlan::Kind::PrefillBatch && pb2.prefill_batch.size() == 2u,
             "second PrefillBatch must pack the 2 T=3+CD requests");
@@ -2031,7 +2031,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     };
     sched.finish_prefill_batch(pcr2);
 
-    // Step 3: DecodeBatch carries all 4 entries with their distinct ResolvedLoopParameters!
+    // Step 3: DecodeBatch carries all 4 entries with their distinct ResolvedLoopParameters.
     const StepPlan dec = sched.next_step();
     require(dec.kind == StepPlan::Kind::DecodeBatch && dec.decode_entries.size() == 4u,
             "DecodeBatch carries all 4 mixed-depth requests");

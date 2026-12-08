@@ -18,7 +18,7 @@ namespace qwengine::comm {
 // Slot pool geometry:
 // - 128 small slots x 1 MiB each (handles T <= 256 tokens at H = 2048 BF16).
 // - 2 large slots x 16 MiB each (handles prefill T <= 4096 at H = 2048 BF16, double-buffered).
-// Note: Callers MUST NOT reuse the exact same slot index on two immediately consecutive ops
+// Note: Callers must not reuse the exact same slot index on two immediately consecutive ops
 // (seq and seq+1). Alternating >= 2 slots guarantees both TX DMA and RX consumption are 100%
 // hazard-free without extra barriers.
 inline constexpr std::uint32_t kSmallSlots          = 128;

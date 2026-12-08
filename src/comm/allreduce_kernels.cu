@@ -747,7 +747,7 @@ __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
 // (+ optional block-64 E4M3 A8 activation quantization & streaming X access).
 // Grid: T CTAs (1 CTA per token), Block: 256 threads (8 warps, 8 contiguous dims/thread).
 // Matches kernels/gr/gr.cu::gr_norm_kernel and kernels/linear/fp8/fp8_a8.cu bit-for-bit.
-// Note: `inj` and `inj_out` are NOT __restrict__ because callers may alias inj_out == inj.
+// Note: `inj` and `inj_out` are not __restrict__ because callers may alias inj_out == inj.
 // ---------------------------------------------------------------------------
 template <bool Inject, bool Tp2, bool QuantA8, bool StreamX, bool FuseWait = false>
 __global__ __launch_bounds__(kBulkThreads, 4) void tp2_sum_gr_write_norm_kernel(

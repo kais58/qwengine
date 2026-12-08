@@ -318,7 +318,7 @@ void qsa_attention_tree(const QsaKvCache& cache, const QsaKvCache& tree_kv,
                         __nv_bfloat16* out, cudaStream_t stream,
                         const int32_t* block_table = nullptr);
 
-// Single-launch winning-path commit across all QSA layers (runs on bg_stream): copies ONLY the
+// Single-launch winning-path commit across all QSA layers (runs on bg_stream): copies only the
 // committed path nodes `commit_dev->path[0..count-1]` from `QsaTreeScratch` into paged KV cache,
 // per-slot indexer rings, and paged indexer block_keys.
 void qsa_tree_commit(const QsaTreeCommitTable& table, QsaKvFormat format, int32_t kv_heads,

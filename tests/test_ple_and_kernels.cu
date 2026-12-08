@@ -676,7 +676,7 @@ void test_gdn_record_and_fold_head_batched() {
     CUDA_CHECK(cudaMemcpy(d_slots.p, h_slots.data(), d_slots.bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_commits.p, h_commits.data(), d_commits.bytes, cudaMemcpyHostToDevice));
 
-    // Path A & B: batched record + batched head-sweep fold (ctas=0 AND ctas=12 persistent).
+    // Path A & B: batched record + batched head-sweep fold (ctas=0 and ctas=12 persistent).
     gdn_conv_record_batched(static_cast<const __nv_bfloat16*>(d_qkvz.p),
                             static_cast<const float*>(d_conv_w.p), pool_a, kLayer, kB, kT,
                             static_cast<const int32_t*>(d_slots.p), recs,

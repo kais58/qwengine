@@ -576,7 +576,7 @@ void test_batched_supplement_and_dynamic_topk() {
 }
 
 void test_swa_attention_batched_dynamic_splits() {
-    // Verify dynamic split-K (splits=32, 16, 8, 4, and 1 direct-write) AND causal truncation
+    // Verify dynamic split-K (splits=32, 16, 8, 4, and 1 direct-write) and causal truncation
     // equivalence (block_size=4 matches first 4 rows of block_size=8) against FP64 CPU oracle.
     constexpr int32_t W = kDflashSlidingWindow;
     constexpr int32_t R = kDflashRingCapacity;

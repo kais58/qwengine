@@ -319,7 +319,7 @@ void step_gather_dflash_taps(const __nv_bfloat16* dflash_feat,
                              cudaStream_t s);
 
 // Scatters newly drafted per-node DraftDistributions [16] into slot_tree_dists_pool[slot * 16]
-// AND mirrors the child-0 spine into slot_linear_dists_pool[slot * 8] for seamless B=1 -> B>1.
+// and mirrors the child-0 spine into slot_linear_dists_pool[slot * 8] for B=1 -> B>1.
 void step_scatter_slot_tree_dists(const int32_t* active_slot_dev, const int32_t* enable_dflash_dev,
                                   const kernels::SpecTreeDesc* next_tree_dev,
                                   const kernels::DraftDistribution* tmp_tree_dists,

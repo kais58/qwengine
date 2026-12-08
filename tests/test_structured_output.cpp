@@ -514,7 +514,7 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
                 "s17 $defs/$ref");
     }
 
-    // 18. Recursive $defs/$ref tree schema (depth 3!)
+    // 18. Recursive $defs/$ref tree schema (depth 3)
     {
         auto s = text::CompiledSchema::from_json_schema(R"({
             "$defs": {
@@ -625,7 +625,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         require(m.advance_token(think_close), "advance </think>");
         require(m.is_active(), "became Active right after </think>");
 
-        // Deterministic fast-forward should now produce '{"name":"' tokens!
+        // Deterministic fast-forward should now produce '{"name":"' tokens.
         const auto forced = m.compute_forced_tokens(7);
         require(!forced.empty(), "forced tokens non-empty for strict object start");
         std::string forced_text = vocab->tokenizer().decode(forced);
@@ -634,7 +634,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         for (TokenId id : forced) {
             require(m.is_token_allowed(id) && m.advance_token(id), "advance forced prefix");
         }
-        // Inside StringBody for name: no forced tokens (free string value!).
+        // Inside StringBody for name: no forced tokens (free string value).
         require(m.compute_forced_tokens(7).empty(), "no forced tokens inside free string value");
 
         // Feed value closing quote -> should fast-forward ',"age":'
@@ -647,7 +647,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
                 "expected forced ',\"age\":', got '" + forced2_text + "'");
         for (TokenId id : forced2) require(m.advance_token(id), "advance forced age key");
 
-        // Feed integer + comma -> should fast-forward '"tag":"v1"}' all the way to RootDone!
+        // Feed integer + comma -> should fast-forward '"tag":"v1"}' all the way to RootDone.
         const auto age_ids =
             vocab->tokenizer().encode("36,", text::EncodeOptions{.parse_added_tokens = false});
         for (TokenId id : age_ids) require(m.advance_token(id), "advance age+comma");
@@ -658,7 +658,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         for (TokenId id : forced3) require(m.advance_token(id), "advance forced tail");
         require(m.is_root_done(), "reached RootDone after forced closing brace");
 
-        // RootDone forces primary EOS!
+        // RootDone forces primary EOS.
         const auto eos_forced = m.compute_forced_tokens(7);
         require(eos_forced.size() == 1 && eos_forced[0] == vocab->eos_token_ids().front(),
                 "RootDone forces primary EOS");
@@ -874,7 +874,7 @@ void test_tool_call_parser_hardening() {
         require(a1.at("city") == "Zurich" && a1.at("days") == 5, "call 1 args");
     }
 
-    // 2. Multiple <function=...> inside ONE <tool_call>...</tool_call>
+    // 2. Multiple <function=...> inside one <tool_call>...</tool_call>
     {
         const std::string output =
             "<tool_call>\n"
@@ -888,7 +888,7 @@ void test_tool_call_parser_hardening() {
         require(Json::parse(parsed.tool_calls[1].arguments_json).at("city") == "Tokyo", "fn 1");
     }
 
-    // 3. Prose <tool_call> mention before a real tool call + 1-byte streaming boundary test!
+    // 3. Prose <tool_call> mention before a real tool call + 1-byte streaming boundary test.
     {
         const std::string output =
             "Note: use <tool_call> tags to invoke tools.\n"
@@ -925,7 +925,7 @@ void test_compact_thinking_soft_landing_on_frontend(const text::Frontend& fe) {
     think_opts.budget = 5;
     text::OutputSession sess =
         fe.make_output_session(prompt, fe.default_stop_policy(), OutputOptions{}, think_opts);
-    // Tight budget: max_tokens=10 with thinking_budget=5 MUST succeed with compact close (needs 5+3+1=9 <= 10)!
+    // Tight budget: max_tokens=10 with thinking_budget=5 must succeed with compact close (needs 5+3+1=9 <= 10).
     sess.validate_generation_capacity(10);
 
     const auto think_ids = fe.tokenize_text("one two three four five six");
@@ -1097,7 +1097,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     require(idx_ms < 500.0, "VocabIndex::build must be fast");
 #endif
 
-    // Complex real-world schema exercising EVERY FSM state on Qwen4's full 248,077-token vocab!
+    // Complex real-world schema exercising every FSM state on Qwen4's full 248,077-token vocab.
     auto schema = text::CompiledSchema::from_json_schema(R"({
         "$defs": {
             "Item": {
@@ -1135,7 +1135,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     step_us.reserve(ids.size() + 1);
 
     for (std::size_t step = 0; step <= ids.size(); ++step) {
-        // 1. Differential bit-for-bit oracle against brute-force over all 248,077 tokens!
+        // 1. Differential bit-for-bit oracle against brute-force over all 248,077 tokens.
         assert_mask_matches_bruteforce(m, *vocab, "qwen4_step_" + std::to_string(step));
 
         // 2. Measure hot-path CPU fill_token_mask latency (best of 5 warm runs).
@@ -1167,7 +1167,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
               << " us p95=" << p95_us << " us max=" << max_us << " us\n"
               << std::flush;
 
-    // Also test differential oracle on an open-string Escape / UnicodeHex / split UTF-8 state on real 248K vocab!
+    // Also test differential oracle on an open-string Escape / UnicodeHex / split UTF-8 state on real 248K vocab.
     {
         auto s_str = text::CompiledSchema::from_json_schema(R"({"type":"string"})");
         text::StructuredOutputMatcher ms(vocab, s_str, false);
@@ -1179,7 +1179,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
                 require(ms.advance_token(id), "qwen4 str advance");
             }
         }
-        // Pick a real partial-UTF-8 lead token and complete it with a matching continuation token!
+        // Pick a real partial-UTF-8 lead token and complete it with a matching continuation token.
         if (!vocab->str_partial_utf8_lead().empty()) {
             const TokenId lead_id = vocab->str_partial_utf8_lead().front();
             assert_mask_matches_bruteforce(ms, *vocab, "qwen4_str_before_utf8_lead");

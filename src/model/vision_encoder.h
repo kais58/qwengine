@@ -77,7 +77,7 @@ private:
     __nv_bfloat16* ws_patches_ = nullptr;  // [N, 1536]
     __nv_bfloat16* ws_x_       = nullptr;  // [N, 1152]
     __nv_bfloat16* ws_norm_    = nullptr;  // [N, 1152]
-    __nv_bfloat16* ws_qkv_     = nullptr;  // [N, 3456] (also aliases ws_mlp_ [N, 4304]!)
+    __nv_bfloat16* ws_qkv_     = nullptr;  // [N, 3456] (also aliases ws_mlp_ [N, 4304])
     __nv_bfloat16* ws_q_       = nullptr;  // [16, N, 72]
     __nv_bfloat16* ws_k_       = nullptr;  // [16, N, 72]
     __nv_bfloat16* ws_v_       = nullptr;  // [16, N, 72]

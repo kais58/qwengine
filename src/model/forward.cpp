@@ -1863,7 +1863,7 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
     // draft_head & lm_head are kFp8AutoNeverA8 (A16 only, never touch cublas/ws.linear_ws), so
-    // selector.hidden_projection and 512-token supplement scoring safely overlap on aux_stream!
+    // selector.hidden_projection and 512-token supplement scoring safely overlap on aux_stream.
     const cudaStream_t aux = fork_aux(Pass::Decode, std::min<int32_t>(M_slots, 128), s);
     auto launch_supp       = [&](cudaStream_t st_s) {
         const auto& flm = ctx_.weights->full_lm_head();

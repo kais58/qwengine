@@ -2039,7 +2039,7 @@ namespace {
 //   - computes q_idx[u][0..3] at pos = tree->pos0 + tree->depth[u]
 //   - saves raw keys idx[u][512..639] into tree_idx_raw[u]
 //   - computes up to 2 branch-local completed block keys tree_idx_blk[u][0..1]
-//   - NEVER mutates ring_pool or block_keys (zero race across tree branches).
+//   - never mutates ring_pool or block_keys (zero race across tree branches).
 __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_tree_kernel(
     const __nv_bfloat16* __restrict__ idx, const SpecTreeDesc* __restrict__ tree, std::int32_t M,
     const std::int32_t* __restrict__ rope_delta_dev, const float2* __restrict__ q_norm,

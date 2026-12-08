@@ -236,7 +236,7 @@ void test_truncate_and_prompt_lookup_graft() {
 
         // Tail-only eviction invariant: for every surviving original node u (identified by dist_slot),
         // its remaining DFlash2 children (child_is_point_mass == 0) must be an exact contiguous
-        // PREFIX of orig_dflash_children[dist_slot[u]], and all point-mass children must come AFTER!
+        // prefix of orig_dflash_children[dist_slot[u]], and all point-mass children must come after.
         for (int u = 0; u < grafted.num_nodes; ++u) {
             bool seen_pm = false;
             int df_idx   = 0;

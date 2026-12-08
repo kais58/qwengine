@@ -111,7 +111,7 @@ public:
         kernels::SamplingConfig sampling{};
     };
 
-    // Batched post-prefill penalty note + ONE batched DFlash2 draft across K requests (1..max_running).
+    // Batched post-prefill penalty note + one batched DFlash2 draft across K requests (1..max_running).
     void draft_after_prefill_batch(std::span<const PrefillDraftItem> items,
                                    cudaStream_t s = nullptr);
 

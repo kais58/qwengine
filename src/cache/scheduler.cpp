@@ -948,7 +948,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
         req.in_flight_save_ckpt = -1;
     }
 
-    // Unlock committed Radix prefix (keeping it cached in RadixTree so victim can resume fast!).
+    // Unlock committed Radix prefix (keeping it cached in RadixTree so victim can resume fast).
     if (req.locked_node_id != kInvalidNodeId) {
         radix_.unlock_path(req.locked_node_id);
         req.locked_node_id = kInvalidNodeId;
@@ -1199,7 +1199,7 @@ StepPlan Scheduler::build_prefill_step() {
 
     // Packed Multi-Request Short Prefill: when >= 2 text-only short prefilling requests are ready
     // (each remaining <= 512, finishing in one chunk, cumulative tokens <= full_chunk_cap,
-    // max 32 requests), pack all of them into one StepPlan::Kind::PrefillBatch!
+    // max 32 requests), pack all of them into one StepPlan::Kind::PrefillBatch.
     // Never shrink this cap by mixed_prefill_chunk_size: adaptive chunk shrinking is only for
     // multi-chunk long prefills; capping short PrefillBatch shatters c=16/24 burst waves into
     // multiple forward passes and hurts both TTFT and aggregate throughput.
@@ -1347,7 +1347,7 @@ StepPlan Scheduler::build_decode_step() {
     in_flight_decode_reqs_.clear();
 
     // Phase 1: Ensure KV page capacity (evicting / preempting if needed) and allocate delta pages
-    // BEFORE emitting any periodic CheckpointOp::Save into plan.pre_ops, so preemption can never
+    // before emitting any periodic CheckpointOp::Save into plan.pre_ops, so preemption can never
     // orphan a committed checkpoint op.
     struct PlannedDecode {
         std::uint64_t request_id = 0;
@@ -1524,7 +1524,7 @@ StepPlan Scheduler::next_step() {
         return build_decode_step();
     }
 
-    // Short-Prompt Fast Admission: run BEFORE the decoding_.empty() check so newly arrived short
+    // Short-Prompt Fast Admission: run before the decoding_.empty() check so newly arrived short
     // prompts (or warm prefix hits) preempt an active multi-chunk long cold prefill (e.g. 128K)
     // on the very next chunk boundary (~0.3 s) even when no request is decoding yet, pack together
     // into PrefillBatch, and start decoding immediately while the long prefill interleaves 2:1.
@@ -1578,7 +1578,7 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
     req.has_run_any_step = true;
     req.needs_full_block_table_sync = false;
 
-    // Commit any checkpoint saved in this chunk's post_ops BEFORE checking cancellation so
+    // Commit any checkpoint saved in this chunk's post_ops before checking cancellation so
     // completed chunk work is preserved in the Radix tree.
     if (req.in_flight_save_ckpt >= 0) {
         const std::int32_t ckpt = req.in_flight_save_ckpt;

@@ -263,7 +263,7 @@ public:
     // in unit tests).
     std::size_t fill_token_mask_bruteforce(std::uint32_t* mask_out, std::size_t mask_words) const;
 
-    // Deterministic structural fast-forward: when EVERY valid continuation from the current
+    // Deterministic structural fast-forward: when every valid continuation from the current
     // active state must begin with a unique token sequence (required key body, const, unique
     // enum/boolean/null suffix, or RootDone -> EOS), returns up to `max_tokens` forced token IDs.
     [[nodiscard]] std::vector<TokenId> compute_forced_tokens(std::size_t max_tokens = 7) const;

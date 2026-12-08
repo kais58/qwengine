@@ -172,7 +172,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
 
 // ---------------------------------------------------------------------------------------------
 // Batched Multi-Sequence DFlash2 Kernels (num_seqs >= 1 sequences, each block_size = 8):
-// All kernels run all `num_seqs` sequences in ONE CUDA-graph-capturable launch.
+// All kernels run all `num_seqs` sequences in one CUDA-graph-capturable launch.
 
 // Batched context KV ring write: writes `valid_count_dev[b]` rows (or all T_per_seq when null)
 // from `kv_raw` BF16 [num_seqs * T_per_seq][512] into per-slot `k_ring_pool[active_slots[b]]` /
@@ -258,12 +258,12 @@ void dflash_context_kv_write_packed(
 
 // Dynamic Sequoia speculative tree selector (1 CTA per sequence, 256 threads, CUDA-graph safe):
 // Builds a priority-ordered tree of up to `max_nodes` (<= kSpecTreeMaxNodes = 16) nodes using
-// DFlash2's bilinear candidate selector with ZERO extra DFlash2 backbone passes:
+// DFlash2's bilinear candidate selector with zero extra DFlash2 backbone passes:
 //   - Greedy (`temperature <= 0`): expands best-first using softmax(scores / greedy_tree_temp)
 //     survival probabilities; marks edges point-mass (100% bit-exact argmax verify).
 //   - Sampled (`temperature > 0`): expands best-first using strictly causal without-replacement
 //     priority reach[v] * (sum q_rem^2 / sum q_rem), drawing each child without replacement from
-//     q_rem / sum(q_rem) AFTER committing to add that child, and records node u's full base
+//     q_rem / sum(q_rem) after committing to add that child, and records node u's full base
 //     DraftDistribution in `node_dists_out[seq * kSpecTreeMaxNodes + u]` for 100% lossless exact
 //     SpecInfer/Sequoia tree verification.
 void dflash_select_tree(

@@ -329,8 +329,8 @@ void test_nvfp4_moe_prefill_tp2_batched() {
     std::vector<float> h_gfac(kE, 1.0f), h_ufac(kE, 1.0f), h_dfac(kE, 1.0f);
     std::vector<uint8_t> h_w2(w2_bytes, 0), h_w2_s(w2_scale_bytes, 0);
 
-    // Populate 16 experts so at M = 48..96 some experts exceed 8 tokens (exercising grp=1 AND
-    // multi-tile TM=16 boundaries) while others have <= 8 tokens!
+    // Populate 16 experts so at M = 48..96 some experts exceed 8 tokens (exercising grp=1 and
+    // multi-tile TM=16 boundaries) while others have <= 8 tokens.
     constexpr int kActiveExperts = 16;
     for (int e = 0; e < kActiveExperts; ++e) {
         h_gfac[e] = 0.013f + 0.002f * float(e % 5);
