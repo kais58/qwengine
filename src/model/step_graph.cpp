@@ -88,14 +88,25 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     set_sampling(k::SamplingConfig{});
 }
 
-void StepRunner::set_sampling(const k::SamplingConfig& config) {
-    raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
-                  config.frequency_penalty == 0.0f;
-    k::SamplingConfig c = config;
-    c.token_counts      = token_counts_;
+void StepRunner::set_sampling(const k::SamplingConfig& config, std::span<const int32_t> prompt) {
     cudaStream_t s      = rt_.stream();
     CUDA_CHECK(cudaStreamSynchronize(s));
-    CUDA_CHECK(cudaMemsetAsync(token_counts_, 0, sizeof(int32_t) * dims::kVocab, s));
+    if (config.repetition_penalty == 1.0f) {
+        CUDA_CHECK(cudaMemsetAsync(token_counts_, 0, sizeof(int32_t) * dims::kVocab, s));
+    } else {
+        std::vector<int32_t> counts(dims::kVocab);
+        for (auto tok : prompt) counts.at(static_cast<std::size_t>(tok)) = k::kPromptSeen;
+        CUDA_CHECK(cudaMemcpy(token_counts_, counts.data(), counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    update_sampling(config);
+}
+
+void StepRunner::update_sampling(const k::SamplingConfig& config) {
+    raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
+                  config.frequency_penalty == 0.0f && config.repetition_penalty == 1.0f && config.target_filter.size == 0;
+    k::SamplingConfig c = config;
+    c.token_counts      = token_counts_;
+    cudaStream_t s = rt_.stream();
     CUDA_CHECK(cudaMemcpyAsync(config_dev_, &c, sizeof(c), cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
 }

@@ -180,6 +180,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     qwengine::RequestOptions request_options  = to_request_options(request, options_, semantics);
+    prepared.require_tool_call = request_options.output.require_tool_call;
     prepared.thinking_budget   = request_options.execution.thinking.budget;
     prepared.reasoning_effort  = semantics.reasoning_effort;
     prepared.preserve_thinking = semantics.preserve_thinking;
@@ -258,6 +259,12 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     try {
         result = prepared.generation.wait(output_sink.get(), cancellation);
     } catch (const qwengine::RequestError& exception) { throw_request_error(exception); }
+    if (prepared.require_tool_call && result.tool_calls.empty() &&
+        result.finish_reason == FinishReason::StopToken) {
+        throw ApiException({.status = 500, .type = "server_error",
+                            .message = "generation ended without a complete required tool call",
+                            .code = "incomplete_tool_call"});
+    }
     return make_generation_outcome(std::move(result), prepared.prepare_seconds);
 }
 

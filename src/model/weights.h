@@ -155,10 +155,9 @@ public:
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 
-    // Builds the short draft head for `vocab`. In TP=2 mode (where lm_head_ is sharded across
-    // ranks), pass `sf` so both ranks build the exact same replicated draft_head_ from safetensors.
+    // The short head uses replicated checkpoint rows when the target head is sharded or BF16.
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
-                          const SafetensorsModel* sf = nullptr);
+                          const SafetensorsModel& sf);
     void update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     void update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }

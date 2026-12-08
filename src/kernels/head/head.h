@@ -45,8 +45,20 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeDraft                 = 5,
 };
 
+// Use the sign bit for prompt membership. Generated counts fit the signed context limit, so
+// multiplicative repetition sees the prompt while additive penalties count only generated IDs.
+inline constexpr std::int32_t kPromptSeen = INT32_MIN;
+
+struct SamplingTokenFilter {
+    // Up to four IDs (including the usual EOS deny list) travel inline in the graph input.
+    int ids_inline[4]{};
+    const int* ids_device = nullptr;
+    int size = 0;
+    bool exclude = false;
+};
+
 // Device-resident sampling parameters. token_counts is an optional device I32 [vocab]
-// occurrence-count array of the committed generated tokens, used by both penalties; the
+// occurrence-count array of committed generated tokens with prompt membership in the sign bit; the
 // sampling and acceptance kernels increment it for every token they emit.
 struct SamplingConfig {
     float temperature          = 0.0f; // <= 0 => greedy argmax
@@ -57,6 +69,9 @@ struct SamplingConfig {
     float frequency_penalty    = 0.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr;
+    float repetition_penalty = 1.0f;
+    bool replay_seed = false;
+    SamplingTokenFilter target_filter{};
     // drafter proposal shaping per draft slot (0 = first draft). The block drafters
     // sample slot j from softmax(score / (temperature * draft_temp_scale[j])) cut to the shortest
     // highest-probability set reaching draft_cut[j], and record that distribution for verification
@@ -83,7 +98,8 @@ struct SamplingConfig {
  */
 void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
-            std::int32_t* out, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+            std::int32_t* out, void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+            bool count_token = true);
 
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
@@ -154,6 +170,7 @@ void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::in
  *     distributed as its p_i: speculative sampling (Leviathan et al.), with acceptance
  *     probability sum_x min(p_i(x), q_i(x)). The one-hot rule is valid for any draft chosen
  *     independently of this call's random numbers.
+ * With replay_seed, each column uses its plain decode draw at L+i and accepts equality.
  * L = *length before the call. Effects: licensed_tokens[0..A) = accepted drafts,
  * licensed_tokens[A] = terminal, rest 0 (device I32 [k+1]); *licensed_count = A+1;
  * *accepted = A; *anchor = terminal; *length += A+1; token_counts (if any) += emitted tokens.
@@ -219,7 +236,7 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
 // temperature / top_k / min_p / top_p / greedy argmax with counter-based SplitMix64 RNG keyed by
-// (seed, *step_counter_dev, t). Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
+// (seed, logical position, Prefill). Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
 // Pure (does not mutate token_counts); CUDA-graph capturable.
 void head_sample_from_merged_topk(const LocalTopKEntry* local_topk,
                                   const LocalTopKEntry* peer_topk, std::int32_t T,

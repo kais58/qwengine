@@ -159,6 +159,7 @@ struct SamplingOverrides {
     std::optional<float> min_p;
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
+    std::optional<float> repetition_penalty;
     std::optional<std::uint64_t> seed;
 };
 
@@ -170,6 +171,8 @@ struct ResolvedSamplingParameters {
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
     std::uint64_t seed      = 0;
+    float repetition_penalty = 1.0F;
+    bool replay_seed = false;
 };
 
 enum class OutputChannel : std::uint8_t {
@@ -204,9 +207,17 @@ struct ExecutionOptions {
     ThinkingControlOptions thinking;
 };
 
+// Constraints on the next target token. Empty means unconstrained.
+struct TokenFilter {
+    std::vector<TokenId> ids;
+    bool exclude = false;
+    bool operator==(const TokenFilter&) const = default;
+};
+
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
+    bool require_tool_call = false;
     // Bounds only Qwen's emitted function-name grammar.
     std::uint32_t tool_name_max_length = 128;
 };

@@ -945,33 +945,31 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 }
 
 void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream,
-                                    const SafetensorsModel* sf) {
+                                    const SafetensorsModel& sf) {
     if (vocab.empty()) return;
     const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
     const std::uint64_t cb  = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
     const std::uint64_t sb  = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));
     const std::uint64_t vb  = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
-    draft_                  = DeviceBuffer(cb + sb + vb);
+    const std::size_t bf16_bytes = has_bf16() ? cb * sizeof(__nv_bfloat16) : 0;
+    draft_                  = DeviceBuffer(cb + sb + vb + bf16_bytes);
     auto* base              = static_cast<std::uint8_t*>(draft_.p);
     auto* codes             = base;
     auto* scales            = reinterpret_cast<__nv_bfloat16*>(base + cb);
     auto* d_voc             = reinterpret_cast<std::int32_t*>(base + cb + sb);
+    auto* bf16_rows = has_bf16() ? reinterpret_cast<__nv_bfloat16*>(base + cb + sb + vb) : nullptr;
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
-    if (tp_size_ == 1) {
+    if (tp_size_ == 1 && !bf16_rows) {
         gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales,
                         stream);
     } else {
-        if (sf == nullptr) {
-            throw std::invalid_argument(
-                "build_draft_head: SafetensorsModel is required in TP=2 mode (lm_head is sharded)");
-        }
-        const auto ref             = sf->at("lm_head.weight");
+        const auto ref = sf.at("lm_head.weight");
         const std::size_t row_bytes = std::size_t(kHidden) * sizeof(__nv_bfloat16);
         constexpr std::int32_t kChunkRows = 16384;
         const std::int32_t max_chunk      = std::min(rows, kChunkRows);
         PinnedHostBuffer h_buf(std::size_t(max_chunk) * row_bytes);
-        DeviceBuffer d_buf(std::size_t(max_chunk) * row_bytes);
+        DeviceBuffer d_buf(bf16_rows ? 0 : std::size_t(max_chunk) * row_bytes);
         auto* h_ptr = static_cast<std::uint8_t*>(h_buf.data());
         for (std::int32_t r0 = 0; r0 < rows; r0 += max_chunk) {
             const std::int32_t cnt = std::min(max_chunk, rows - r0);
@@ -984,15 +982,16 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
                                      h_ptr + std::size_t(i) * row_bytes);
             }
             const std::size_t nb = std::size_t(cnt) * row_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(d_buf.p, h_ptr, nb, cudaMemcpyHostToDevice, stream));
+            auto* target = bf16_rows ? bf16_rows + std::size_t(r0) * kHidden : static_cast<__nv_bfloat16*>(d_buf.p);
+            CUDA_CHECK(cudaMemcpyAsync(target, h_ptr, nb, cudaMemcpyHostToDevice, stream));
             kernels::quantize_bf16_to_fp8_row(
-                static_cast<const __nv_bfloat16*>(d_buf.p), cnt, kHidden,
+                target, cnt, kHidden,
                 codes + std::size_t(r0) * std::size_t(kHidden), scales + r0, stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
+    draft_head_  = {codes, scales, bf16_rows, rows, kHidden};
     draft_vocab_ = d_voc;
 }
 

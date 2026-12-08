@@ -79,6 +79,7 @@ public:
     OutputSession(const OutputSession&)            = delete;
     OutputSession& operator=(const OutputSession&) = delete;
 
+    [[nodiscard]] TokenFilter next_token_filter() const;
     [[nodiscard]] OutputDecision preview_model(std::span<const TokenId> tokens,
                                                         std::uint32_t total_budget_remaining,
                                                         FinishReason limit_reason);

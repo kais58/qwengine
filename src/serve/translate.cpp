@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -16,11 +15,6 @@
 
 namespace qwengine::serve {
 namespace {
-
-std::uint64_t random_seed() {
-    static thread_local std::mt19937_64 rng(std::random_device{}());
-    return rng();
-}
 
 [[noreturn]] void invalid_sampling(std::string message, std::string param) {
     ApiError error;
@@ -44,19 +38,14 @@ qwengine::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
     if (request.top_k) { sampling.top_k = static_cast<std::int32_t>(*request.top_k); }
+    if (request.repetition_penalty) sampling.repetition_penalty = static_cast<float>(*request.repetition_penalty);
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
     }
     if (request.frequency_penalty) {
         sampling.frequency_penalty = static_cast<float>(*request.frequency_penalty);
     }
-    if (request.seed) {
-        sampling.seed = *request.seed;
-    } else if (server.sampling_overrides.seed) {
-        sampling.seed = *server.sampling_overrides.seed;
-    } else {
-        sampling.seed = random_seed();
-    }
+    if (request.seed) sampling.seed = *request.seed;
 
     const auto finite = [](const std::optional<float>& value) {
         return !value || std::isfinite(*value);
@@ -80,6 +69,9 @@ qwengine::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.presence_penalty &&
         (*sampling.presence_penalty < -2.0F || *sampling.presence_penalty > 2.0F)) {
         invalid_sampling("presence_penalty must be in [-2,2]", "presence_penalty");
+    }
+    if (sampling.repetition_penalty && (!std::isfinite(*sampling.repetition_penalty) || *sampling.repetition_penalty <= 0.0F)) {
+        invalid_sampling("repetition_penalty must be finite and positive", "repetition_penalty");
     }
     if (sampling.frequency_penalty &&
         (*sampling.frequency_penalty < -2.0F || *sampling.frequency_penalty > 2.0F)) {
@@ -232,11 +224,16 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
     qwengine::RequestOptions options;
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = true;
+    if (request.thinking_budget && semantics.enable_thinking == false) {
+        invalid_prompt_option("thinking_budget requires thinking to be enabled", "thinking_budget",
+                              "conflicting_template_option");
+    }
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
     }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
+    options.output.require_tool_call = request.tool_choice.mode == ToolChoiceMode::Required;
     options.output.raw                     = false;
     options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);

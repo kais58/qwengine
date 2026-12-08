@@ -64,7 +64,8 @@ public:
     io::NgramHistory& slot_history(int32_t slot) { return slot_ple_history_.at(slot); }
 
     // Restores output-token counts before re-sampling a preempted sequence.
-    int32_t* restore_penalties(int32_t slot, std::span<const int32_t> history, cudaStream_t stream);
+    int32_t* restore_penalties(int32_t slot, std::span<const int32_t> prompt,
+                               std::span<const int32_t> history, cudaStream_t stream);
 
     // Notes `first_token` in the slot's penalty table (when penalties are active) and (when DFlash2
     // is loaded) immediately drafts the initial DFlash2 block so decode step 1 verifies at full width.

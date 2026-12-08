@@ -521,35 +521,13 @@ __device__ __forceinline__ int warp_merge_topk_row(
   return n;
 }
 
-// Thread-0 helper: computes normalized truncated support prob[0..support) from sorted cand_val[0..n).
-__device__ __forceinline__ int build_truncated_support(const kernels::SamplingConfig& cfg,
-                                                       const float* cand_val, int n, float* prob) {
-  const float inv_temp = 1.0f / cfg.temperature;
-  const float m = cand_val[0] * inv_temp;
-  float sum = 0.0f;
-  for (int j = 0; j < n; ++j) {
-    const float e = __expf(cand_val[j] * inv_temp - m);
-    prob[j] = e;
-    sum += e;
-  }
-  const float e0 = prob[0];
-  const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-  const bool top_p_active = (cfg.top_p < 1.0f);
-  const float top_p_target = cfg.top_p * sum;
-  float cum = 0.0f;
-  int support = 0;
-  for (int j = 0; j < n; ++j) {
-    if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) break;
-    cum += prob[j];
-    support = j + 1;
-    if (top_p_active && cum >= top_p_target) break;
-  }
-  if (support < 1) support = 1;
-  float ssum = 0.0f;
-  for (int j = 0; j < support; ++j) ssum += prob[j];
-  const float inv = 1.0f / ssum;
-  for (int j = 0; j < support; ++j) prob[j] *= inv;
-  return support;
+__device__ __forceinline__ int plain_target_draw(const kernels::SamplingConfig& cfg, int pos,
+                                                  const float* values, const int* ids,
+                                                  int n, float* prob) {
+  if (!(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(values[0])) return ids[0];
+  const int support = kernels::sampling_support(cfg, values, n, prob);
+  const float u = kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDecode, 0u);
+  return kernels::sampling_pick_from_support(ids, prob, support, -1, u);
 }
 
 // Single-warp kernel for TP=2 StepRunner decode/verify.
@@ -585,7 +563,7 @@ __launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
     if (lane == 0) {
       int32_t picked = cand_idx[0];
       if (!greedy && n > 1 && ::isfinite(cand_val[0])) {
-        const int support = build_truncated_support(cfg, cand_val, n, prob);
+        const int support = kernels::sampling_support(cfg, cand_val, n, prob);
         const float u = kernels::sampling_uniform(cfg.seed, in->positions[0], purpose_single, 0u);
         picked = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u);
       }
@@ -615,17 +593,18 @@ __launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
       if (!s_stop) {
         if (col < extent) {
           const int32_t d = in->drafts[col];
-          if (greedy) {
-            if (d == cand_idx[0]) {
+          if (greedy || cfg.replay_seed) {
+            const int target = plain_target_draw(cfg, L + col, cand_val, cand_idx, n, prob);
+            if (d == target) {
               out->licensed[col] = d;
               ++accepted;
             } else {
-              terminal = cand_idx[0];
+              terminal = target;
               s_stop = 1;
             }
           } else {
             const int support =
-                (n > 1 && ::isfinite(cand_val[0])) ? build_truncated_support(cfg, cand_val, n, prob) : 1;
+                (n > 1 && ::isfinite(cand_val[0])) ? kernels::sampling_support(cfg, cand_val, n, prob) : 1;
             if (support == 1) prob[0] = 1.0f;
             float p_d = 0.0f;
             for (int j = 0; j < support; ++j) {
@@ -665,10 +644,10 @@ __launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
           }
         } else {
           // All `extent` drafts accepted: emit bonus token from column `extent`.
-          if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
-            terminal = cand_idx[0];
+          if (cfg.replay_seed || greedy || n <= 1 || !::isfinite(cand_val[0])) {
+            terminal = plain_target_draw(cfg, L + col, cand_val, cand_idx, n, prob);
           } else {
-            const int support = build_truncated_support(cfg, cand_val, n, prob);
+            const int support = kernels::sampling_support(cfg, cand_val, n, prob);
             const float u_bonus = kernels::sampling_uniform(
                 cfg.seed, L + extent + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
             terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u_bonus);
@@ -716,7 +695,7 @@ __global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t
   if (tid == 0) {
     kernels::SamplingConfig cfg = in->cfgs[b];
     const bool use_penalties =
-        (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
+        (cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
     cfg.token_counts =
         (slot >= 0 && use_penalties && slot_token_counts != nullptr)
             ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
@@ -799,7 +778,7 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
       if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
         terminal = cand_idx[0];
       } else {
-        const int support = build_truncated_support(cfg, cand_val, n, prob);
+        const int support = kernels::sampling_support(cfg, cand_val, n, prob);
         const float u =
             kernels::sampling_uniform(cfg.seed, p0, kernels::kSamplePurposeDecode, 0u);
         terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u);
@@ -815,17 +794,18 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
       if (lane == 0 && !s_stop) {
         if (col < extent) {
           const int32_t d = seq_drafts[col];
-          if (greedy) {
-            if (d == cand_idx[0]) {
+          if (greedy || cfg.replay_seed) {
+            const int target = plain_target_draw(cfg, p0 + col, cand_val, cand_idx, n, prob);
+            if (d == target) {
               seq_licensed[col] = d;
               ++accepted;
             } else {
-              terminal = cand_idx[0];
+              terminal = target;
               s_stop = 1;
             }
           } else {
             const int support =
-                (n > 1 && ::isfinite(cand_val[0])) ? build_truncated_support(cfg, cand_val, n, prob) : 1;
+                (n > 1 && ::isfinite(cand_val[0])) ? kernels::sampling_support(cfg, cand_val, n, prob) : 1;
             if (support == 1) prob[0] = 1.0f;
             float p_d = 0.0f;
             for (int j = 0; j < support; ++j) {
@@ -864,10 +844,10 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
             }
           }
         } else {
-          if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
-            terminal = cand_idx[0];
+          if (cfg.replay_seed || greedy || n <= 1 || !::isfinite(cand_val[0])) {
+            terminal = plain_target_draw(cfg, p0 + col, cand_val, cand_idx, n, prob);
           } else {
-            const int support = build_truncated_support(cfg, cand_val, n, prob);
+            const int support = kernels::sampling_support(cfg, cand_val, n, prob);
             const float u_bonus = kernels::sampling_uniform(
                 cfg.seed, p0 + extent + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
             terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u_bonus);

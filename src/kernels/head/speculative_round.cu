@@ -63,7 +63,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     if (col > extent) { return; }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     if (greedy && !penalties) { return; }
     if (tile == 0 && threadIdx.x == 0) {
         workspace.group_done[col] = 0;
@@ -141,7 +141,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     if (col > extent) { return; }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
 
     if (greedy && !penalties) {
         if (tid == 0 && col == 0) {
@@ -252,6 +252,18 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 const int n            = workspace.dist_support[i];
                 const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
                 const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+                if (cfg.replay_seed) {
+                    const float u = sampling_uniform(cfg.seed, L + i, kSamplePurposeDecode, 0u);
+                    float sum = 0.0f;
+                    tstar = dist_idx[n - 1];
+                    for (int j = 0; j < n; ++j) {
+                        sum += dist_prob[j];
+                        if (u < sum) { tstar = dist_idx[j]; break; }
+                    }
+                    if (i == extent || tstar != drafts[i]) break;
+                    ++a;
+                    continue;
+                }
                 if (i < extent) {
                     const int d = drafts[i];
                     float pd    = 0.0f;

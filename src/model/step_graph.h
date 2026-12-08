@@ -43,7 +43,9 @@ class StepRunner {
   [[nodiscard]] bool dflash() const noexcept { return dflash_; }
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
-  void set_sampling(const kernels::SamplingConfig& config);
+  void set_sampling(const kernels::SamplingConfig& config, std::span<const int32_t> prompt = {});
+
+  void update_sampling(const kernels::SamplingConfig& config);
 
   // After a prefill: logits of the last prefilled row, sample the first generated token, and
   // (MTP) bridge + draft. `length` = committed tokens (= prompt length).

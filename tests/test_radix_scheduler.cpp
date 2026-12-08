@@ -1153,6 +1153,8 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.request_id = 987654321ULL;
         p.prefill.start_pos = 12288;
         p.prefill.tokens = {101, 202, 303, 248044, -1, 0, 99999};
+        p.prefill.repetition_prompt = {102, 102, 202};
+        p.prefill.token_filter = {{21, 22}, true};
         p.prefill.penalty_history = {202, 202, 303};
         p.prefill.kv_pages_for_chunk = {10, 11, 12, 13};
         p.prefill.block_table_offset = 192;
@@ -1166,6 +1168,8 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.enable_dflash = true;
         p.prefill.sampling = ResolvedSamplingParameters{0.85F, 40, 0.92F, 0.05F, 1.25F, 0.33F,
                                                         0xDEADBEEFCAFEBABEULL};
+        p.prefill.sampling.repetition_penalty = 1.2F;
+        p.prefill.sampling.replay_seed = true;
         verify_round_trip(p, "PrefillChunk");
     }
 

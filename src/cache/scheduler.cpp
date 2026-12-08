@@ -13,7 +13,7 @@ namespace qwengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 2u;
+constexpr std::uint32_t kStepPlanVersion = 3u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
@@ -130,7 +130,8 @@ bool sampling_equal(const ResolvedSamplingParameters& a,
     return float_bits_equal(a.temperature, b.temperature) && a.top_k == b.top_k &&
            float_bits_equal(a.top_p, b.top_p) && float_bits_equal(a.min_p, b.min_p) &&
            float_bits_equal(a.presence_penalty, b.presence_penalty) &&
-           float_bits_equal(a.frequency_penalty, b.frequency_penalty) && a.seed == b.seed;
+           float_bits_equal(a.frequency_penalty, b.frequency_penalty) && a.seed == b.seed &&
+           float_bits_equal(a.repetition_penalty, b.repetition_penalty) && a.replay_seed == b.replay_seed;
 }
 
 class BinaryWriter {
@@ -161,6 +162,11 @@ public:
         }
     }
 
+    void write_filter(const TokenFilter& f) {
+        write_i32_vec(f.ids);
+        write_bool(f.exclude);
+    }
+
     void write_sampling(const ResolvedSamplingParameters& s) {
         write_f32(s.temperature);
         write_i32(s.top_k);
@@ -169,6 +175,8 @@ public:
         write_f32(s.presence_penalty);
         write_f32(s.frequency_penalty);
         write_u64(s.seed);
+        write_f32(s.repetition_penalty);
+        write_bool(s.replay_seed);
     }
 
     void write_ckpt_ops(std::span<const StepPlan::CheckpointOp> ops) {
@@ -186,6 +194,7 @@ public:
         write_u64(pf.request_id);
         write_u32(pf.start_pos);
         write_i32_vec(pf.tokens);
+        write_i32_vec(pf.repetition_prompt);
         write_i32_vec(pf.penalty_history);
         write_i32_vec(pf.kv_pages_for_chunk);
         write_u32(pf.block_table_offset);
@@ -198,6 +207,7 @@ public:
         write_bool(pf.enable_dflash);
         write_sampling(pf.sampling);
         write_i32(pf.forced_token);
+        write_filter(pf.token_filter);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -256,6 +266,10 @@ public:
         return vec;
     }
 
+    TokenFilter read_filter() {
+        return {read_i32_vec(), read_bool()};
+    }
+
     ResolvedSamplingParameters read_sampling() {
         ResolvedSamplingParameters s;
         s.temperature = read_f32();
@@ -265,6 +279,8 @@ public:
         s.presence_penalty = read_f32();
         s.frequency_penalty = read_f32();
         s.seed = read_u64();
+        s.repetition_penalty = read_f32();
+        s.replay_seed = read_bool();
         return s;
     }
 
@@ -294,6 +310,7 @@ public:
         pf.request_id = read_u64();
         pf.start_pos = read_u32();
         pf.tokens = read_i32_vec();
+        pf.repetition_prompt = read_i32_vec();
         pf.penalty_history = read_i32_vec();
         pf.kv_pages_for_chunk = read_i32_vec();
         pf.block_table_offset = read_u32();
@@ -306,6 +323,7 @@ public:
         pf.enable_dflash = read_bool();
         pf.sampling = read_sampling();
         pf.forced_token = read_i32();
+        pf.token_filter = read_filter();
         return pf;
     }
 
@@ -333,6 +351,7 @@ private:
 bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const noexcept {
     return active_slot == other.active_slot && request_id == other.request_id &&
            start_pos == other.start_pos && tokens == other.tokens &&
+           repetition_prompt == other.repetition_prompt &&
            penalty_history == other.penalty_history &&
            kv_pages_for_chunk == other.kv_pages_for_chunk &&
            block_table_offset == other.block_table_offset &&
@@ -341,7 +360,7 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            reset_active_slot == other.reset_active_slot &&
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
-           forced_token == other.forced_token && sampling_equal(sampling, other.sampling);
+           token_filter == other.token_filter && forced_token == other.forced_token && sampling_equal(sampling, other.sampling);
 }
 
 bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept {
@@ -350,7 +369,7 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
            enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
-           rope_delta == other.rope_delta && forced_token == other.forced_token;
+           rope_delta == other.rope_delta && token_filter == other.token_filter && forced_token == other.forced_token;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -390,6 +409,7 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_u32(e.seq_step);
             w.write_i32(e.rope_delta);
             w.write_i32(e.forced_token);
+            w.write_filter(e.token_filter);
         }
     }
 
@@ -444,6 +464,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.seq_step = r.read_u32();
             e.rope_delta = r.read_i32();
             e.forced_token = r.read_i32();
+            e.token_filter = r.read_filter();
             plan.decode_entries.push_back(std::move(e));
         }
     }
@@ -1094,7 +1115,12 @@ StepPlan Scheduler::build_prefill_step() {
         }
 
         cp.is_final_chunk = b.is_final;
-        if (b.is_final && (req.sampling.presence_penalty != 0 || req.sampling.frequency_penalty != 0)) {
+        if (b.is_final && req.sampling.repetition_penalty != 1.0F) {
+            cp.repetition_prompt.assign(req.prompt_tokens.begin(),
+                                        req.prompt_tokens.begin() + req.original_prompt_tokens);
+        }
+        if (b.is_final && (req.sampling.presence_penalty != 0 || req.sampling.frequency_penalty != 0 ||
+                           req.sampling.repetition_penalty != 1.0F)) {
             cp.penalty_history = req.generated_tokens;
         }
         cp.history_prev1 =

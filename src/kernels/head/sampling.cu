@@ -35,7 +35,7 @@ __launch_bounds__(kSamplerBlock) __global__
     const int tile           = static_cast<int>(blockIdx.x);
     const SamplingConfig cfg = *cfg_ptr;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
     const std::int64_t base  = static_cast<std::int64_t>(col) * physical_rows;
     const int tile_len       = (token_domain + num_tiles - 1) / num_tiles;
@@ -51,7 +51,8 @@ __launch_bounds__(kSamplerBlock) __global__
                 penalties ? sampling_adjusted_logit(raw, draft.id_map ? draft.id_map[v] : v, cfg,
                                                     draft.overlay, draft.overlay_len)
                           : raw;
-            const unsigned long long key = sampling_sort_key(x, v);
+            const unsigned long long key = (draft.dist || target_token_allowed(cfg.target_filter, v))
+                ? sampling_sort_key(x, v) : 0ull;
             if (key > best) best = key;
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
@@ -73,7 +74,7 @@ __launch_bounds__(kSamplerBlock) __global__
                 penalties ? sampling_adjusted_logit(raw, draft.id_map ? draft.id_map[v] : v, cfg,
                                                     draft.overlay, draft.overlay_len)
                           : raw;
-            key = sampling_sort_key(x, v);
+            if (draft.dist || target_token_allowed(cfg.target_filter, v)) key = sampling_sort_key(x, v);
         }
         top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
     }
@@ -152,8 +153,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_k
             merged                        = sampling_warp_merge_top20(merged, cand, lane);
         }
         if (lane < cap) {
-            cand_val[lane] = sampling_key_float(merged);
-            cand_idx[lane] = sampling_key_index(merged);
+            cand_val[lane] = merged ? sampling_key_float(merged) : -CUDART_INF_F;
+            cand_idx[lane] = merged ? sampling_key_index(merged) : -1;
         }
     }
     __syncthreads();
@@ -235,9 +236,11 @@ std::size_t sampling_workspace_bytes(std::int32_t token_domain, std::int32_t max
 void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes,
-            cudaStream_t stream) {
+            cudaStream_t stream, bool count_token) {
     if (T == 0) { return; }
-    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, DraftArgs{},
+    DraftArgs args;
+    args.count_tokens = count_token;
+    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, args,
                   workspace, workspace_bytes, stream, "sample");
 }
 
