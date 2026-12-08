@@ -42,16 +42,20 @@ inline constexpr std::size_t kFusedSingleCtaMaxBytes = 65536;
 
 // RingCmd::flags bits.
 inline constexpr std::uint32_t kRingFlagDualRail    = 1u << 0;
+inline constexpr std::uint32_t kRingFlagSubStripe   = 1u << 1;
 
 // 64-byte cache-line-aligned GPU -> proxy doorbell command.
-// GPU writes slot, bytes, flags, then fence_system, then release-stores seq.
+// GPU writes slot, bytes, flags (and byte_offset/trailer_slot when kRingFlagSubStripe is set),
+// then fence_system, then release-stores seq.
 // Proxy polls ring[expected_seq & kRingMask].seq with acquire semantics.
 struct alignas(64) RingCmd {
     std::uint64_t seq;
     std::uint32_t slot;
     std::uint32_t bytes;
     std::uint32_t flags;
-    std::uint32_t pad[11];
+    std::uint32_t byte_offset;   // used when (flags & kRingFlagSubStripe) != 0
+    std::uint32_t trailer_slot;  // used when (flags & kRingFlagSubStripe) != 0
+    std::uint32_t pad[9];
 };
 static_assert(sizeof(RingCmd) == 64, "RingCmd must occupy exactly one 64-byte cache line");
 

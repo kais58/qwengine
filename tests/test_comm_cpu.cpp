@@ -7,11 +7,13 @@
 #include "comm/tp_config.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <thread>
+#include <limits>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -97,6 +99,16 @@ void test_ring_slot_and_slab_math() {
     static_assert(kRingSize == 256);
     static_assert(kRingMask == 255);
     static_assert(sizeof(RingCmd) == 64);
+    static_assert(offsetof(RingCmd, seq) == 0);
+    static_assert(offsetof(RingCmd, slot) == 8);
+    static_assert(offsetof(RingCmd, bytes) == 12);
+    static_assert(offsetof(RingCmd, flags) == 16);
+    static_assert(offsetof(RingCmd, byte_offset) == 20);
+    static_assert(offsetof(RingCmd, trailer_slot) == 24);
+    static_assert(offsetof(RingCmd, pad) == 28);
+    static_assert(kRingFlagDualRail == (1u << 0));
+    static_assert(kRingFlagSubStripe == (1u << 1));
+    static_assert((kRingFlagDualRail & kRingFlagSubStripe) == 0u);
     static_assert(sizeof(SlotTrailer) == 64);
     static_assert(sizeof(DeviceSeqState) == 64);
     static_assert(sizeof(TopKPair) == 8);
@@ -312,6 +324,115 @@ void test_world_size_1_lifecycle() {
     std::cout << "  world_size == 1 RdmaTransport lifecycle ok\n";
 }
 
+void test_sub_stripe_protocol() {
+    auto validate_ring_cmd = [](const RingCmd& cmd) -> bool {
+        const bool sub_stripe        = (cmd.flags & kRingFlagSubStripe) != 0u;
+        const std::uint32_t byte_off = sub_stripe ? cmd.byte_offset : 0u;
+        const std::uint32_t t_slot   = sub_stripe ? cmd.trailer_slot : cmd.slot;
+        return is_valid_slot(cmd.slot) && is_valid_slot(t_slot) && cmd.bytes > 0u &&
+               static_cast<std::size_t>(byte_off) + static_cast<std::size_t>(cmd.bytes) <=
+                   slot_capacity(cmd.slot);
+    };
+
+    // Legacy (non-sub-stripe) command ignores byte_offset and trailer_slot.
+    {
+        RingCmd legacy{};
+        legacy.seq          = 1;
+        legacy.slot         = kSmallSlots;  // 16 MiB large slot
+        legacy.bytes        = static_cast<std::uint32_t>(kLargeSlotBytes);
+        legacy.flags        = kRingFlagDualRail;
+        legacy.byte_offset  = 0xdeadbeefu;
+        legacy.trailer_slot = 0xdeadbeefu;
+        require(validate_ring_cmd(legacy), "non-sub-stripe ignores byte_offset/trailer_slot");
+    }
+
+    // Valid sub-stripe fan-out across a 16 MiB large slot (8 stripes x 2 MiB, trailers 16..23).
+    const SlabLayout l                = make_slab_layout();
+    constexpr std::uint32_t kLarge    = kSmallSlots;
+    constexpr std::uint32_t kStripes  = 8;
+    constexpr std::uint32_t kStripeB  = 2u * 1024u * 1024u;
+    constexpr std::uint32_t kTBase    = 16;
+    for (std::uint32_t i = 0; i < kStripes; ++i) {
+        RingCmd cmd{};
+        cmd.seq          = 100ull + i;
+        cmd.slot         = kLarge;
+        cmd.bytes        = kStripeB;
+        cmd.flags        = kRingFlagDualRail | kRingFlagSubStripe;
+        cmd.byte_offset  = i * kStripeB;
+        cmd.trailer_slot = kTBase + i;
+        require(validate_ring_cmd(cmd), "valid large-slot sub-stripe");
+
+        const std::size_t tx_off = l.tx_offset(cmd.slot) + cmd.byte_offset;
+        const std::size_t rx_off = l.rx_offset(cmd.slot) + cmd.byte_offset;
+        const std::size_t ta_off = l.trailer_a_offset_for(cmd.trailer_slot);
+        const std::size_t tb_off = l.trailer_b_offset_for(cmd.trailer_slot);
+        require(tx_off + cmd.bytes <= l.tx_offset(cmd.slot) + slot_capacity(cmd.slot),
+                "sub-stripe TX fits in slot");
+        require(rx_off + cmd.bytes <= l.rx_offset(cmd.slot) + slot_capacity(cmd.slot),
+                "sub-stripe RX fits in slot");
+        require(ta_off % kCacheLineBytes == 0 && tb_off % kCacheLineBytes == 0,
+                "sub-stripe trailer offsets cache-line aligned");
+        require(ta_off != l.trailer_a_offset_for(cmd.slot),
+                "sub-stripe uses dedicated trailer_slot");
+    }
+
+    // Exact end boundary on small slot (1 MiB) and large slot (16 MiB).
+    {
+        RingCmd ok_small{};
+        ok_small.slot         = 0;
+        ok_small.bytes        = 512u * 1024u;
+        ok_small.flags        = kRingFlagSubStripe;
+        ok_small.byte_offset  = 512u * 1024u;
+        ok_small.trailer_slot = 1;
+        require(validate_ring_cmd(ok_small), "exact small-slot boundary passes");
+
+        RingCmd over_small = ok_small;
+        over_small.bytes += 1u;
+        require(!validate_ring_cmd(over_small), "1 byte past small-slot capacity rejected");
+    }
+    {
+        RingCmd ok_large{};
+        ok_large.slot         = kSmallSlots + 1;
+        ok_large.bytes        = 1024u * 1024u;
+        ok_large.flags        = kRingFlagSubStripe | kRingFlagDualRail;
+        ok_large.byte_offset  = static_cast<std::uint32_t>(kLargeSlotBytes - 1024u * 1024u);
+        ok_large.trailer_slot = kSmallSlots - 1;
+        require(validate_ring_cmd(ok_large), "exact large-slot boundary passes");
+
+        RingCmd over_large = ok_large;
+        over_large.byte_offset += 1u;
+        require(!validate_ring_cmd(over_large), "1 byte past large-slot capacity rejected");
+    }
+
+    // Invalid sub-stripe fields rejected.
+    {
+        RingCmd zero_bytes{};
+        zero_bytes.slot         = kSmallSlots;
+        zero_bytes.bytes        = 0;
+        zero_bytes.flags        = kRingFlagSubStripe;
+        zero_bytes.byte_offset  = 0;
+        zero_bytes.trailer_slot = 0;
+        require(!validate_ring_cmd(zero_bytes), "zero bytes rejected");
+
+        RingCmd bad_slot = zero_bytes;
+        bad_slot.slot    = kTotalSlots;
+        bad_slot.bytes   = 4096;
+        require(!validate_ring_cmd(bad_slot), "out-of-range slot rejected");
+
+        RingCmd bad_trailer        = zero_bytes;
+        bad_trailer.bytes          = 4096;
+        bad_trailer.trailer_slot   = kTotalSlots;
+        require(!validate_ring_cmd(bad_trailer), "out-of-range trailer_slot rejected");
+
+        RingCmd wrap_u32       = zero_bytes;
+        wrap_u32.bytes         = 64;
+        wrap_u32.byte_offset   = std::numeric_limits<std::uint32_t>::max();
+        require(!validate_ring_cmd(wrap_u32), "uint32 byte_offset + bytes wraparound rejected");
+    }
+
+    std::cout << "  sub-stripe RingCmd protocol & boundary math ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +445,7 @@ int main() {
                    "collective byte range");
     test_topk_merge_oracle();
     test_world_size_1_lifecycle();
+    test_sub_stripe_protocol();
     std::cout << "PASS\n";
     return 0;
 }

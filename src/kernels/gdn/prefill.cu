@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -120,9 +119,10 @@ constexpr int kPadA         = kBT + 8;  // 72 bf16 = 144 B
 constexpr int kVTile        = 32;       // value rows per scan CTA -> 32*4 = 128 CTAs (1 wave on 170 SMs)
 constexpr int kPadV         = kVTile + 8;  // 40 bf16 = 80 B
 constexpr int kThreads      = 256;
-// 16 chunks = 1024 tokens -> ~28.3 MiB workspace, fitting inside L2 cache between prepare & scan.
-constexpr int kStripeChunks = 16;
-constexpr int kStripeTokens = kStripeChunks * kBT;
+// 16 chunks = 1024 tokens -> ~28.3 MiB (TP=1) or ~14.1 MiB (TP=2), fitting inside L2 cache
+// between prepare and scan (32 chunks on TP=2 spills GB10's 24 MiB L2 and measured slower).
+constexpr int kStripeChunks  = 16;
+constexpr int kStripeTokens  = kStripeChunks * kBT;
 constexpr std::size_t kAlign = 256;
 
 static_assert(kValueHeads % kQkHeads == 0);
@@ -184,26 +184,46 @@ PrefillLayout plan_prefill(std::int32_t tokens, std::int32_t tp_size) {
     return layout;
 }
 
+// 4-float-aligned packed strictly-lower-triangular offset for row r (0 <= j < r < 64):
+// row k (k >= 1) occupies ((k + 3) & ~3) floats so every row starts on a 16-byte boundary
+// for LDS.128 in forward substitution, and both kGroup=2 heads fit inside Qs (16896 <= 17408 B).
+__host__ __device__ constexpr int l_tri_row_off(int r) {
+    if (r <= 0) { return 0; }
+    const int m   = r - 1;
+    const int q   = m >> 2;
+    const int rem = m & 3;
+    return 4 * (q + 1) * (2 * q + rem);
+}
+constexpr int kLTriElems = l_tri_row_off(kBT);  // 2112 floats = 8448 B (256B aligned)
+
 // Stage 1, one CTA per (chunk, Q/K head): fuses Q/K L2-norm, computes K K^T and Q K^T once via
-// BF16 Tensor Core MMA (FP32 accumulate), then solves WY (exact FP32 forward substitution) for
-// all kQkGroup value heads sharing that Q/K head. L reuses Qs shared memory after Q K^T.
+// BF16 Tensor Core MMA (FP32 accumulate), materializes packed lower-triangular L[kGroup] and
+// ws.aqk[kGroup] up front (killing kk/qk's 32 regs before WY), then solves WY (exact FP32 forward
+// substitution) for all kGroup value heads sharing that Q/K head. L reuses Qs shared memory.
 struct PrepareSmem {
-    static constexpr int kKsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);  // 17408 B
-    static constexpr int kQsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);  // 17408 B (>= 64*64*4)
+    static constexpr int kGroup      = kValueHeads / kQkHeads;                 // 2
+    static constexpr int kKsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);    // 17408 B
+    static constexpr int kQsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);    // 17408 B
+    static constexpr int kVecBytes   = kGroup * kBT * sizeof(float);           // 512 B
     static constexpr int kOffKs      = 0;
-    static constexpr int kOffQs      = kOffKs + kKsBytes;
-    static constexpr int kOffG       = kOffQs + kQsBytes;
-    static constexpr int kOffBt      = kOffG + kBT * sizeof(float);
-    static constexpr int kOffBtEg    = kOffBt + kBT * sizeof(float);
-    static constexpr int kTotalBytes = kOffBtEg + kBT * sizeof(float);       // 35584 B (2 CTAs/SM)
+    static constexpr int kOffQs      = kOffKs + kKsBytes;                      // 17408
+    static constexpr int kOffG       = kOffQs + kQsBytes;                      // 34816
+    static constexpr int kOffBt      = kOffG + kVecBytes;                      // 35328
+    static constexpr int kOffBtEg    = kOffBt + kVecBytes;                     // 35840
+    static constexpr int kTotalBytes = kOffBtEg + kVecBytes;                   // 36352 B (2 CTAs/SM)
 };
-static_assert(PrepareSmem::kQsBytes >= kBT * kBT * static_cast<int>(sizeof(float)));
+static_assert(kLTriElems == 2112);
+static_assert(kLTriElems * PrepareSmem::kGroup * static_cast<int>(sizeof(float)) <=
+              PrepareSmem::kQsBytes);
+static_assert(PrepareSmem::kTotalBytes <= 48 * 1024);
 
 template <int TpSize>
 __global__ void __launch_bounds__(kThreads, 2)
     chunk_prepare_kernel(const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
                          const float* __restrict__ beta, ChunkBuffers ws) {
     using G = gdn::TpGeometry<TpSize>;
+    static_assert(G::kGroup == PrepareSmem::kGroup);
+    static_assert(G::kGroup * kBT <= kThreads);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* const Ks   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffKs);
     auto* const Qs   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffQs);
@@ -239,126 +259,187 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     __syncthreads();
 
-    // K K^T and Q K^T via BF16 m16n8k16 MMA (FP32 accumulate), shared across kQkGroup value heads.
-    // 8 warps = 4 row-warps (16 rows each) x 2 col-warps (32 cols each = 4 n-tiles of 8).
-    const int wt = warp >> 1;
-    const int wc = warp & 1;
-    const int mg = lane >> 2;
-    const int mc = lane & 3;
-    float kk[4][4] = {};
-    float qk[4][4] = {};
+    // K K^T and Q K^T via BF16 m16n8k16 MMA (FP32 accumulate), followed immediately by
+    // materializing L[0..kGroup-1] and ws.aqk[0..kGroup-1] so kk[4][4] & qk[4][4] (32 regs)
+    // are dead before the 64-element FP32 WY forward substitution.
+    {
+        // 8 warps = 4 row-warps (16 rows each) x 2 col-warps (32 cols each = 4 n-tiles of 8).
+        const int wt = warp >> 1;
+        const int wc = warp & 1;
+        const int mg = lane >> 2;
+        const int mc = lane & 3;
+        float kk[4][4] = {};
+        float qk[4][4] = {};
 #pragma unroll
-    for (int ks = 0; ks < kD / 16; ++ks) {
-        const int a_row = wt * 16 + (lane & 15);
-        const int a_col = ks * 16 + (lane >> 4) * 8;
-        unsigned ak0, ak1, ak2, ak3, aq0, aq1, aq2, aq3;
-        ldmatrix_x4(ak0, ak1, ak2, ak3, smem_addr(Ks + a_row * kPadD + a_col));
-        ldmatrix_x4(aq0, aq1, aq2, aq3, smem_addr(Qs + a_row * kPadD + a_col));
+        for (int ks = 0; ks < kD / 16; ++ks) {
+            const int a_row = wt * 16 + (lane & 15);
+            const int a_col = ks * 16 + (lane >> 4) * 8;
+            unsigned ak0, ak1, ak2, ak3, aq0, aq1, aq2, aq3;
+            ldmatrix_x4(ak0, ak1, ak2, ak3, smem_addr(Ks + a_row * kPadD + a_col));
+            ldmatrix_x4(aq0, aq1, aq2, aq3, smem_addr(Qs + a_row * kPadD + a_col));
 #pragma unroll
-        for (int np = 0; np < 2; ++np) {
-            const int b_row = wc * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
-            const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
-            unsigned b0, b1, b2, b3;
-            ldmatrix_x4(b0, b1, b2, b3, smem_addr(Ks + b_row * kPadD + b_col));
-            mma_bf16(kk[2 * np][0], kk[2 * np][1], kk[2 * np][2], kk[2 * np][3],
-                     ak0, ak1, ak2, ak3, b0, b1);
-            mma_bf16(kk[2 * np + 1][0], kk[2 * np + 1][1], kk[2 * np + 1][2], kk[2 * np + 1][3],
-                     ak0, ak1, ak2, ak3, b2, b3);
-            mma_bf16(qk[2 * np][0], qk[2 * np][1], qk[2 * np][2], qk[2 * np][3],
-                     aq0, aq1, aq2, aq3, b0, b1);
-            mma_bf16(qk[2 * np + 1][0], qk[2 * np + 1][1], qk[2 * np + 1][2], qk[2 * np + 1][3],
-                     aq0, aq1, aq2, aq3, b2, b3);
+            for (int np = 0; np < 2; ++np) {
+                const int b_row = wc * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
+                const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, smem_addr(Ks + b_row * kPadD + b_col));
+                mma_bf16(kk[2 * np][0], kk[2 * np][1], kk[2 * np][2], kk[2 * np][3],
+                         ak0, ak1, ak2, ak3, b0, b1);
+                mma_bf16(kk[2 * np + 1][0], kk[2 * np + 1][1], kk[2 * np + 1][2], kk[2 * np + 1][3],
+                         ak0, ak1, ak2, ak3, b2, b3);
+                mma_bf16(qk[2 * np][0], qk[2 * np][1], qk[2 * np][2], qk[2 * np][3],
+                         aq0, aq1, aq2, aq3, b0, b1);
+                mma_bf16(qk[2 * np + 1][0], qk[2 * np + 1][1], qk[2 * np + 1][2], qk[2 * np + 1][3],
+                         aq0, aq1, aq2, aq3, b2, b3);
+            }
         }
-    }
-    __syncthreads();  // Qs is now free and aliased by L.
+        __syncthreads();  // Qs is now free and aliased by packed L[0..kGroup-1].
 
-    const __nv_bfloat16* const v_base = conv_out + 2 * G::kKeyDim;
-    const bool is_u                   = tid < kD;
-    const int col                     = tid & (kD - 1);
-
-    for (int gh = 0; gh < G::kGroup; ++gh) {
-        const int h = qh * G::kGroup + gh;
-        const std::int64_t ch = static_cast<std::int64_t>(chunk) * G::kVHeads + h;
-
-        // Load beta & g and run 2-warp inclusive prefix sum over Gp[0..63].
-        if (tid < kBT) {
-            Bt[tid] = beta[(t0 + tid) * G::kVHeads + h];
-            float gv = g[(t0 + tid) * G::kVHeads + h];
+        // Load beta & g and run 2-warp inclusive prefix sum over Gp[gh][0..63] for all kGroup
+        // heads in parallel (4 warps active, 2 barriers total).
+        if (tid < G::kGroup * kBT) {
+            const int gh_p = tid / kBT;
+            const int t_p  = tid & (kBT - 1);
+            const int h_p  = qh * G::kGroup + gh_p;
+            Bt[gh_p * kBT + t_p] = beta[(t0 + t_p) * G::kVHeads + h_p];
+            float gv = g[(t0 + t_p) * G::kVHeads + h_p];
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const float prev = __shfl_up_sync(0xffffffffu, gv, off);
                 if (lane >= off) { gv += prev; }
             }
-            Gp[tid] = gv;
+            Gp[gh_p * kBT + t_p] = gv;
         }
         __syncthreads();
-        if (tid < kBT && warp == 1) {
-            Gp[tid] += Gp[31];
+        if (tid < G::kGroup * kBT && (warp & 1) == 1) {
+            const int gh_p = tid / kBT;
+            const int t_p  = tid & (kBT - 1);
+            Gp[gh_p * kBT + t_p] += Gp[gh_p * kBT + 31];
         }
         __syncthreads();
-        if (tid < kBT) {
-            const float gv    = Gp[tid];
-            const float glast = Gp[kBT - 1];
-            const float eg    = expf(gv);
-            BtEg[tid]         = Bt[tid] * eg;
-            ws.eg[ch * kBT + tid]  = eg;
-            ws.ekd[ch * kBT + tid] = expf(glast - gv);
-            if (tid == 0) { ws.dlast[ch] = expf(glast); }
+        if (tid < G::kGroup * kBT) {
+            const int gh_p           = tid / kBT;
+            const int t_p            = tid & (kBT - 1);
+            const int h_p            = qh * G::kGroup + gh_p;
+            const std::int64_t ch_p  = static_cast<std::int64_t>(chunk) * G::kVHeads + h_p;
+            const float gv           = Gp[gh_p * kBT + t_p];
+            const float glast        = Gp[gh_p * kBT + kBT - 1];
+            const float eg           = expf(gv);
+            BtEg[gh_p * kBT + t_p]   = Bt[gh_p * kBT + t_p] * eg;
+            ws.eg[ch_p * kBT + t_p]  = eg;
+            ws.ekd[ch_p * kBT + t_p] = expf(glast - gv);
+            if (t_p == 0) { ws.dlast[ch_p] = expf(glast); }
         }
 
-        // Materialize L[64][64] (FP32) and ws.aqk[chunk][h][64][64] (BF16).
-        __nv_bfloat16* const aqk_dst = ws.aqk + ch * (kBT * kBT);
-        const int r0 = wt * 16 + mg;
-        const int r1 = r0 + 8;
-        const float gr0 = Gp[r0], gr1 = Gp[r1];
-        const float br0 = Bt[r0], br1 = Bt[r1];
+        // Materialize packed strictly-lower-triangular L[gh] (FP32) and ws.aqk[chunk][h] (BF16).
+        const int r0     = wt * 16 + mg;
+        const int r1     = r0 + 8;
+        const int r0_off = l_tri_row_off(r0);
+        const int r1_off = l_tri_row_off(r1);
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int j0    = wc * 32 + nt * 8 + 2 * mc;
-            const int j1    = j0 + 1;
-            const float gj0 = Gp[j0], gj1 = Gp[j1];
-            const float d00 = r0 >= j0 ? expf(gr0 - gj0) : 0.0f;
-            const float d01 = r0 >= j1 ? expf(gr0 - gj1) : 0.0f;
-            const float d10 = r1 >= j0 ? expf(gr1 - gj0) : 0.0f;
-            const float d11 = r1 >= j1 ? expf(gr1 - gj1) : 0.0f;
-            store_vec(L + r0 * kBT + j0,
-                      make_float2(r0 > j0 ? br0 * kk[nt][0] * d00 : 0.0f,
-                                  r0 > j1 ? br0 * kk[nt][1] * d01 : 0.0f));
-            store_vec(L + r1 * kBT + j0,
-                      make_float2(r1 > j0 ? br1 * kk[nt][2] * d10 : 0.0f,
-                                  r1 > j1 ? br1 * kk[nt][3] * d11 : 0.0f));
-            store_vec(aqk_dst + r0 * kBT + j0,
-                      pack_bf2(r0 >= j0 ? qk[nt][0] * d00 : 0.0f,
-                               r0 >= j1 ? qk[nt][1] * d01 : 0.0f));
-            store_vec(aqk_dst + r1 * kBT + j0,
-                      pack_bf2(r1 >= j0 ? qk[nt][2] * d10 : 0.0f,
-                               r1 >= j1 ? qk[nt][3] * d11 : 0.0f));
+        for (int gh = 0; gh < G::kGroup; ++gh) {
+            const int h                  = qh * G::kGroup + gh;
+            const std::int64_t ch        = static_cast<std::int64_t>(chunk) * G::kVHeads + h;
+            const float* const Gp_h      = Gp + gh * kBT;
+            const float* const Bt_h      = Bt + gh * kBT;
+            float* const L_h             = L + gh * kLTriElems;
+            __nv_bfloat16* const aqk_dst = ws.aqk + ch * (kBT * kBT);
+            const float gr0 = Gp_h[r0], gr1 = Gp_h[r1];
+            const float br0 = Bt_h[r0], br1 = Bt_h[r1];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int j0    = wc * 32 + nt * 8 + 2 * mc;
+                const int j1    = j0 + 1;
+                const float gj0 = Gp_h[j0], gj1 = Gp_h[j1];
+                const float d00 = r0 >= j0 ? expf(gr0 - gj0) : 0.0f;
+                const float d01 = r0 >= j1 ? expf(gr0 - gj1) : 0.0f;
+                const float d10 = r1 >= j0 ? expf(gr1 - gj0) : 0.0f;
+                const float d11 = r1 >= j1 ? expf(gr1 - gj1) : 0.0f;
+                if (r0 > j0) { L_h[r0_off + j0] = br0 * kk[nt][0] * d00; }
+                if (r0 > j1) { L_h[r0_off + j1] = br0 * kk[nt][1] * d01; }
+                if (r1 > j0) { L_h[r1_off + j0] = br1 * kk[nt][2] * d10; }
+                if (r1 > j1) { L_h[r1_off + j1] = br1 * kk[nt][3] * d11; }
+                store_vec(aqk_dst + r0 * kBT + j0,
+                          pack_bf2(r0 >= j0 ? qk[nt][0] * d00 : 0.0f,
+                                   r0 >= j1 ? qk[nt][1] * d01 : 0.0f));
+                store_vec(aqk_dst + r1 * kBT + j0,
+                          pack_bf2(r1 >= j0 ? qk[nt][2] * d10 : 0.0f,
+                                   r1 >= j1 ? qk[nt][3] * d11 : 0.0f));
+            }
         }
-        __syncthreads();
+    }
+    __syncthreads();  // L[0..kGroup-1] and BtEg[0..kGroup-1] visible; kk & qk are dead.
 
-        // Exact FP32 forward substitution: columns 0..127 solve U, 128..255 solve W.
-        const __nv_bfloat16* const vcol =
-            v_base + t0 * G::kConvC + static_cast<std::int64_t>(h) * kD + col;
+    // Exact FP32 forward substitution: columns 0..127 solve U, 128..255 solve W.
+    // All SMEM tables are read-only now, so no inter-head barrier is needed.
+    const bool is_u               = tid < kD;
+    const int col                 = tid & (kD - 1);
+    const int h0                  = qh * G::kGroup;
+    const std::int64_t ch0        = static_cast<std::int64_t>(chunk) * G::kVHeads + h0;
+    const __nv_bfloat16* const Ks_col = Ks + col;
+    const __nv_bfloat16* vcol =
+        conv_out + t0 * G::kConvC + 2 * G::kKeyDim + static_cast<std::int64_t>(h0) * kD + col;
+    __nv_bfloat16* dst = (is_u ? ws.U : ws.W) + ch0 * (kBT * kD) + col;
+
+#pragma unroll 1
+    for (int gh = 0; gh < G::kGroup; ++gh) {
+        const float* const Bt_h   = Bt + gh * kBT;
+        const float* const BtEg_h = BtEg + gh * kBT;
+        const float* const L_h    = L + gh * kLTriElems;
+
         float x[kBT];
+        if (is_u) {
 #pragma unroll
-        for (int i = 0; i < kBT; ++i) {
-            float rhs = is_u
-                ? Bt[i] * __bfloat162float(vcol[static_cast<std::int64_t>(i) * G::kConvC])
-                : BtEg[i] * __bfloat162float(Ks[i * kPadD + col]);
+            for (int i = 0; i < kBT; i += 4) {
+                const float4 bt = load_vec<float4>(Bt_h + i);
+                x[i + 0] = bt.x * __bfloat162float(vcol[static_cast<std::int64_t>(i + 0) * G::kConvC]);
+                x[i + 1] = bt.y * __bfloat162float(vcol[static_cast<std::int64_t>(i + 1) * G::kConvC]);
+                x[i + 2] = bt.z * __bfloat162float(vcol[static_cast<std::int64_t>(i + 2) * G::kConvC]);
+                x[i + 3] = bt.w * __bfloat162float(vcol[static_cast<std::int64_t>(i + 3) * G::kConvC]);
+            }
+        } else {
 #pragma unroll
-            for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
-            x[i] = rhs;
+            for (int i = 0; i < kBT; i += 4) {
+                const float4 bteg = load_vec<float4>(BtEg_h + i);
+                x[i + 0] = bteg.x * __bfloat162float(Ks_col[(i + 0) * kPadD]);
+                x[i + 1] = bteg.y * __bfloat162float(Ks_col[(i + 1) * kPadD]);
+                x[i + 2] = bteg.z * __bfloat162float(Ks_col[(i + 2) * kPadD]);
+                x[i + 3] = bteg.w * __bfloat162float(Ks_col[(i + 3) * kPadD]);
+            }
         }
-        __nv_bfloat16* const dst = (is_u ? ws.U : ws.W) + ch * (kBT * kD) + col;
+
+#pragma unroll
+        for (int i = 1; i < kBT; ++i) {
+            float acc                = x[i];
+            const float* const L_row = L_h + l_tri_row_off(i);
+#pragma unroll
+            for (int j = 0; j < (i & ~3); j += 4) {
+                const float4 lv = load_vec<float4>(L_row + j);
+                acc = fmaf(-lv.x, x[j + 0], acc);
+                acc = fmaf(-lv.y, x[j + 1], acc);
+                acc = fmaf(-lv.z, x[j + 2], acc);
+                acc = fmaf(-lv.w, x[j + 3], acc);
+            }
+#pragma unroll
+            for (int j = (i & ~3); j < i; ++j) {
+                acc = fmaf(-L_row[j], x[j], acc);
+            }
+            x[i] = acc;
+        }
+
 #pragma unroll
         for (int i = 0; i < kBT; ++i) { dst[i * kD] = __float2bfloat16_rn(x[i]); }
-        if (gh + 1 < G::kGroup) { __syncthreads(); }
+
+        vcol += kD;
+        dst += kBT * kD;
     }
 }
 
-// Stage 2, one CTA per (value head, 32-row value tile) = 128 CTAs (1 wave on 170 SMs), sequential
-// over chunks inside a stripe. Recurrent state S[32][128] lives in FP32 registers (16 regs/thread)
-// across the whole stripe; W, Q, K, and Aqk stream via cp.async straight from L2 cache.
+// Stage 2, one CTA per (value head, 32-row value tile) = 64 CTAs at TP=2 (1 wave on 48 SMs at
+// 2 CTAs/SM) or 128 CTAs at TP=1, sequential over chunks inside a stripe. Recurrent state
+// S[32][128] lives in FP32 registers (16 regs/thread) across the whole stripe; W, Q, K share
+// single-buffered buf0 (dropping SMEM from 63488 B to 46080 B <= 48 KiB for 2 CTAs/SM) while
+// Aqk and K copies overlap with Phases (a) and (b2).
 struct ScanSmem {
     static constexpr int kSBytes     = kVTile * kPadD * sizeof(__nv_bfloat16);  // 8704 B
     static constexpr int kBufBytes   = kBT * kPadD * sizeof(__nv_bfloat16);     // 17408 B
@@ -366,14 +447,15 @@ struct ScanSmem {
     static constexpr int kVnBytes    = kBT * kPadV * sizeof(__nv_bfloat16);     // 5120 B
     static constexpr int kOffS       = 0;
     static constexpr int kOffBuf0    = kOffS + kSBytes;
-    static constexpr int kOffBuf1    = kOffBuf0 + kBufBytes;
-    static constexpr int kOffA       = kOffBuf1 + kBufBytes;
+    static constexpr int kOffA       = kOffBuf0 + kBufBytes;
     static constexpr int kOffVn      = kOffA + kABytes;
     static constexpr int kOffVnDec   = kOffVn + kVnBytes;
     static constexpr int kOffEg      = kOffVnDec + kVnBytes;
     static constexpr int kOffEkd     = kOffEg + kBT * sizeof(float);
-    static constexpr int kTotalBytes = kOffEkd + kBT * sizeof(float);           // 63488 B
+    static constexpr int kTotalBytes = kOffEkd + kBT * sizeof(float);           // 46080 B (2 CTAs/SM)
 };
+static_assert(ScanSmem::kTotalBytes == 46080);
+static_assert(ScanSmem::kTotalBytes <= 48 * 1024);
 
 __device__ __forceinline__ void cp_tile_64x128(__nv_bfloat16* dst,
                                                const __nv_bfloat16* __restrict__ src, int tid) {
@@ -400,14 +482,13 @@ __device__ __forceinline__ void cp_tile_64x64(__nv_bfloat16* dst,
 }
 
 template <int TpSize>
-__global__ void __launch_bounds__(kThreads, 1)
+__global__ void __launch_bounds__(kThreads, 2)
     chunk_scan_kernel(const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
                       ChunkBuffers ws, int chunks) {
     using G = gdn::TpGeometry<TpSize>;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* const S_bf16 = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffS);
     auto* const buf0   = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffBuf0);
-    auto* const buf1   = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffBuf1);
     auto* const A_bf16 = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffA);
     auto* const Vn     = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffVn);
     auto* const Vn_dec = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffVnDec);
@@ -445,7 +526,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         s_reg[nt][3] = v_hi.y;
     }
 
-    // Kick off chunk 0 W load into buf0.
+    // Kick off chunk 0 W load into buf0 (1 in-flight cp.async group on loop entry).
     cp_tile_64x128(buf0, ws.W + static_cast<std::int64_t>(h) * (kBT * kD), tid);
     cp_commit();
 
@@ -457,7 +538,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         const std::int64_t cqh = static_cast<std::int64_t>(chunk) * G::kQkHeads + qh;
         const std::int64_t t0  = static_cast<std::int64_t>(chunk) * kBT;
 
-        // Overlap S FP32->BF16 packing and eg/ekd loads with W[chunk] copy.
+        // Overlap S FP32->BF16 packing, eg/ekd loads, and Aqk prefetch with W[chunk] copy.
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int sr0 = wv * 16 + mg;
@@ -471,13 +552,12 @@ __global__ void __launch_bounds__(kThreads, 1)
             ekd[tid] = ws.ekd[ch * kBT + tid];
         }
 
-        // Prefetch Q[chunk] -> buf1 and Aqk[chunk] -> A_bf16 while running Phase (a).
-        cp_tile_64x128(buf1, ws.qn + cqh * (kBT * kD), tid);
+        // Prefetch Aqk[chunk] -> A_bf16 (queue: [W, Aqk]) while running Phase (a).
         cp_tile_64x64(A_bf16, ws.aqk + ch * (kBT * kBT), tid);
         cp_commit();
 
         cp_wait<1>();
-        __syncthreads();
+        __syncthreads();  // W[chunk] ready in buf0; S_bf16, eg, ekd visible (Aqk still in flight).
 
         // (a) v_new = U - W S^T. Also write ekd-scaled Vn_dec so K streams unscaled in Phase (c).
         {
@@ -513,27 +593,35 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
         __syncthreads();  // Done reading buf0 (W); Vn/Vn_dec visible.
 
-        // Prefetch K[chunk] -> buf0 while running Phase (b).
-        cp_tile_64x128(buf0, ws.kn + cqh * (kBT * kD), tid);
+        // Load Q[chunk] -> buf0 (queue: [Aqk, Q]) and wait for both Aqk and Q.
+        cp_tile_64x128(buf0, ws.qn + cqh * (kBT * kD), tid);
         cp_commit();
 
-        cp_wait<1>();
-        __syncthreads();
+        cp_wait<0>();
+        __syncthreads();  // Q[chunk] ready in buf0; Aqk[chunk] ready in A_bf16 (queue empty).
 
         // (b) o_t = scale * (e^{G_t} * (q_t S^T) + sum_{s<=t} Aqk[t][s] v_new_s).
         {
+            // (b1) q_t S^T (reads buf0 = Q and S_bf16).
             float o[2][4] = {};
 #pragma unroll
             for (int ks = 0; ks < kD / 16; ++ks) {
                 unsigned a0, a1, a2, a3, b0, b1, b2, b3;
                 ldmatrix_x4(a0, a1, a2, a3,
-                            smem_addr(buf1 + (wt * 16 + (lane & 15)) * kPadD + ks * 16 + (lane >> 4) * 8));
+                            smem_addr(buf0 + (wt * 16 + (lane & 15)) * kPadD + ks * 16 + (lane >> 4) * 8));
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_addr(S_bf16 + (wvp * 16 + (lane & 7) + ((lane >> 4) << 3)) * kPadD +
                                       ks * 16 + ((lane >> 3) & 1) * 8));
                 mma_bf16(o[0][0], o[0][1], o[0][2], o[0][3], a0, a1, a2, a3, b0, b1);
                 mma_bf16(o[1][0], o[1][1], o[1][2], o[1][3], a0, a1, a2, a3, b2, b3);
             }
+            __syncthreads();  // Done reading buf0 (Q).
+
+            // Immediately overlap K[chunk] -> buf0 (queue: [K]) with eg scale, Phase (b2),
+            // output store, and S decay.
+            cp_tile_64x128(buf0, ws.kn + cqh * (kBT * kD), tid);
+            cp_commit();
+
             const float eg0 = eg[tr0];
             const float eg1 = eg[tr1];
 #pragma unroll
@@ -543,7 +631,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                 o[nt][2] *= eg1;
                 o[nt][3] *= eg1;
             }
-            // Causal skip: Aqk is lower-triangular so token warp wt only reads blocks 0..wt.
+            // (b2) Causal skip: Aqk is lower-triangular so token warp wt only reads blocks 0..wt.
             for (int ks = 0; ks <= wt; ++ks) {
                 unsigned a0, a1, a2, a3, b0, b1, b2, b3;
                 ldmatrix_x4(a0, a1, a2, a3,
@@ -575,7 +663,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
 
         cp_wait<0>();
-        __syncthreads();  // K[chunk] ready in buf0.
+        __syncthreads();  // K[chunk] ready in buf0 (queue empty).
 
         // (c) S = S e^{G_63} + Vn_dec^T K in FP32 registers.
 #pragma unroll
@@ -596,7 +684,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                          s_reg[2 * np + 1][3], a0, a1, a2, a3, b2, b3);
             }
         }
-        __syncthreads();  // Done reading buf0 (K).
+        __syncthreads();  // Done reading buf0 (K) and Vn_dec.
         if (chunk + 1 < chunks) {
             const std::int64_t next_ch = static_cast<std::int64_t>(chunk + 1) * G::kVHeads + h;
             cp_tile_64x128(buf0, ws.W + next_ch * (kBT * kD), tid);
@@ -613,8 +701,6 @@ __global__ void __launch_bounds__(kThreads, 1)
         store_vec(state_out + state_base + sr1 * kD + sc, make_float2(s_reg[nt][2], s_reg[nt][3]));
     }
 }
-
-std::once_flag g_scan_attr_once;
 
 template <int TpSize>
 void launch_gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
@@ -637,17 +723,6 @@ void launch_gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const flo
         ws.eg    = static_cast<float*>(layout.eg.bind(workspace, workspace_bytes));
         ws.ekd   = static_cast<float*>(layout.ekd.bind(workspace, workspace_bytes));
         ws.dlast = static_cast<float*>(layout.dlast.bind(workspace, workspace_bytes));
-
-        std::call_once(g_scan_attr_once, [] {
-            if constexpr (ScanSmem::kTotalBytes > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel<1>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                ScanSmem::kTotalBytes));
-                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel<2>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                ScanSmem::kTotalBytes));
-            }
-        });
 
         const float* cur_state = state_in;
         for (std::int32_t off = 0; off < full; off += kStripeTokens) {

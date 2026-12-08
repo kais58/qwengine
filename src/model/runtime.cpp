@@ -130,7 +130,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     throw StartupError("cannot read " + vocab_path.string());
                 }
             } else {
-                int32_t draft_vocab_size = kDefaultDraftVocab;
+                // TP>1 has no 512-token per-sequence supplement, so 49152 rows (+32 MiB FP8)
+                // covers substantially more tokens and beats 32768 at both c=1 and c=16..24.
+                int32_t draft_vocab_size =
+                    (has_dflash && options_.tp_size > 1) ? 49152 : kDefaultDraftVocab;
                 const char* env          = std::getenv("QWENGINE_DRAFT_VOCAB");
                 if (!env && has_dflash) env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB");
                 if (env) {

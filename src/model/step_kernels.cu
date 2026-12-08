@@ -909,7 +909,8 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
 __global__ void scatter_slot_drafts_kernel(int32_t B, const int32_t* __restrict__ active_slots,
                                            const int32_t* __restrict__ enable_dflash,
                                            const kernels::DraftDistribution* __restrict__ batch_dists,
-                                           kernels::DraftDistribution* __restrict__ slot_dists) {
+                                           kernels::DraftDistribution* __restrict__ slot_dists,
+                                           BatchStepOutDev* out_conf) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= B) return;
   const int32_t slot = active_slots[b];
@@ -918,11 +919,45 @@ __global__ void scatter_slot_drafts_kernel(int32_t B, const int32_t* __restrict_
   if (s >= kernels::kDflashDraftSlots) return;
   kernels::DraftDistribution* dst =
       slot_dists + static_cast<std::size_t>(slot) * kStepMaxTokens + s;
+  const std::size_t idx = static_cast<std::size_t>(b) * kernels::kDflashDraftSlots + s;
   if (enable_dflash != nullptr && enable_dflash[b] == 0) {
     dst->n = 0;
+    if (out_conf != nullptr) {
+      out_conf->draft_conf[idx] = 1.0f;
+      out_conf->draft_conf_expected[idx] = 1.0f;
+    }
   } else {
-    *dst = batch_dists[static_cast<std::size_t>(b) * kernels::kDflashDraftSlots + s];
+    const kernels::DraftDistribution& d = batch_dists[idx];
+    *dst = d;
+    if (out_conf != nullptr) {
+      const int32_t token = out_conf->next_drafts[idx];
+      float conf = d.n > 0 ? 0.0f : 1.0f;
+      float expected = d.n > 0 ? 0.0f : 1.0f;
+      for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+        if (d.ids[i] == token) conf = d.probs[i];
+        expected += d.probs[i] * d.probs[i];
+      }
+      out_conf->draft_conf[idx] = conf;
+      out_conf->draft_conf_expected[idx] = expected;
+    }
   }
+}
+
+__global__ void draft_confidence_raw_kernel(const kernels::DraftDistribution* dists,
+                                            const int32_t* drafts, float* conf_out,
+                                            float* expected_out, int32_t slots) {
+  const int j = static_cast<int>(threadIdx.x);
+  if (j >= slots) return;
+  const kernels::DraftDistribution& d = dists[j];
+  const int32_t token = drafts[j];
+  float conf = d.n > 0 ? 0.0f : 1.0f;
+  float expected = d.n > 0 ? 0.0f : 1.0f;
+  for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+    if (d.ids[i] == token) conf = d.probs[i];
+    expected += d.probs[i] * d.probs[i];
+  }
+  conf_out[j] = conf;
+  expected_out[j] = expected;
 }
 
 }  // namespace
@@ -1097,10 +1132,19 @@ void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
 
 void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int32_t* enable_dflash,
                               const kernels::DraftDistribution* batch_dists,
-                              kernels::DraftDistribution* slot_dists, cudaStream_t s) {
+                              kernels::DraftDistribution* slot_dists, cudaStream_t s,
+                              BatchStepOutDev* out_conf) {
   if (B <= 0) return;
   scatter_slot_drafts_kernel<<<static_cast<unsigned>(B), 32, 0, s>>>(
-      B, active_slots, enable_dflash, batch_dists, slot_dists);
+      B, active_slots, enable_dflash, batch_dists, slot_dists, out_conf);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const int32_t* drafts,
+                               float* conf_out, float* expected_out, int32_t slots,
+                               cudaStream_t s) {
+  if (slots <= 0) return;
+  draft_confidence_raw_kernel<<<1, 32, 0, s>>>(dists, drafts, conf_out, expected_out, slots);
   CUDA_CHECK(cudaGetLastError());
 }
 

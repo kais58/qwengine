@@ -182,6 +182,8 @@ struct alignas(16) BatchStepOutDev {
   int32_t accepted[kMaxBatchSeqs];                // [B], 0..T-1
   int32_t anchor[kMaxBatchSeqs];                  // [B], -1 for padded seqs
   int32_t next_drafts[kMaxBatchSeqs * kernels::kDflashDraftSlots];  // [B][7]
+  float draft_conf[kMaxBatchSeqs * kernels::kDflashDraftSlots];     // [B][7] q_j(d_j)
+  float draft_conf_expected[kMaxBatchSeqs * kernels::kDflashDraftSlots];  // [B][7] sum q_j(x)^2
   int32_t pad[kMaxBatchSeqs];                     // keep 16B alignment
 };
 
@@ -207,9 +209,16 @@ void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
                                 const kernels::DraftDistribution* slot_draft_dists,
                                 int32_t* ple_history_dev, int32_t eos_token, cudaStream_t s);
 
-// Scatters per-batch DFlash2 draft distributions [B][7] into per-slot storage [max_running][8].
+// Scatters per-batch DFlash2 draft distributions [B][7] into per-slot storage [max_running][8]
+// and optionally records per-slot causal confidence (q_j(d_j) and sum q_j(x)^2) into BatchStepOutDev.
 void step_scatter_slot_drafts(int32_t B, const int32_t* active_slots, const int32_t* enable_dflash,
                               const kernels::DraftDistribution* batch_dists,
-                              kernels::DraftDistribution* slot_dists, cudaStream_t s);
+                              kernels::DraftDistribution* slot_dists, cudaStream_t s,
+                              BatchStepOutDev* out_conf = nullptr);
+
+// Computes causal draft confidence (q_j(d_j) and sum q_j(x)^2) for one slot (draft_after_prefill).
+void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const int32_t* drafts,
+                               float* conf_out, float* expected_out, int32_t slots,
+                               cudaStream_t s);
 
 }  // namespace qwengine::model

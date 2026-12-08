@@ -81,7 +81,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
     CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * std::size_t(T),
                           cudaMemcpyHostToDevice));
     if (!rt.ple_in_vram()) {
+        const auto t_ple0 = std::chrono::steady_clock::now();
         rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+        const double ple_host_us =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ple0).count() * 1e6;
+        if (rt.tp_rank() == 0) {
+            std::cout << std::fixed << std::setprecision(1)
+                      << "Host PLE mmap gather (T=" << T << "): " << ple_host_us << " us\n";
+        }
     }
 
     StepIo io;
@@ -209,10 +216,12 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
                     k::indexer_prepare(ws.idx, io.positions, T, qw.idx_q_norm.data,
                                        qw.idx_k_norm.data, qst.ring, qst.block_keys, ws.q_idx, s);
                 });
-                us["08_qsa_score_attn_x10"] += timer.measure_us(s, [&] {
+                us["08a_qsa_idx_score_x10"] += timer.measure_us(s, [&] {
                     k::indexer_score_topk(ws.q_idx, qst.block_keys, io.positions, T, max_blocks,
                                           ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts,
                                           s);
+                });
+                us["08b_qsa_attention_x10"] += timer.measure_us(s, [&] {
                     k::qsa_attention(qst.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T,
                                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
                 });
@@ -248,30 +257,38 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
                 us["04b_gdn_ab_x30"] += timer.measure_us(s, [&] {
                     dense_bf16(ws.mix, gw.ab, k::linear_store_f32(ws.ab));
                 });
-                us["05_gdn_conv_rec_norm_x30"] += timer.measure_us(s, [&] {
+                us["05a_gdn_conv_gate_x30"] += timer.measure_us(s, [&] {
                     if (is_prefill) {
                         k::gdn_conv_prefill(ws.qkvz, gw.conv.data, st.gdn_conv(gi),
                                             st.gdn_conv(gi), ws.conv_out, T, s, tp);
                         k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s,
                                       tp);
-                        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi),
-                                       st.gdn_recurrent(gi), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes,
-                                       s, tp);
                     } else if (T == 1) {
                         k::gdn_conv_decode(ws.qkvz, gw.conv.data, st.gdn_pool(), gi,
                                            st.gdn_control(), ws.conv_out, s);
                         k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s,
                                       tp);
-                        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi,
-                                                st.gdn_control(), ws.core, s);
                     } else {
                         k::gdn_conv_record(ws.qkvz, gw.conv.data, st.gdn_pool(), gi,
                                            st.gdn_control(), st.gdn_records(), T, ws.conv_out, s);
                         k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s,
                                       tp);
+                    }
+                });
+                us["05b_gdn_rec_core_x30"] += timer.measure_us(s, [&] {
+                    if (is_prefill) {
+                        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi),
+                                       st.gdn_recurrent(gi), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes,
+                                       s, tp);
+                    } else if (T == 1) {
+                        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi,
+                                                st.gdn_control(), ws.core, s);
+                    } else {
                         k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi,
                                                 st.gdn_control(), st.gdn_records(), T, ws.core, s);
                     }
+                });
+                us["05c_gdn_out_norm_x30"] += timer.measure_us(s, [&] {
                     k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, gw.norm.data, ws.normed, T,
                                     s, tp);
                 });
@@ -413,6 +430,21 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters, bool is_pref
         us["16_lm_head"] += timer.measure_us(s, [&] {
             fwd.lm_head(ws.mix, head_rows, ws.logits, s);
         });
+        if (!is_prefill && tp == 2) {
+            const int32_t v_local = dims::kVocab / tp;
+            const int32_t v_off   = rt.tp_rank() * v_local;
+            constexpr int32_t kK  = 20;
+            us["16b_tp2_local_topk"] += timer.measure_us(s, [&] {
+                k::head_local_topk(ws.logits, head_rows, v_local, v_off, kK, nullptr, nullptr,
+                                   ws.local_topk, s);
+            });
+            us["16c_tp2_exchange_topk"] += timer.measure_us(s, [&] {
+                comm::launch_tp2_exchange_topk(
+                    s, rt.comm()->device_handle(), 80u,
+                    reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                    reinterpret_cast<comm::TopKPair*>(ws.peer_topk), head_rows, kK);
+            });
+        }
         if (!is_prefill) {
             if (wts.draft_head().codes) {
                 us["17_draft_head_x3"] += timer.measure_us(s, [&] {
@@ -584,6 +616,13 @@ int main(int argc, char** argv) {
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--prefill-T" && i + 1 < argc) prefill_T = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
+            else if (a == "--kv" && i + 1 < argc) {
+                std::string_view kv = argv[++i];
+                if (kv == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
+                else if (kv == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
+                else if (kv == "bf16") opt.kv = k::QsaKvFormat::BF16;
+                else throw std::invalid_argument("unknown --kv: " + std::string(kv));
+            }
             else if (a == "--no-mtp") opt.mtp = false;
             else if (a == "--tp-size" && i + 1 < argc) opt.tp_size = std::stoi(argv[++i]);
             else if (a == "--tp-rank" && i + 1 < argc) opt.tp_rank = std::stoi(argv[++i]);

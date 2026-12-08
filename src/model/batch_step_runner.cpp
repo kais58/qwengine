@@ -10,8 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+
+#include <spdlog/spdlog.h>
 
 namespace qwengine::model {
 namespace k = qwengine::kernels;
@@ -30,6 +33,8 @@ struct alignas(16) DraftInitScratch {
     int32_t pad0;
     k::SamplingConfig cfg;
     int32_t drafts[k::kDflashDraftSlots];
+    float draft_conf[k::kDflashDraftSlots];
+    float draft_conf_expected[k::kDflashDraftSlots];
     int32_t pad1;
 };
 
@@ -102,8 +107,37 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
         static_cast<unsigned char*>(host_.device_ptr()) + align_up(sizeof(BatchStepInDev)));
 
     slot_drafts_.assign(std::size_t(max_running_), {});
+    slot_draft_conf_.assign(std::size_t(max_running_), {});
+    slot_draft_expected_.assign(std::size_t(max_running_), {});
+    for (int32_t s = 0; s < max_running_; ++s) {
+        slot_draft_conf_[std::size_t(s)].fill(1.0f);
+        slot_draft_expected_[std::size_t(s)].fill(1.0f);
+    }
     slot_draft_count_.assign(std::size_t(max_running_), 0);
     slot_ple_history_.assign(std::size_t(max_running_), io::NgramHistory::start(eos_token_));
+
+    // Causal confidence-based verify width for B == 1 (lossless under Leviathan speculative
+    // sampling: verifies draft j while prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau).
+    // Default 0.25/2 on TP>1 + DFlash2 (overrides via QWENGINE_SPEC_CONF="0" or "tau/kmin").
+    if (rt_.options().tp_size > 1 && rt_.has_dflash()) {
+        spec_conf_tau_  = 0.25;
+        spec_conf_kmin_ = 2;
+    }
+    if (const char* env = std::getenv("QWENGINE_SPEC_CONF"); env != nullptr && env[0] != '\0') {
+        char* end        = nullptr;
+        const double tau = std::strtod(env, &end);
+        const int kmin   = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 2;
+        if (tau > 0.0) {
+            spec_conf_tau_  = tau;
+            spec_conf_kmin_ = std::clamp(kmin, 1, static_cast<int>(k::kDflashDraftSlots));
+        } else {
+            spec_conf_tau_ = 0.0;
+        }
+    }
+    if (spec_conf_tau_ > 0.0) {
+        spdlog::info("BatchStepRunner B=1 causal spec conf: tau={:.3f}, kmin={}", spec_conf_tau_,
+                     spec_conf_kmin_);
+    }
 }
 
 int32_t BatchStepRunner::select_batch_bucket(int32_t actual_b) const {
@@ -129,6 +163,8 @@ void BatchStepRunner::reset_slot(int32_t active_slot, const io::NgramHistory& hi
     CUDA_CHECK(cudaMemcpyAsync(rt_.state().ple_history_slot(active_slot), hpair, sizeof(hpair),
                                cudaMemcpyHostToDevice, stream));
     slot_drafts_[std::size_t(active_slot)].fill(0);
+    slot_draft_conf_[std::size_t(active_slot)].fill(1.0f);
+    slot_draft_expected_[std::size_t(active_slot)].fill(1.0f);
     slot_draft_count_[std::size_t(active_slot)] = 0;
     slot_ple_history_[std::size_t(active_slot)] = history;
 }
@@ -172,9 +208,17 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
     rt_.forward().dflash_draft_block(&d_init->anchor, &d_init->pos0, nullptr, &d_init->seq,
                                      &d_init->cfg, d_init->drafts, slot_dists,
                                      rt_.options().dflash_use_draft_head, stream, active_slot);
+    step_draft_confidence_raw(slot_dists, d_init->drafts, d_init->draft_conf,
+                              d_init->draft_conf_expected, k::kDflashDraftSlots, stream);
     CUDA_CHECK(cudaMemcpyAsync(slot_drafts_[std::size_t(active_slot)].data(), d_init->drafts,
                                sizeof(int32_t) * k::kDflashDraftSlots, cudaMemcpyDeviceToHost,
                                stream));
+    CUDA_CHECK(cudaMemcpyAsync(slot_draft_conf_[std::size_t(active_slot)].data(),
+                               d_init->draft_conf, sizeof(float) * k::kDflashDraftSlots,
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(slot_draft_expected_[std::size_t(active_slot)].data(),
+                               d_init->draft_conf_expected, sizeof(float) * k::kDflashDraftSlots,
+                               cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     slot_draft_count_[std::size_t(active_slot)] = k::kDflashDraftSlots;
 }
@@ -208,8 +252,13 @@ void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
 
     cudaStream_t s = rt_.stream();
     for (const int32_t B : bs) {
-        for (const int32_t T : ts) {
-            if (T != 1 && T != 2 && T != 4 && T != 8) continue;
+        std::vector<int32_t> b_ts = ts;
+        if (B == 1 && spec_conf_tau_ > 0.0 && rt_.has_dflash()) {
+            b_ts = {1, 2, 3, 4, 5, 6, 7, 8};
+        }
+        for (const int32_t T : b_ts) {
+            if (B > 1 && T != 1 && T != 2 && T != 4 && T != 8) continue;
+            if (T < 1 || T > kStepMaxTokens) continue;
             const bool df_en = rt_.has_dflash();
             const GraphKey key{B, T, df_en ? 1 : 0};
             if (graphs_.count(key)) continue;
@@ -285,7 +334,7 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
                                  out_dev_->next_drafts, batch_draft_dists_dev_,
                                  rt_.options().dflash_use_draft_head, s);
         step_scatter_slot_drafts(B_bucket, in_dev_->active_slots, in_dev_->enable_dflash,
-                                 batch_draft_dists_dev_, slot_draft_dists_dev_, s);
+                                 batch_draft_dists_dev_, slot_draft_dists_dev_, s, out_dev_);
     }
 
     fwd.join_background(s);
@@ -406,13 +455,21 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                     sizeof(int32_t) * std::size_t(out.accepted_count));
 
         if (any_dflash && e.enable_dflash) {
-            const int32_t* nd = out_host_->next_drafts + b * k::kDflashDraftSlots;
+            const std::size_t off = std::size_t(b) * k::kDflashDraftSlots;
+            const int32_t* nd     = out_host_->next_drafts + off;
             std::memcpy(slot_drafts_[std::size_t(slot)].data(), nd,
                         sizeof(int32_t) * k::kDflashDraftSlots);
+            std::memcpy(slot_draft_conf_[std::size_t(slot)].data(), out_host_->draft_conf + off,
+                        sizeof(float) * k::kDflashDraftSlots);
+            std::memcpy(slot_draft_expected_[std::size_t(slot)].data(),
+                        out_host_->draft_conf_expected + off,
+                        sizeof(float) * k::kDflashDraftSlots);
             std::memcpy(out.next_drafts, nd, sizeof(int32_t) * k::kDflashDraftSlots);
             slot_draft_count_[std::size_t(slot)] = k::kDflashDraftSlots;
             out.next_draft_count                 = k::kDflashDraftSlots;
         } else {
+            slot_draft_conf_[std::size_t(slot)].fill(1.0f);
+            slot_draft_expected_[std::size_t(slot)].fill(1.0f);
             slot_draft_count_[std::size_t(slot)] = 0;
             out.next_draft_count                 = 0;
         }
@@ -434,6 +491,39 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     }
 
     std::vector<BatchDecodeOutput> outputs(entries.size());
+
+    // Fast path for B == 1 with causal confidence-based verify width (QWENGINE_SPEC_CONF):
+    // chooses exact T_bucket in [kmin + 1 .. min(8, spec_width)] without padding to 8.
+    if (entries.size() == 1u && spec_conf_tau_ > 0.0) {
+        const auto& e      = entries[0];
+        const int32_t slot = e.active_slot;
+        if (slot < 0 || slot >= max_running_) {
+            throw std::out_of_range("BatchStepRunner::step: active_slot out of range");
+        }
+        const bool can_verify =
+            rt_.has_dflash() && e.enable_dflash && e.spec_width > 1 &&
+            slot_draft_count_[std::size_t(slot)] > 0 &&
+            (e.position + e.spec_width <= rt_.options().max_context);
+        if (can_verify && e.spec_width > 2) {
+            const int32_t max_kd = std::min({slot_draft_count_[std::size_t(slot)],
+                                             e.spec_width - 1,
+                                             static_cast<int32_t>(k::kDflashDraftSlots)});
+            const auto& conf = slot_draft_conf_[std::size_t(slot)];
+            const auto& expc = slot_draft_expected_[std::size_t(slot)];
+            double run = 1.0;
+            int32_t k  = 0;
+            while (k < max_kd && run * double(expc[std::size_t(k)]) >= spec_conf_tau_) {
+                run *= double(conf[std::size_t(k)]);
+                ++k;
+            }
+            const int32_t kd = std::min(max_kd, std::max(k, spec_conf_kmin_));
+            const std::vector<const BatchDecodeEntry*> single{&e};
+            const std::vector<std::size_t> idx{0u};
+            execute_bucket(single, kd + 1, idx, outputs);
+            return outputs;
+        }
+    }
+
     std::vector<const BatchDecodeEntry*> g8, g4, g2, g1;
     std::vector<std::size_t> i8, i4, i2, i1;
 

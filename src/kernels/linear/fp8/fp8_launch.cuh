@@ -183,7 +183,9 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
 // Quantizes the activations, then runs Small for T <= SmallLimit and Large otherwise.
 template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, class Large>
 void launch_fp8_a8(const Fp8Call& call) {
-    launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
+    if (!call.skip_quantize) {
+        launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
+    }
     const auto run = [&]<class Schedule>() {
         if ((call.tokens % Schedule::kBlockTokens) == 0) {
             launch_fp8_a8_mma<Geometry, Kind, Schedule, true>(call);
