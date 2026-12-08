@@ -251,6 +251,17 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
         w.dflash_supp_ids    = c.take<int32_t>(kernels::kDflashMaxSupplement);
         w.dflash_supp_count  = c.take<int32_t>(4);
         w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
+        w.dflash_feat_tree   = c.take<__nv_bfloat16>(
+            std::size_t(kernels::kSpecTreeMaxDepth) * kernels::kDflashNumTaps *
+            kernels::kDflashHidden);
+    }
+
+    {
+        const std::size_t qt_bytes = kernels::qsa_tree_scratch_bytes(o.kv_format, kv_heads);
+        void* qt_ptr               = c.bytes(qt_bytes);
+        if (base) {
+            w.qsa_tree = kernels::qsa_tree_scratch_bind(o.kv_format, kv_heads, qt_ptr, qt_bytes);
+        }
     }
 
     if (o.has_loop) {

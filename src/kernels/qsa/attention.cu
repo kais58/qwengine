@@ -343,6 +343,238 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
     __syncthreads();
 }
 
+// Tree-aware chunk loader: positions p < p0 read from paged `cache` via `block_table`, while
+// positions p >= p0 resolve to `tree->ancestors[token][p - p0]` inside 1-page `tree_kv`.
+template <QsaKvFormat Format, int KvHeads>
+__device__ __forceinline__ void load_chunk_tree(
+    const KvPlanes& cache, const KvPlanes& tree_kv, const SpecTreeDesc* __restrict__ tree,
+    int token, int p0, int kv_head, const int* pos, const std::int32_t* __restrict__ block_table,
+    typename Elem<Format>::type* sk, typename Elem<Format>::type* sv, float* kscale, float* vscale,
+    int thread) {
+    using Geometry = qsa::TpGeometry<KvHeads>;
+    if constexpr (Format == QsaKvFormat::BF16) {
+        const auto* k  = static_cast<const __nv_bfloat16*>(cache.k);
+        const auto* v  = static_cast<const __nv_bfloat16*>(cache.v);
+        const auto* tk = static_cast<const __nv_bfloat16*>(tree_kv.k);
+        const auto* tv = static_cast<const __nv_bfloat16*>(tree_kv.v);
+        constexpr int kParts = kD / 8;
+#pragma unroll
+        for (int j = 0; j < kChunkKeys * kParts / kThreads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kParts;
+            const int part = idx % kParts;
+            const int p    = pos[key];
+            if (p >= 0) {
+                if (p >= p0) {
+                    const int src_u = static_cast<int>(tree->ancestors[token][p - p0]);
+                    const std::int64_t off =
+                        paged_kv_element_offset<kD, Geometry::kKvHeads>(0, kv_head, src_u, part * 8);
+                    cp_async_zfill<16, Cache::cg>(sk + key * kStride + part * 8, tk + off, 16);
+                    cp_async_zfill<16, Cache::cg>(sv + key * kStride + part * 8, tv + off, 16);
+                } else {
+                    const std::int64_t off = paged_kv_position_offset<kD, Geometry::kKvHeads>(
+                        kv_head, p, part * 8, block_table);
+                    cp_async_zfill<16, Cache::cg>(sk + key * kStride + part * 8, k + off, 16);
+                    cp_async_zfill<16, Cache::cg>(sv + key * kStride + part * 8, v + off, 16);
+                }
+            } else {
+                cp_async_zfill<16, Cache::cg>(sk + key * kStride + part * 8, k, 0);
+                cp_async_zfill<16, Cache::cg>(sv + key * kStride + part * 8, v, 0);
+            }
+        }
+        cp_commit();
+        cp_wait<0>();
+    } else if constexpr (Format == QsaKvFormat::K8V8) {
+        constexpr int kParts = kD / 16;
+        constexpr int kLoads = kChunkKeys * kParts / kThreads;
+        const std::uint8_t* planes_codes[2]  = {static_cast<const std::uint8_t*>(cache.k),
+                                                static_cast<const std::uint8_t*>(cache.v)};
+        const __half* planes_scales[2]       = {static_cast<const __half*>(cache.k_scale),
+                                                static_cast<const __half*>(cache.v_scale)};
+        const std::uint8_t* tplanes_codes[2] = {static_cast<const std::uint8_t*>(tree_kv.k),
+                                                static_cast<const std::uint8_t*>(tree_kv.v)};
+        const __half* tplanes_scales[2]      = {static_cast<const __half*>(tree_kv.k_scale),
+                                                static_cast<const __half*>(tree_kv.v_scale)};
+        int4 codes[2][kLoads];
+        if (thread < kChunkKeys) {
+            const int p = pos[thread];
+            if (p >= 0) {
+                if (p >= p0) {
+                    const int src_u       = static_cast<int>(tree->ancestors[token][p - p0]);
+                    const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(0, kv_head, src_u);
+                    kscale[thread]        = __half2float(tplanes_scales[0][si]);
+                    vscale[thread]        = __half2float(tplanes_scales[1][si]);
+                } else {
+                    const int page        = paged_kv_physical_page(p, block_table);
+                    const int off         = p & kPagedKVPageMask;
+                    const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
+                    kscale[thread]        = __half2float(planes_scales[0][si]);
+                    vscale[thread]        = __half2float(planes_scales[1][si]);
+                }
+            } else {
+                kscale[thread] = 0.0f;
+                vscale[thread] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int operand = 0; operand < 2; ++operand) {
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int idx  = thread + j * kThreads;
+                const int key  = idx / kParts;
+                const int part = idx % kParts;
+                const int p    = pos[key];
+                if (p >= 0) {
+                    if (p >= p0) {
+                        const int src_u = static_cast<int>(tree->ancestors[token][p - p0]);
+                        codes[operand][j] = load_vec<int4>(
+                            tplanes_codes[operand] +
+                            kv_cache_fp8_code_index<Geometry>(0, kv_head, part * 16, src_u));
+                    } else {
+                        const int page = paged_kv_physical_page(p, block_table);
+                        const int off  = p & kPagedKVPageMask;
+                        codes[operand][j] = load_vec<int4>(
+                            planes_codes[operand] +
+                            kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
+                    }
+                } else {
+                    codes[operand][j] = make_int4(0, 0, 0, 0);
+                }
+            }
+        }
+#pragma unroll
+        for (int operand = 0; operand < 2; ++operand) {
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int idx  = thread + j * kThreads;
+                const int key  = idx / kParts;
+                const int part = idx % kParts;
+                const auto* c2 = reinterpret_cast<const std::uint16_t*>(&codes[operand][j]);
+                unsigned h[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const __half2 value = kv_cache_fp8_code2_to_half2(c2[i]);
+                    h[i]                = load_vec<unsigned>(&value);
+                }
+                __half* dst = (operand == 0 ? sk : sv) + key * kStride + part * 16;
+                store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
+                store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
+            }
+        }
+    } else {
+        const auto* k_codes   = static_cast<const std::uint8_t*>(cache.k);
+        const auto* k_scales  = static_cast<const __half*>(cache.k_scale);
+        const auto* v_codes   = static_cast<const std::uint8_t*>(cache.v);
+        const auto* v_scales  = static_cast<const std::uint8_t*>(cache.v_scale);
+        const auto* tk_codes  = static_cast<const std::uint8_t*>(tree_kv.k);
+        const auto* tk_scales = static_cast<const __half*>(tree_kv.k_scale);
+        const auto* tv_codes  = static_cast<const std::uint8_t*>(tree_kv.v);
+        const auto* tv_scales = static_cast<const std::uint8_t*>(tree_kv.v_scale);
+        constexpr int kKParts = kD / 16;
+        constexpr int kVParts = kD / 32;
+        constexpr int kKLoads = kChunkKeys * kKParts / kThreads;
+        constexpr int kVLoads = kChunkKeys * kVParts / kThreads;
+        int4 kc[kKLoads];
+        int4 vc[kVLoads];
+        std::uint16_t vs[kVLoads];
+        if (thread < kChunkKeys) {
+            const int p = pos[thread];
+            if (p >= 0) {
+                if (p >= p0) {
+                    const int src_u = static_cast<int>(tree->ancestors[token][p - p0]);
+                    kscale[thread] =
+                        __half2float(tk_scales[kv_cache_fp8_scale_index<Geometry>(0, kv_head, src_u)]);
+                } else {
+                    const int page = paged_kv_physical_page(p, block_table);
+                    const int off  = p & kPagedKVPageMask;
+                    kscale[thread] =
+                        __half2float(k_scales[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
+                }
+            } else {
+                kscale[thread] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kKLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kKParts;
+            const int part = idx % kKParts;
+            const int p    = pos[key];
+            if (p >= 0) {
+                if (p >= p0) {
+                    const int src_u = static_cast<int>(tree->ancestors[token][p - p0]);
+                    kc[j] = load_vec<int4>(
+                        tk_codes + kv_cache_fp8_code_index<Geometry>(0, kv_head, part * 16, src_u));
+                } else {
+                    const int page = paged_kv_physical_page(p, block_table);
+                    const int off  = p & kPagedKVPageMask;
+                    kc[j] = load_vec<int4>(
+                        k_codes + kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
+                }
+            } else {
+                kc[j] = make_int4(0, 0, 0, 0);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kVLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kVParts;
+            const int part = idx % kVParts;
+            const int p    = pos[key];
+            if (p >= 0) {
+                if (p >= p0) {
+                    const int src_u = static_cast<int>(tree->ancestors[token][p - p0]);
+                    vc[j] = load_vec<int4>(
+                        tv_codes + kv_cache_nvfp4_code_index<Geometry>(0, kv_head, part * 32, src_u));
+                    vs[j] = load_vec<std::uint16_t>(
+                        tv_scales + kv_cache_nvfp4_scale_index<Geometry>(0, kv_head, part * 2, src_u));
+                } else {
+                    const int page = paged_kv_physical_page(p, block_table);
+                    const int off  = p & kPagedKVPageMask;
+                    vc[j] = load_vec<int4>(
+                        v_codes + kv_cache_nvfp4_code_index<Geometry>(page, kv_head, part * 32, off));
+                    vs[j] = load_vec<std::uint16_t>(
+                        v_scales + kv_cache_nvfp4_scale_index<Geometry>(page, kv_head, part * 2, off));
+                }
+            } else {
+                vc[j] = make_int4(0, 0, 0, 0);
+                vs[j] = 0;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kKLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kKParts;
+            const int part = idx % kKParts;
+            const auto* codes = reinterpret_cast<const std::uint16_t*>(&kc[j]);
+            unsigned h[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const __half2 value = kv_cache_fp8_code2_to_half2(codes[i]);
+                h[i]                = load_vec<unsigned>(&value);
+            }
+            __half* dst = sk + key * kStride + part * 16;
+            store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
+            store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
+        }
+#pragma unroll
+        for (int j = 0; j < kVLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kVParts;
+            const int part = idx % kVParts;
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(&vc[j]);
+            const auto lo = kv_cache_nvfp4_dequant_f16x16(bytes, static_cast<std::uint8_t>(vs[j] & 0xff));
+            const auto hi = kv_cache_nvfp4_dequant_f16x16(bytes + 8, static_cast<std::uint8_t>(vs[j] >> 8));
+            __half* dst = sv + key * kStride + part * 32;
+            store_vec(dst, lo.lo);
+            store_vec(dst + 8, lo.hi);
+            store_vec(dst + 16, hi.lo);
+            store_vec(dst + 24, hi.hi);
+        }
+    }
+    __syncthreads();
+}
+
 
 // Single-operand K8V8 gather into sKV (reuses 16 registers and 16.9 KiB SMEM across K and V).
 template <bool IsK, int KvHeads>
@@ -468,13 +700,14 @@ __device__ __forceinline__ void store_output_row(float (&values)[8], int token, 
     }
 }
 
-template <QsaKvFormat Format, int KvHeads, bool Split>
+template <QsaKvFormat Format, int KvHeads, bool Split, bool TreeMode = false>
 __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ block_tables,
     std::int32_t max_pages_per_seq, std::int32_t tokens_per_seq, std::int32_t splits,
-    float* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out) {
+    float* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out,
+    KvPlanes tree_kv = {}, const SpecTreeDesc* __restrict__ tree = nullptr) {
     using Geometry = qsa::TpGeometry<KvHeads>;
     using E        = Elem<Format>;
     using T        = typename E::type;
@@ -499,6 +732,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     qkv = pdl_coherent(qkv);
     if (selected != nullptr) selected = pdl_coherent(selected);
     if (counts != nullptr) counts = pdl_coherent(counts);
+    if constexpr (TreeMode) { tree = pdl_coherent(tree); }
     const int thread  = static_cast<int>(threadIdx.x);
     const int warp    = thread >> 5;
     const int lane    = thread & 31;
@@ -613,10 +847,18 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         if (thread < kChunkKeys) {
             const int p = thread < valid ? list.position(sel, key_base + thread) : -1;
             spos[thread] =
-                (Format == QsaKvFormat::K8V8 && p >= 0) ? resolve_kv_phys_pos(p, seq_bt) : p;
+                (!TreeMode && Format == QsaKvFormat::K8V8 && p >= 0)
+                    ? resolve_kv_phys_pos(p, seq_bt)
+                    : p;
         }
         __syncthreads();
-        load_chunk<Format, KvHeads>(cache, kv_head, spos, seq_bt, sk, sv, skscale, svscale, thread);
+        if constexpr (TreeMode) {
+            load_chunk_tree<Format, KvHeads>(cache, tree_kv, tree, token, tree->pos0, kv_head, spos,
+                                             seq_bt, sk, sv, skscale, svscale, thread);
+        } else {
+            load_chunk<Format, KvHeads>(cache, kv_head, spos, seq_bt, sk, sv, skscale, svscale,
+                                        thread);
+        }
 
         // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
         {
@@ -2590,7 +2832,7 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
         __syncthreads();
 
         if constexpr (Format == QsaKvFormat::K8V8) {
-            unpack_k8v8_codes(v_codes, sv, thread);
+            unpack_k8v8_codes_n<kChunkKeys>(v_codes, sv, thread);
         }
 
         {
@@ -2831,6 +3073,18 @@ void init_attention_attributes() {
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, 1, false>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 1, true>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 1, false>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, 2, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, 2, false, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, 2, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, 2, false, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 2, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 2, false, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, 1, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, 1, false, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, 1, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, 1, false, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 1, true, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, 1, false, true>),
         };
         if constexpr (kHalfGroup) {
             if constexpr (PairSharedLayout::bytes > 48 * 1024) {
@@ -2872,10 +3126,11 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
     const dim3 grid(static_cast<unsigned>(splits), Geometry::kKvHeads,
                     static_cast<unsigned>(tokens));
     if (splits > 1) {
-        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, true>, grid, dim3(kThreads),
-                              SharedLayout::bytes, stream, planes, q, qkv, positions, selected,
-                              counts, block_tables, max_pages_per_seq, tokens_per_seq, splits,
-                              part_o, part_ml, out));
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, true, false>, grid,
+                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              positions, selected, counts, block_tables, max_pages_per_seq,
+                              tokens_per_seq, splits, part_o, part_ml, out, KvPlanes{},
+                              static_cast<const SpecTreeDesc*>(nullptr)));
         CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format, KvHeads>,
                               dim3(static_cast<unsigned>(tokens * Geometry::kHeads)),
                               dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
@@ -2902,17 +3157,20 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                     planes, q, qkv, positions, selected, counts, block_tables, tokens, out);
             }
         } else {
-            CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, false>, grid,
+            CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, false, false>, grid,
                                   dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
                                   positions, selected, counts, block_tables, max_pages_per_seq,
                                   tokens_per_seq, 1, static_cast<float*>(nullptr),
-                                  static_cast<float*>(nullptr), out));
+                                  static_cast<float*>(nullptr), out, KvPlanes{},
+                                  static_cast<const SpecTreeDesc*>(nullptr)));
         }
     } else {
-        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, false>, grid, dim3(kThreads),
-                              SharedLayout::bytes, stream, planes, q, qkv, positions, selected,
-                              counts, block_tables, max_pages_per_seq, tokens_per_seq, 1,
-                              static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, false, false>, grid,
+                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              positions, selected, counts, block_tables, max_pages_per_seq,
+                              tokens_per_seq, 1, static_cast<float*>(nullptr),
+                              static_cast<float*>(nullptr), out, KvPlanes{},
+                              static_cast<const SpecTreeDesc*>(nullptr)));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -3172,6 +3430,92 @@ void qsa_attention_packed(const QsaKvCache& cache, const __nv_bfloat16* q,
                       qkv + static_cast<int64_t>(desc.offset) * qkv_ld, positions + desc.offset,
                       seq_sel, seq_cnt, desc.length, workspace, workspace_bytes,
                       out + static_cast<int64_t>(desc.offset) * out_ld, stream, desc.block_table);
+    }
+}
+
+namespace {
+
+template <QsaKvFormat Format, int KvHeads>
+void launch_tree_attn(const QsaKvCache& cache, const QsaKvCache& tree_kv, const __nv_bfloat16* q,
+                      const __nv_bfloat16* qkv, const int32_t* positions,
+                      const SpecTreeDesc* tree_dev, const int32_t* selected, const int32_t* counts,
+                      const int32_t* block_table, int32_t M, int32_t splits, float* part_o,
+                      float* part_ml, __nv_bfloat16* out, cudaStream_t stream) {
+    using Geometry = qsa::TpGeometry<KvHeads>;
+    const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
+    const KvPlanes tplanes{tree_kv.k, tree_kv.v, tree_kv.k_scale, tree_kv.v_scale};
+    const dim3 grid(static_cast<unsigned>(splits), Geometry::kKvHeads, static_cast<unsigned>(M));
+    if (splits > 1) {
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, true, true>, grid,
+                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              positions, selected, counts, block_table, 0, 0, splits, part_o,
+                              part_ml, out, tplanes, tree_dev));
+        CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format, KvHeads>,
+                              dim3(static_cast<unsigned>(M * Geometry::kHeads)),
+                              dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
+                              static_cast<const float*>(part_ml), splits, qkv, out));
+    } else {
+        CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, false, true>, grid,
+                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              positions, selected, counts, block_table, 0, 0, 1,
+                              static_cast<float*>(nullptr), static_cast<float*>(nullptr), out,
+                              tplanes, tree_dev));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int KvHeads>
+void dispatch_tree_format(const QsaKvCache& cache, const QsaKvCache& tree_kv,
+                          const __nv_bfloat16* q, const __nv_bfloat16* qkv,
+                          const int32_t* positions, const SpecTreeDesc* tree_dev,
+                          const int32_t* selected, const int32_t* counts,
+                          const int32_t* block_table, int32_t M, int32_t splits, float* part_o,
+                          float* part_ml, __nv_bfloat16* out, cudaStream_t stream) {
+    if (cache.format == QsaKvFormat::K8V4) {
+        launch_tree_attn<QsaKvFormat::K8V4, KvHeads>(cache, tree_kv, q, qkv, positions, tree_dev,
+                                                     selected, counts, block_table, M, splits,
+                                                     part_o, part_ml, out, stream);
+    } else if (cache.format == QsaKvFormat::K8V8) {
+        launch_tree_attn<QsaKvFormat::K8V8, KvHeads>(cache, tree_kv, q, qkv, positions, tree_dev,
+                                                     selected, counts, block_table, M, splits,
+                                                     part_o, part_ml, out, stream);
+    } else {
+        launch_tree_attn<QsaKvFormat::BF16, KvHeads>(cache, tree_kv, q, qkv, positions, tree_dev,
+                                                     selected, counts, block_table, M, splits,
+                                                     part_o, part_ml, out, stream);
+    }
+}
+
+}  // namespace
+
+void qsa_attention_tree(const QsaKvCache& cache, const QsaKvCache& tree_kv,
+                        const __nv_bfloat16* q, const __nv_bfloat16* qkv, const int32_t* positions,
+                        const SpecTreeDesc* tree_dev, const int32_t* selected,
+                        const int32_t* counts, int32_t M, void* workspace, size_t workspace_bytes,
+                        __nv_bfloat16* out, cudaStream_t stream, const int32_t* block_table) {
+    if (M <= 0) return;
+    if (cache.kv_heads != 1 && cache.kv_heads != 2) {
+        throw std::invalid_argument("qsa_attention_tree: kv_heads must be 1 or 2");
+    }
+    init_attention_attributes();
+    const int32_t splits = qsa_attention_splits(M, cache.kv_heads);
+    float* part_o        = nullptr;
+    float* part_ml       = nullptr;
+    if (splits > 1) {
+        if (workspace_bytes < split_workspace_bytes(M, splits, cache.kv_heads)) {
+            throw std::invalid_argument("qsa_attention_tree: workspace too small");
+        }
+        const std::size_t units = static_cast<std::size_t>(M) *
+                                  static_cast<std::size_t>(cache.kv_heads) * splits * qsa::kGroup;
+        part_o  = static_cast<float*>(workspace);
+        part_ml = part_o + units * kD;
+    }
+    if (cache.kv_heads == 2) {
+        dispatch_tree_format<2>(cache, tree_kv, q, qkv, positions, tree_dev, selected, counts,
+                                block_table, M, splits, part_o, part_ml, out, stream);
+    } else {
+        dispatch_tree_format<1>(cache, tree_kv, q, qkv, positions, tree_dev, selected, counts,
+                                block_table, M, splits, part_o, part_ml, out, stream);
     }
 }
 

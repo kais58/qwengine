@@ -13,6 +13,8 @@
 //   X  += out
 // All norms use eps 1e-6 with FP32 effective multipliers (1+w). The conv state is the last 9 c
 // vectors, BF16 [9][8192] oldest first (zero at sequence start).
+#include "kernels/common/spec_tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -181,5 +183,19 @@ void ple_mix_packed(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                     const PleMixWeights& w, __nv_bfloat16* conv_state_pool,
                     __nv_bfloat16* c_record, const PlePackedSeqTable& seqs,
                     void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// Speculative tree PLE kernels (M <= kSpecTreeMaxNodes = 16, bit-exact along every tree path).
+void ple_gather_dequant_tree(const PleDeviceTable& table, const SpecTreeDesc* tree_dev,
+                             std::int32_t M, const std::int32_t* history_dev_pool,
+                             __nv_bfloat16* E, cudaStream_t stream);
+
+void ple_mix_tree(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
+                  __nv_bfloat16* conv_state_pool, __nv_bfloat16* c_record,
+                  const SpecTreeDesc* tree_dev, std::int32_t M, void* workspace,
+                  std::size_t workspace_bytes, cudaStream_t stream);
+
+void ple_fold_tree(__nv_bfloat16* conv_state_pool, const __nv_bfloat16* c_record,
+                   const SpecTreeCommit* commit_dev, cudaStream_t stream);
 
 } // namespace qwengine::kernels

@@ -2000,6 +2000,342 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_batched_kernel(
     }
 }
 
+__device__ __forceinline__ void tree_softmax_shaped(const float* scores, float temp, float cut,
+                                                    float* probs) {
+    float max_s = scores[0];
+    for (int c = 1; c < kDflashSelectorTopK; ++c) max_s = fmaxf(max_s, scores[c]);
+    const float inv_t = 1.0f / fmaxf(temp, 1e-4f);
+    float z           = 0.0f;
+    for (int c = 0; c < kDflashSelectorTopK; ++c) {
+        probs[c] = expf((scores[c] - max_s) * inv_t);
+        z += probs[c];
+    }
+    const float inv_z = 1.0f / fmaxf(z, 1e-30f);
+    for (int c = 0; c < kDflashSelectorTopK; ++c) probs[c] *= inv_z;
+    if (cut < 1.0f) {
+        bool keep[kDflashSelectorTopK] = {};
+        float mass                     = 0.0f;
+        for (int k = 0; k < kDflashSelectorTopK && mass < cut; ++k) {
+            int best = -1;
+            for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                if (!keep[c] && (best < 0 || probs[c] > probs[best])) best = c;
+            }
+            if (best < 0) break;
+            keep[best] = true;
+            mass += probs[best];
+        }
+        const float inv_m = 1.0f / fmaxf(mass, 1e-30f);
+        for (int c = 0; c < kDflashSelectorTopK; ++c) probs[c] = keep[c] ? (probs[c] * inv_m) : 0.0f;
+    }
+}
+
+__launch_bounds__(256) __global__ void dflash_select_tree_kernel(
+    const float* __restrict__ topk_vals_all, const std::int32_t* __restrict__ topk_ids_all,
+    const float* __restrict__ g_proj_all, const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
+    const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
+    const SamplingConfig* __restrict__ cfg_ptr, bool per_seq_config, std::int32_t slots,
+    std::int32_t max_nodes, float greedy_tree_temp, float sampled_temp_scale_override,
+    float sampled_cut_override, SpecTreeDesc* __restrict__ trees_out_all,
+    DraftDistribution* __restrict__ node_dists_out_all,
+    std::int32_t* __restrict__ spine_drafts_out_all) {
+    static_assert(kDflashSelectorTopK == 16 && kDflashSelectorRank == 256);
+    const int seq  = static_cast<int>(blockIdx.x);
+    const int r    = static_cast<int>(threadIdx.x);
+    const int warp = r >> 5;
+    const int lane = r & 31;
+
+    const std::int64_t row_off    = static_cast<std::int64_t>(seq) * slots;
+    const float* topk_vals        = topk_vals_all + row_off * kDflashSelectorTopK;
+    const std::int32_t* topk_ids  = topk_ids_all + row_off * kDflashSelectorTopK;
+    const float* g_proj           = g_proj_all + row_off * kDflashSelectorRank;
+    SpecTreeDesc* tree_out        = trees_out_all + seq;
+    DraftDistribution* node_dists = node_dists_out_all
+                                        ? (node_dists_out_all +
+                                           static_cast<std::int64_t>(seq) * kSpecTreeMaxNodes)
+                                        : nullptr;
+    std::int32_t* spine_drafts =
+        spine_drafts_out_all ? (spine_drafts_out_all + static_cast<std::int64_t>(seq) * kDflashDraftSlots)
+                             : nullptr;
+
+    __shared__ SpecTreeDesc s_tree;
+    __shared__ alignas(16) float s_pg[kDflashSelectorRank];
+    __shared__ float s_scores[kDflashSelectorTopK];
+    __shared__ std::int32_t s_cids[kDflashSelectorTopK];
+    __shared__ float s_q_base[kSpecTreeMaxNodes][kDflashSelectorTopK];
+    __shared__ float s_q_rem[kSpecTreeMaxNodes][kDflashSelectorTopK];
+    __shared__ std::int32_t s_cand_ids[kSpecTreeMaxNodes][kDflashSelectorTopK];
+    __shared__ float s_reach[kSpecTreeMaxNodes];
+    __shared__ float s_reject_prob[kSpecTreeMaxNodes];
+    __shared__ std::int32_t s_expanded[kSpecTreeMaxNodes];
+    __shared__ std::int32_t s_expand_node;
+    __shared__ std::int32_t s_expand_slot;
+    __shared__ std::int32_t s_expand_pred;
+
+    const std::int32_t anc      = anchor_dev[seq];
+    const std::int32_t frontier = frontier_dev[seq];
+    const SamplingConfig cfg    = per_seq_config ? cfg_ptr[seq] : cfg_ptr[0];
+    const bool greedy           = !(cfg.temperature > 0.0f);
+    const std::uint32_t seqn    = seq_dev ? seq_dev[seq] : 0u;
+
+    if (anc < 0 || frontier < 0) {
+        if (r == 0) {
+            spec_tree_init_root(s_tree, 0);
+            if (node_dists != nullptr) {
+                for (int u = 0; u < kSpecTreeMaxNodes; ++u) node_dists[u].n = 0;
+            }
+            if (spine_drafts != nullptr) {
+                for (int i = 0; i < kDflashDraftSlots; ++i) spine_drafts[i] = 0;
+            }
+        }
+        __syncthreads();
+        const int words = static_cast<int>(sizeof(SpecTreeDesc) / sizeof(std::uint32_t));
+        auto* dst_w     = reinterpret_cast<std::uint32_t*>(tree_out);
+        const auto* src_w = reinterpret_cast<const std::uint32_t*>(&s_tree);
+        for (int i = r; i < words; i += 256) dst_w[i] = src_w[i];
+        return;
+    }
+
+    int eff_max_nodes = max_nodes;
+    if (eff_max_nodes < 1) eff_max_nodes = 1;
+    if (eff_max_nodes > kSpecTreeMaxNodes) eff_max_nodes = kSpecTreeMaxNodes;
+    int eff_slots = slots;
+    if (eff_slots < 0) eff_slots = 0;
+    if (eff_slots > kDflashDraftSlots) eff_slots = kDflashDraftSlots;
+
+    if (r == 0) {
+        spec_tree_init_root(s_tree, anc);
+        for (int u = 0; u < kSpecTreeMaxNodes; ++u) {
+            s_reach[u]       = 0.0f;
+            s_reject_prob[u] = 1.0f;
+            s_expanded[u]    = 0;
+            if (node_dists != nullptr) node_dists[u].n = 0;
+        }
+        s_reach[0]       = 1.0f;
+        s_reject_prob[0] = 1.0f;
+        if (eff_max_nodes > 1 && eff_slots > 0) {
+            s_expand_node = 0;
+            s_expand_slot = 0;
+            s_expand_pred = anc;
+        } else {
+            s_expand_node = -1;
+        }
+    }
+    __syncthreads();
+
+    while (s_expand_node >= 0) {
+        const int u          = s_expand_node;
+        const int slot       = s_expand_slot;
+        const std::int32_t pred = s_expand_pred;
+
+        if (r < kDflashSelectorTopK) {
+            s_cids[r] = topk_ids[slot * kDflashSelectorTopK + r];
+        }
+        s_pg[r] = __bfloat162float(
+                      pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
+                  g_proj[slot * kDflashSelectorRank + r];
+        __syncthreads();
+
+        const float4 pg0 = *reinterpret_cast<const float4*>(s_pg + lane * 8);
+        const float4 pg1 = *reinterpret_cast<const float4*>(s_pg + lane * 8 + 4);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int c            = warp * 2 + k;
+            const std::int32_t cid = s_cids[c];
+            const uint4 sv         = *reinterpret_cast<const uint4*>(
+                succ_cb + static_cast<std::int64_t>(cid) * kDflashSelectorRank + lane * 8);
+            const auto* sb  = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const float2 f0 = __bfloat1622float2(sb[0]);
+            const float2 f1 = __bfloat1622float2(sb[1]);
+            const float2 f2 = __bfloat1622float2(sb[2]);
+            const float2 f3 = __bfloat1622float2(sb[3]);
+            float acc       = pg0.x * f0.x;
+            acc             = fmaf(pg0.y, f0.y, acc);
+            acc             = fmaf(pg0.z, f1.x, acc);
+            acc             = fmaf(pg0.w, f1.y, acc);
+            acc             = fmaf(pg1.x, f2.x, acc);
+            acc             = fmaf(pg1.y, f2.y, acc);
+            acc             = fmaf(pg1.z, f3.x, acc);
+            acc             = fmaf(pg1.w, f3.y, acc);
+            const float dot = df_warp_sum(acc);
+            if (lane == 0) {
+                s_scores[c] = topk_vals[slot * kDflashSelectorTopK + c] + dot;
+            }
+        }
+        __syncthreads();
+
+        if (r == 0) {
+            float probs[kDflashSelectorTopK];
+            if (greedy) {
+                tree_softmax_shaped(s_scores, greedy_tree_temp, 1.0f, probs);
+                s_tree.dist_slot[u] = -1;
+            } else {
+                const int s_clamped = min(slot, 7);
+                const float scale = (sampled_temp_scale_override > 0.0f)
+                                        ? sampled_temp_scale_override
+                                        : cfg.draft_temp_scale[s_clamped];
+                const float cut   = (sampled_cut_override > 0.0f)
+                                        ? sampled_cut_override
+                                        : cfg.draft_cut[s_clamped];
+                tree_softmax_shaped(s_scores, cfg.temperature * scale, cut, probs);
+                if (node_dists != nullptr) {
+                    node_dists[u].n = kDflashSelectorTopK;
+                    for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                        node_dists[u].ids[c]   = s_cids[c];
+                        node_dists[u].probs[c] = probs[c];
+                    }
+                    s_tree.dist_slot[u] = static_cast<std::int8_t>(u);
+                } else {
+                    s_tree.dist_slot[u] = -1;
+                }
+            }
+            for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                s_cand_ids[u][c] = s_cids[c];
+                s_q_base[u][c]   = probs[c];
+                s_q_rem[u][c]    = probs[c];
+            }
+            s_expanded[u] = 1;
+            s_expand_node = -1;
+
+            // Greedily add highest-priority child(ren) until budget is met or a new internal node
+            // needs parallel bilinear expansion.
+            while (s_tree.num_nodes < eff_max_nodes) {
+                int best_p          = -1;
+                float best_prio     = 0.0f;
+                float best_alpha_m  = 0.0f;
+                for (int v = 0; v < s_tree.num_nodes; ++v) {
+                    if (!s_expanded[v]) continue;
+                    if (s_tree.depth[v] >= eff_slots) continue;
+                    if (s_tree.num_children[v] >= kSpecTreeMaxChildren) continue;
+                    float delta   = 0.0f;
+                    float alpha_m = 0.0f;
+                    if (greedy) {
+                        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                            if (s_q_rem[v][c] > delta) delta = s_q_rem[v][c];
+                        }
+                        alpha_m = delta;
+                    } else {
+                        // Strictly causal without-replacement SpecInfer priority (never peeks at
+                        // next draw): estimates Leviathan acceptance from Herfindahl concentration
+                        // H(q_rem / rem_mass) and discounts fallback siblings by s_reject_prob[v].
+                        float rem_mass = 0.0f;
+                        float rem_sq   = 0.0f;
+                        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                            const float qv = s_q_rem[v][c];
+                            if (qv > 0.0f) {
+                                rem_mass += qv;
+                                rem_sq += qv * qv;
+                            }
+                        }
+                        if (rem_mass > 1e-4f) {
+                            const float h_rem = rem_sq / (rem_mass * rem_mass);
+                            float a = 0.15f + 0.75f * sqrtf(h_rem);
+                            if (a < 0.25f) a = 0.25f;
+                            if (a > 0.94f) a = 0.94f;
+                            if (s_tree.num_children[v] > 0) {
+                                a = fminf(0.52f, rem_mass * a);
+                            }
+                            alpha_m = a;
+                            delta   = s_reject_prob[v] * alpha_m;
+                        }
+                    }
+                    const float prio = s_reach[v] * delta;
+                    if (prio > best_prio) {
+                        best_prio    = prio;
+                        best_p       = v;
+                        best_alpha_m = alpha_m;
+                    }
+                }
+                if (best_p < 0 || best_prio <= 1e-7f) break;
+
+                // Commit to adding 1 child to best_p and draw its token.
+                int chosen_c = -1;
+                if (greedy) {
+                    float best_q = -1.0f;
+                    for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                        if (s_q_rem[best_p][c] > best_q) {
+                            best_q   = s_q_rem[best_p][c];
+                            chosen_c = c;
+                        }
+                    }
+                } else {
+                    float rem_mass = 0.0f;
+                    for (int c = 0; c < kDflashSelectorTopK; ++c) rem_mass += s_q_rem[best_p][c];
+                    const std::uint32_t mix_seq =
+                        seqn ^ (static_cast<std::uint32_t>(best_p) * 2654435761u +
+                                static_cast<std::uint32_t>(s_tree.num_children[best_p]) * 40503u);
+                    const float u_rand = sampling_uniform(
+                        cfg.seed, frontier + 1 + s_tree.depth[best_p], kSamplePurposeDraft, mix_seq);
+                    const float goal = u_rand * rem_mass;
+                    float cdf        = 0.0f;
+                    for (int c = 0; c < kDflashSelectorTopK; ++c) {
+                        if (!(s_q_rem[best_p][c] > 0.0f)) continue;
+                        chosen_c = c;
+                        cdf += s_q_rem[best_p][c];
+                        if (goal < cdf) break;
+                    }
+                }
+                if (chosen_c < 0) break;
+
+                const float chosen_q       = s_q_base[best_p][chosen_c];
+                const std::int32_t tok_id  = s_cand_ids[best_p][chosen_c];
+                s_q_rem[best_p][chosen_c]  = 0.0f;  // without replacement
+
+                const int nid = s_tree.num_nodes++;
+                s_tree.tokens[nid] = tok_id;
+                s_tree.parent[nid] = best_p;
+                s_tree.depth[nid]  = s_tree.depth[best_p] + 1;
+                const int ci       = s_tree.num_children[best_p]++;
+                s_tree.children[best_p][ci]            = nid;
+                s_tree.child_is_point_mass[best_p][ci] = greedy ? 1u : 0u;
+                s_tree.dist_slot[nid]                  = -1;
+                if (greedy) {
+                    s_reach[nid] = s_reach[best_p] * chosen_q;
+                } else {
+                    s_reach[nid] = best_prio;
+                    s_reject_prob[best_p] *= (1.0f - best_alpha_m);
+                }
+                s_reject_prob[nid] = 1.0f;
+
+                const float gain_add         = greedy ? s_reach[nid] : best_prio;
+                s_tree.expected_gain[nid]    = s_tree.expected_gain[nid - 1] + gain_add;
+                for (int m = nid + 1; m < kSpecTreeMaxNodes; ++m) {
+                    s_tree.expected_gain[m] = s_tree.expected_gain[nid];
+                }
+
+                if (s_tree.num_nodes < eff_max_nodes && s_tree.depth[nid] < eff_slots) {
+                    s_expand_node = nid;
+                    s_expand_slot = s_tree.depth[nid];
+                    s_expand_pred = tok_id;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (r == 0) {
+        spec_tree_finalize(s_tree);
+        if (spine_drafts != nullptr) {
+            int cur = 0;
+            for (int i = 0; i < kDflashDraftSlots; ++i) {
+                if (s_tree.num_children[cur] > 0) {
+                    cur             = s_tree.children[cur][0];
+                    spine_drafts[i] = s_tree.tokens[cur];
+                } else {
+                    spine_drafts[i] = 0;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int words   = static_cast<int>(sizeof(SpecTreeDesc) / sizeof(std::uint32_t));
+    auto* dst_w       = reinterpret_cast<std::uint32_t*>(tree_out);
+    const auto* src_w = reinterpret_cast<const std::uint32_t*>(&s_tree);
+    for (int i = r; i < words; i += 256) dst_w[i] = src_w[i];
+}
+
 }  // namespace
 
 void dflash_capture_tap(const __nv_bfloat16* mix, std::int32_t T, std::int32_t row_offset,
@@ -2293,6 +2629,22 @@ void dflash_context_kv_write_packed(
     dflash_context_kv_write_packed_kernel<<<
         dim3(unsigned(max_write), 2 * kDflashKvHeads, unsigned(table.num_seqs)), 64, 0, stream>>>(
         kv_raw, k_norm_w, table, ring_cap, ring_cap - 1, eps, k_ring_pool, v_ring_pool);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_select_tree(
+    const float* topk_vals, const std::int32_t* topk_ids, const float* g_proj,
+    const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb, const std::int32_t* anchor_dev,
+    const std::int32_t* frontier_dev, const std::uint32_t* seq_dev, const SamplingConfig* configs,
+    std::int32_t num_seqs, std::int32_t slots, std::int32_t max_nodes, float greedy_tree_temp,
+    float sampled_temp_scale_override, float sampled_cut_override, SpecTreeDesc* trees_out,
+    DraftDistribution* node_dists_out, std::int32_t* spine_drafts_out, cudaStream_t stream,
+    bool per_seq_config) {
+    if (num_seqs <= 0) return;
+    dflash_select_tree_kernel<<<dim3(unsigned(num_seqs)), 256, 0, stream>>>(
+        topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, configs,
+        per_seq_config, slots, max_nodes, greedy_tree_temp, sampled_temp_scale_override,
+        sampled_cut_override, trees_out, node_dists_out, spine_drafts_out);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -213,6 +213,8 @@ struct StagedParams {
     const std::int32_t* active_slots;  // [B] for batched modes (nullptr for single-seq)
     const std::int32_t* dst_slots;     // [B] optional for batched fold (nullptr => active_slots)
     const std::int32_t* commit_counts; // [B] for batched fold
+    const SpecTreeDesc* tree;          // tree record mode
+    const SpecTreeCommit* tree_commit; // tree fold mode
     __nv_bfloat16* out;
     std::int32_t layer; // Decode/Record (or Fold layer_begin)
     std::int32_t width;
@@ -811,6 +813,322 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
                 staged_fold_fast<TpSize>(p, b, src_slot, dst_slot, valid, tile);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Speculative tree GDN record & fold kernels (1x DRAM state load + <=3 thread-private SMEM
+// checkpoints = 24 KiB, total SMEM ~29 KiB -> 3 CTAs/SM on GB10).
+
+template <int TpSize>
+__device__ __forceinline__ void staged_record_tree_fast(const StagedParams& p, int tile) {
+    using G = TpGeometry<TpSize>;
+    constexpr int kThreads        = kWarpSize * kNumWarps;
+    constexpr int kPacksPerColumn = kStateDim / 8;
+
+    const int lane                 = static_cast<int>(threadIdx.x);
+    const int warp                 = static_cast<int>(threadIdx.y);
+    const int thread               = warp * kWarpSize + lane;
+    const std::uint32_t value_head = static_cast<std::uint32_t>(tile % G::kVHeads);
+    const std::int32_t state_tile  = tile / G::kVHeads;
+    const std::uint32_t qk_head    = value_head / G::kGroup;
+    const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
+    const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
+    const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
+    const std::int64_t head_offset =
+        static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
+
+    __shared__ __align__(16) __nv_bfloat16 key_raw[kMaxWidth][kStateDim];
+    __shared__ __align__(16) __nv_bfloat16 value_raw[kMaxWidth][kBlockDv];
+    __shared__ float key_scale[kMaxWidth];
+    __shared__ float decay[kMaxWidth];
+    __shared__ __align__(8) uint2 gate_raw[kMaxWidth];
+    // 3 x 16 x 128 x 4B = 24 KiB thread-private state checkpoints (zero bank conflicts on float4).
+    __shared__ __align__(16) float ckpt[kSpecTreeMaxCheckpoints][kNumWarps][kDvPerWarp][kWarpSize][kQkPerLane];
+    __shared__ std::int8_t s_dfs_order[kSpecTreeMaxNodes];
+    __shared__ std::int8_t s_dfs_load[kSpecTreeMaxNodes];
+    __shared__ std::int8_t s_dfs_save[kSpecTreeMaxNodes];
+    __shared__ std::int32_t s_num_nodes;
+
+    pdl_trigger();
+    const std::int32_t src_slot = pdl_load_settled(&p.tree->active_slot);
+    if (src_slot < 0) {
+        pdl_wait();
+        return;
+    }
+    const float* const state_read =
+        p.recurrent + state_layer_offset<TpSize>(src_slot, p.layer) + head_offset;
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile_cg(state, state_read, dv_base, dqk_base);
+    pdl_wait();
+
+    const SpecTreeDesc* tree = pdl_coherent(p.tree);
+    const std::int32_t valid = p.width;
+    if (thread == 0) {
+        s_num_nodes = min(max(tree->num_nodes, 1), valid);
+    }
+    if (thread < valid) {
+        s_dfs_order[thread] = tree->dfs_order[thread];
+        s_dfs_load[thread]  = tree->dfs_load_slot[thread];
+        s_dfs_save[thread]  = tree->dfs_save_slot[thread];
+    }
+
+    const __nv_bfloat16* const key_base =
+        pdl_coherent(p.k) + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const query_base =
+        pdl_coherent(p.q) + static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const value_base =
+        pdl_coherent(p.v) + static_cast<std::int64_t>(value_head) * kStateDim;
+    const float* const g_ptr    = pdl_coherent(p.g);
+    const float* const beta_ptr = pdl_coherent(p.beta);
+
+    for (int task = thread; task < valid * kPacksPerColumn; task += kThreads) {
+        const int token = task / kPacksPerColumn;
+        const int pack  = task - token * kPacksPerColumn;
+        cp_async<16>(&key_raw[token][pack * 8], key_base + token * p.qkv_ld + pack * 8);
+    }
+    for (int task = thread; task < valid * (kBlockDv / 8); task += kThreads) {
+        const int token = task / (kBlockDv / 8);
+        const int pack  = task - token * (kBlockDv / 8);
+        cp_async<16>(&value_raw[token][pack * 8],
+                     value_base + token * p.qkv_ld + tile_dv + pack * 8);
+    }
+    for (int token = thread; token < valid; token += kThreads) {
+        const std::int64_t offset = static_cast<std::int64_t>(token) * G::kVHeads + value_head;
+        cp_async<4>(&gate_raw[token].x, g_ptr + offset);
+        cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
+    }
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    const int num_nodes = s_num_nodes;
+    for (int token = warp; token < num_nodes; token += kNumWarps) {
+        const RawQkLane key = load_raw_qk_lane(key_raw[token], dqk_base);
+        const float ks      = head_l2_scale(lane_sumsq(key.value), lane);
+        if (lane == 0) {
+            key_scale[token] = ks;
+            decay[token]     = expf(__uint_as_float(gate_raw[token].x));
+        }
+    }
+
+    if (state_tile == 0 && (value_head & 1u) == 0u) {
+        for (int task = thread; task < num_nodes * kPacksPerColumn; task += kThreads) {
+            const int token = task / kPacksPerColumn;
+            const int pack  = task - token * kPacksPerColumn;
+            __nv_bfloat16* destination =
+                p.key_record + record_column(0, p.layer, token) * G::kKeyDim +
+                static_cast<std::int64_t>(qk_head) * kStateDim;
+            store_vec(destination + pack * 8, load_vec<uint4>(&key_raw[token][pack * 8]));
+        }
+    }
+    for (int task = thread; task < num_nodes * (kBlockDv / 8); task += kThreads) {
+        const int token = task / (kBlockDv / 8);
+        const int pack  = task - token * (kBlockDv / 8);
+        __nv_bfloat16* destination =
+            p.value_record + record_column(0, p.layer, token) * G::kValueDim +
+            static_cast<std::int64_t>(value_head) * kStateDim;
+        store_vec(destination + tile_dv + pack * 8, load_vec<uint4>(&value_raw[token][pack * 8]));
+    }
+    if (state_tile == 0) {
+        for (int token = thread; token < num_nodes; token += kThreads) {
+            p.gate_record[record_column(0, p.layer, token) * G::kVHeads + value_head] =
+                gate_raw[token];
+        }
+    }
+    __syncthreads();
+
+    const int local_dv  = warp * kDvPerWarp;
+    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+
+#pragma unroll 1
+    for (int step = 0; step < num_nodes; ++step) {
+        const int token   = static_cast<int>(s_dfs_order[step]);
+        const int ld_slot = static_cast<int>(s_dfs_load[step]);
+        const int sv_slot = static_cast<int>(s_dfs_save[step]);
+
+        if (ld_slot >= 0) {
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                store_vec(state[r], load_vec<float4>(ckpt[ld_slot][warp][r][lane]));
+            }
+        }
+
+        const RawQkLane key_lane = load_raw_qk_lane(key_raw[token], dqk_base);
+        const float key_factor   = key_scale[token];
+        float key[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
+        const float alpha = decay[token];
+        const float beta  = __uint_as_float(gate_raw[token].y);
+
+        float partial[kDvPerWarp];
+        row_partials(state, key, partial);
+        const float projection  = gdn_row_sums(partial, lane);
+        const float v_r         = __bfloat162float(value_raw[token][local_dv + owned_row]);
+        const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) {
+                state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+            }
+        }
+
+        if (sv_slot >= 0) {
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                store_vec(ckpt[sv_slot][warp][r][lane], load_vec<float4>(state[r]));
+            }
+        }
+
+        const RawQkLane query_lane =
+            load_raw_qk_lane(query_base + static_cast<std::int64_t>(token) * p.qkv_ld, dqk_base);
+        const float query_factor = head_l2_scale(lane_sumsq(query_lane.value), lane);
+        float query[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { query[c] = query_lane.value[c] * query_factor; }
+        row_partials(state, query, partial);
+        const float attn_val = gdn_row_sums(partial, lane);
+        if ((lane & 7) == 0) {
+            p.out[static_cast<std::int64_t>(token) * G::kValueDim +
+                  static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
+                __float2bfloat16(attn_val * kOutputScale);
+        }
+    }
+    if ((lane & 7) == 0) {
+        for (int token = num_nodes; token < valid; ++token) {
+            p.out[static_cast<std::int64_t>(token) * G::kValueDim +
+                  static_cast<std::int64_t>(value_head) * kStateDim + dv_base + owned_row] =
+                __ushort_as_bfloat16(0);
+        }
+    }
+}
+
+template <int TpSize>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 3)
+    gdn_staged_record_tree_kernel(const __grid_constant__ StagedParams p) {
+    const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+    staged_record_tree_fast<TpSize>(p, tile);
+}
+
+template <int TpSize>
+__device__ __forceinline__ void fold_conv_history_tree(const StagedParams& p, std::int32_t layer,
+                                                       std::int32_t tile_block, int tid,
+                                                       std::int32_t slot,
+                                                       const SpecTreeCommit& cm) {
+    using G = TpGeometry<TpSize>;
+    if (tile_block >= G::kConvC / 128) { return; }
+    const std::int32_t channel = tile_block * 128 + tid;
+    __nv_bfloat16* state_ptr =
+        p.conv_state + conv_layer_offset<TpSize>(slot, layer) + channel;
+    const __nv_bfloat16* record =
+        p.conv_record + record_column(0, layer, 0) * G::kConvC + channel;
+    const int commit = min(max(cm.count, 0), kSpecTreeMaxDepth);
+    const auto tap   = [&](int step) {
+        return record[static_cast<std::int64_t>(cm.path[step]) * G::kConvC];
+    };
+    __nv_bfloat16 h0, h1, h2;
+    if (commit == 0) {
+        h0 = state_ptr[0];
+        h1 = state_ptr[G::kConvC];
+        h2 = state_ptr[2 * G::kConvC];
+    } else if (commit == 1) {
+        h0 = state_ptr[G::kConvC];
+        h1 = state_ptr[2 * G::kConvC];
+        h2 = tap(0);
+    } else if (commit == 2) {
+        h0 = state_ptr[2 * G::kConvC];
+        h1 = tap(0);
+        h2 = tap(1);
+    } else {
+        h0 = tap(commit - 3);
+        h1 = tap(commit - 2);
+        h2 = tap(commit - 1);
+    }
+    state_ptr[0]             = h0;
+    state_ptr[G::kConvC]     = h1;
+    state_ptr[2 * G::kConvC] = h2;
+}
+
+template <int TpSize>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
+    gdn_staged_fold_tree_kernel(const __grid_constant__ StagedParams p) {
+    using G                      = TpGeometry<TpSize>;
+    constexpr int kTilesPerLayer = G::kVHeads * kStateTiles;
+    const int tile_begin         = p.layer * kTilesPerLayer;
+    const int tile_end           = p.layer_end * kTilesPerLayer;
+    pdl_trigger();
+    pdl_wait();
+    const SpecTreeCommit cm = *pdl_coherent(p.tree_commit);
+    const std::int32_t slot = cm.active_slot;
+    const std::int32_t cnt  = min(max(cm.count, 0), kSpecTreeMaxDepth);
+    if (slot < 0 || cnt <= 0) return;
+
+    const int lane      = static_cast<int>(threadIdx.x);
+    const int warp      = static_cast<int>(threadIdx.y);
+    const int thread    = warp * kWarpSize + lane;
+    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+    const int ctas      = static_cast<int>(gridDim.x * gridDim.z);
+
+    for (int tile = tile_begin + static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+         tile < tile_end; tile += ctas) {
+        const std::uint32_t value_head = static_cast<std::uint32_t>(tile % G::kVHeads);
+        const std::int32_t z           = tile / G::kVHeads;
+        const std::uint32_t qk_head    = value_head / G::kGroup;
+        const std::int32_t layer       = z / kStateTiles;
+        const std::int32_t state_tile  = z % kStateTiles;
+        const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
+        const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
+        const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
+        const std::int64_t head_offset =
+            static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
+
+        float* const state_ptr = p.recurrent + state_layer_offset<TpSize>(slot, layer) + head_offset;
+        __align__(16) float state[kDvPerWarp][kQkPerLane];
+        load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
+
+        const __nv_bfloat16* const key_base =
+            p.key_record + record_column(0, layer, 0) * G::kKeyDim +
+            static_cast<std::int64_t>(qk_head) * kStateDim;
+        const __nv_bfloat16* const value_base =
+            p.value_record + record_column(0, layer, 0) * G::kValueDim +
+            static_cast<std::int64_t>(value_head) * kStateDim;
+
+#pragma unroll 1
+        for (int step = 0; step < cnt; ++step) {
+            const int token = cm.path[step];
+            const RawQkLane key_lane =
+                load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * G::kKeyDim, dqk_base);
+            const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
+            const uint2 gate =
+                p.gate_record[record_column(0, layer, token) * G::kVHeads + value_head];
+            const float alpha = expf(__uint_as_float(gate.x));
+            const float beta  = __uint_as_float(gate.y);
+            const float v_r   = __bfloat162float(
+                value_base[static_cast<std::int64_t>(token) * G::kValueDim + dv_base + owned_row]);
+
+            float key[kQkPerLane];
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
+            float partial[kDvPerWarp];
+            row_partials(state, key, partial);
+            const float projection  = gdn_row_sums(partial, lane);
+            const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+                }
+            }
+        }
+        store_state_tile(state, state_ptr, dv_base, dqk_base);
+        fold_conv_history_tree<TpSize>(
+            p, layer, static_cast<std::int32_t>(value_head) * kStateTiles + state_tile, thread, slot,
+            cm);
     }
 }
 

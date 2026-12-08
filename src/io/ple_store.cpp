@@ -84,6 +84,32 @@ void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
     }
 }
 
+void ngram_tree_row_ids(const PleParams& p, const std::int32_t* tokens, const std::int32_t* parent,
+                        int T, const NgramHistory& history, std::uint64_t* out) {
+    const std::int64_t m0 = p.multipliers[0];
+    const std::int64_t m1 = p.multipliers[1];
+    const std::int64_t m2 = p.multipliers[2];
+    for (int u = 0; u < T; ++u) {
+        const std::int32_t x0 = tokens[u];
+        const int p1_idx      = (u == 0) ? -1 : parent[u];
+        const std::int32_t h1 = (p1_idx < 0) ? history.prev1 : tokens[p1_idx];
+        const int p2_idx      = (p1_idx <= 0) ? -1 : parent[p1_idx];
+        const std::int32_t h2_raw =
+            (p1_idx < 0) ? history.prev2 : ((p2_idx < 0) ? history.prev1 : tokens[p2_idx]);
+        const std::int32_t h2     = (h1 == p.eos) ? p.eos : h2_raw;
+        const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * m0) ^
+                                    (static_cast<std::int64_t>(h1) * m1);
+        const std::int64_t mixed3 = mixed2 ^ (static_cast<std::int64_t>(h2) * m2);
+        std::uint64_t* row        = out + static_cast<std::size_t>(u) * kNgramHeads;
+        for (int h = 0; h < kNgramHeadsPerOrder; ++h) {
+            row[h] = static_cast<std::uint64_t>(mixed2 % p.head_sizes[h] + p.head_offsets[h]);
+        }
+        for (int h = kNgramHeadsPerOrder; h < kNgramHeads; ++h) {
+            row[h] = static_cast<std::uint64_t>(mixed3 % p.head_sizes[h] + p.head_offsets[h]);
+        }
+    }
+}
+
 PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
     constexpr const char* kPrefix = "model.language_model.layers.1.ple.ple_embedding.";
     params_.eos                   = eos;
@@ -436,6 +462,48 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
         pool_done_cv_.wait(lock, [&] { return workers_pending_ == 0; });
     } else {
         gather_tokens_slice(tokens, 0, T, history, staging);
+    }
+    lookups_ += n;
+}
+
+void PleStore::gather_tree_tokens(const std::int32_t* tokens, const std::int32_t* parent, int T,
+                                  const NgramHistory& history, std::uint8_t* staging) {
+    if (T <= 0) return;
+    constexpr int kStackMaxT = 32;
+    std::uint64_t stack_ids[kStackMaxT * kNgramHeads];
+    const std::uint8_t* stack_ptrs[kStackMaxT * kNgramHeads];
+    std::vector<std::uint64_t> heap_ids;
+    std::uint64_t* ids  = stack_ids;
+    const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    if (T > kStackMaxT) {
+        heap_ids.resize(n);
+        ids = heap_ids.data();
+    }
+    ngram_tree_row_ids(params_, tokens, parent, T, history, ids);
+    const std::uint64_t sr = params_.shard_rows;
+    if (T <= kStackMaxT) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t row   = ids[i];
+            const std::uint64_t shard = row / sr;
+            const std::uint64_t local = row - shard * sr;
+            const std::uint8_t* src =
+                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+            stack_ptrs[i] = src;
+            __builtin_prefetch(src, 0, 0);
+            __builtin_prefetch(src + 64, 0, 0);
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t row   = ids[i];
+            const std::uint64_t shard = row / sr;
+            const std::uint64_t local = row - shard * sr;
+            const std::uint8_t* src =
+                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+            std::memcpy(staging + i * kNgramRowBytes, src, kNgramRowBytes);
+        }
     }
     lookups_ += n;
 }

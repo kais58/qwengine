@@ -8,6 +8,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/qsa/qsa.h"
 
 #include <cuda_bf16.h>
 
@@ -27,6 +28,7 @@ struct WorkspaceOptions {
     int32_t tp_size           = 1;      // 1 or 2
     int32_t max_running       = 1;      // 1..32
     int32_t max_decode_tokens = 16;     // >= max(16, max_running * 8) when max_running > 1
+    kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
 };
 
 struct Workspace {
@@ -116,6 +118,10 @@ struct Workspace {
     int32_t* dflash_supp_ids           = nullptr;  // [512] out-of-draft-vocab recently-used ids
     int32_t* dflash_supp_count         = nullptr;  // [4] active supplement count (<= 512)
     float* dflash_supp_logits          = nullptr;  // [max_running * 7][512] supplement logits
+    __nv_bfloat16* dflash_feat_tree    = nullptr;  // [8][10240] winning-path compacted taps
+
+    // Speculative tree QSA scratch (10 layers x 1-page KV + raw/blk indexer scratch, ~470 KiB).
+    kernels::QsaTreeScratch qsa_tree{};
 
     // Loop adapter scratch (only populated when options.has_loop is true; cat/mid/delta alias GDN/QSA).
     float* loop_anchor        = nullptr;  // FP32 [T][8192]

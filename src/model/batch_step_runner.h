@@ -43,9 +43,10 @@ struct BatchDecodeEntry {
     ResolvedLoopParameters loop{0, 0.0F, true};  // depth == 0 => runtime default
     // Optional per-slot PromptLookup proposal (must be identical on Rank 0 & Rank 1).
     int32_t lookup_drafts[kernels::kDflashDraftSlots] = {};
-    int32_t lookup_count    = 0;
-    float lookup_prob       = 0.0f;
-    bool lookup_confident   = false;
+    int32_t lookup_count                              = 0;
+    float lookup_prob                                 = 0.0f;
+    float lookup_log_prob                             = 0.0f;
+    bool lookup_confident                             = false;
 };
 
 struct BatchDecodeOutput {
@@ -146,6 +147,9 @@ public:
     }
     [[nodiscard]] bool supplement_enabled() const noexcept { return supp_enabled_; }
     [[nodiscard]] bool step_pipeline_enabled() const noexcept { return step_pipeline_enabled_; }
+    [[nodiscard]] bool spec_tree_enabled() const noexcept {
+        return spec_tree_mode_ != kernels::SpecTreeMode::Off;
+    }
     [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot) const noexcept;
     [[nodiscard]] int32_t local_vocab_size() const noexcept { return dims::kVocab / rt_.tp_size(); }
     [[nodiscard]] int32_t local_vocab_offset() const noexcept {
@@ -157,7 +161,8 @@ public:
 
 private:
     // (B_bucket, T_bucket, dflash_mode: 0=off,1=full,2=ctx_only, loop_depth, cd_mode: 0=off,1=first,2=prev)
-    using GraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
+    using GraphKey     = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
+    using TreeGraphKey = std::pair<int32_t, int32_t>;  // (M_bucket, dflash_en)
 
     struct SplitGraph {
         std::unique_ptr<DecodeGraphExecutable> verify;
@@ -183,6 +188,7 @@ private:
 
     int32_t select_batch_bucket(int32_t actual_b) const;
     const BatchSpecRule* spec_rule_for(int32_t B_bucket) const noexcept;
+    int32_t select_tree_bucket(const kernels::SpecTreeDesc& tree) const noexcept;
     int32_t draft_slots_for(int32_t B_bucket, int32_t T_bucket) const noexcept;
     int32_t fill_batch_supplement(std::span<const int32_t> active_slots, int32_t* out_ids);
     void clear_slot_supplement(int32_t active_slot);
@@ -192,6 +198,7 @@ private:
                              int32_t loop_depth, int32_t cd_mode, cudaStream_t s);
     void enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
                            int32_t loop_depth, cudaStream_t s);
+    void enqueue_tree_step(int32_t M_bucket, bool dflash_en, cudaStream_t s);
     void execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
                         const std::vector<uint8_t>& use_lookup, int32_t T_bucket,
                         const std::vector<std::size_t>& orig_indices,
@@ -203,6 +210,7 @@ private:
                             const ResolvedLoopParameters& loop_cfg,
                             std::vector<BatchDecodeOutput>& outputs, bool defer_tail,
                             std::chrono::steady_clock::time_point t_step_begin);
+    void execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOutput& out);
 
     ModelRuntime& rt_;
     bool use_graphs_            = true;
@@ -233,16 +241,26 @@ private:
     int32_t* slot_token_counts_dev_                    = nullptr;  // [max_running][kVocab]
     void* draft_init_dev_                              = nullptr;  // scratch for draft_after_prefill
     void* draft_init_batch_dev_                        = nullptr;  // scratch for draft_after_prefill_batch
+    TreeStepInDev* tree_in_dev_                        = nullptr;
+    TreeStepOutDev* tree_out_dev_                      = nullptr;
+    kernels::DraftDistribution* tmp_tree_dists_dev_    = nullptr;  // [kSpecTreeMaxNodes]
+    kernels::DraftDistribution* slot_tree_dists_dev_   = nullptr;  // [max_running][kSpecTreeMaxNodes]
 
     BatchStepInDev* in_host_         = nullptr;
     BatchStepOutDev* out_host_       = nullptr;
     const BatchStepInDev* in_mapped_ = nullptr;
     BatchStepOutDev* out_mapped_     = nullptr;
+    TreeStepInDev* tree_in_host_         = nullptr;
+    TreeStepOutDev* tree_out_host_       = nullptr;
+    const TreeStepInDev* tree_in_mapped_ = nullptr;
+    TreeStepOutDev* tree_out_mapped_     = nullptr;
 
     std::vector<std::array<int32_t, kernels::kDflashDraftSlots>> slot_drafts_;
     std::vector<std::array<float, kernels::kDflashDraftSlots>> slot_draft_conf_;
     std::vector<std::array<float, kernels::kDflashDraftSlots>> slot_draft_expected_;
     std::vector<int32_t> slot_draft_count_;
+    std::vector<kernels::SpecTreeDesc> slot_tree_;
+    std::vector<bool> slot_has_tree_;
     std::vector<bool> slot_counts_dirty_;
     std::vector<io::NgramHistory> slot_ple_history_;
 
@@ -257,7 +275,18 @@ private:
     BatchSpecRule spec_rule_b1_{1, 0.0, 2, kernels::kDflashDraftSlots};
     std::vector<BatchSpecRule> batch_spec_rules_;
 
+    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Off;
+    bool spec_tree_force_linear_          = false;
+    int32_t spec_tree_min_m_              = 3;
+    int32_t spec_tree_max_m_              = 8;     // Tile<=8 bit-exact fast path (up to 16 via env)
+    float spec_tree_greedy_temp_          = 0.75f; // calibrated for DFlash2 selector temperature
+    float spec_tree_sampled_scale_        = 0.0f;  // 0 => inherit cfg.draft_temp_scale (0.60)
+    float spec_tree_sampled_cut_          = 1.0f;  // 1.0 => preserve all top-16 candidates for branching
+    float spec_tree_lat_slope_            = 1.0f;  // scales empirical L(M) slope around M=8
+    float spec_tree_pl_min_prob_          = 0.50f; // min PromptLookup prob to graft
+
     std::map<GraphKey, SplitGraph> graphs_;
+    std::map<TreeGraphKey, std::unique_ptr<DecodeGraphExecutable>> tree_graphs_;
 };
 
 }  // namespace qwengine::model

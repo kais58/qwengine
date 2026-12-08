@@ -18,6 +18,8 @@
 //   * RMSNorm multipliers are the pack's FP32 effective multipliers (1 + w already applied).
 //   * RoPE: NeoX rotation of dims [0, 64) of each head, pairs (i, i + 32), angle
 //     float(float(pos) * inv_freq[i]) with inv_freq the HF float32 table (theta 1e7, dim 64).
+#include "kernels/common/spec_tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -249,5 +251,78 @@ void qsa_attention_packed(const QsaKvCache& cache, const __nv_bfloat16* q,
                           const int32_t* selected, const int32_t* counts,
                           const QsaPackedSeqTable& table, void* workspace,
                           size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// 7. Speculative tree QSA scratch, forward, and winning-path commit (race-free, bit-exact at
+//    all context lengths 0..1M and across K8V8, K8V4, and BF16 formats).
+// ---------------------------------------------------------------------------------------------
+inline constexpr int32_t kQsaTreeLayers = 10;
+
+struct QsaTreeScratch {
+    QsaKvCache kv[kQsaTreeLayers];                    // 1-page (64-tok) scratch KV per QSA layer
+    __nv_bfloat16* idx_raw[kQsaTreeLayers] = {};      // [kSpecTreeMaxNodes][128]
+    __nv_bfloat16* idx_blk[kQsaTreeLayers] = {};      // [kSpecTreeMaxNodes][2][128]
+};
+
+struct QsaTreeCommitTable {
+    void* dst_k[kQsaTreeLayers]                     = {};
+    void* dst_v[kQsaTreeLayers]                     = {};
+    void* dst_ks[kQsaTreeLayers]                    = {};
+    void* dst_vs[kQsaTreeLayers]                    = {};
+    const void* src_k[kQsaTreeLayers]               = {};
+    const void* src_v[kQsaTreeLayers]               = {};
+    const void* src_ks[kQsaTreeLayers]              = {};
+    const void* src_vs[kQsaTreeLayers]              = {};
+    __nv_bfloat16* dst_ring_pool[kQsaTreeLayers]    = {};  // [max_slots][16][128]
+    __nv_bfloat16* dst_block_keys[kQsaTreeLayers]   = {};  // [kv_pages * 16][128]
+    const __nv_bfloat16* src_idx_raw[kQsaTreeLayers] = {}; // [kSpecTreeMaxNodes][128]
+    const __nv_bfloat16* src_idx_blk[kQsaTreeLayers] = {}; // [kSpecTreeMaxNodes][2][128]
+    int32_t num_layers                              = 0;
+};
+
+size_t qsa_tree_scratch_bytes(QsaKvFormat format, int32_t kv_heads);
+QsaTreeScratch qsa_tree_scratch_bind(QsaKvFormat format, int32_t kv_heads, void* base,
+                                     size_t bytes);
+
+// RMSNorm + RoPE (at positions[u]) + append node u's K/V into 1-page `tree_kv` at (page=0, off=u).
+void qsa_qk_norm_rope_tree_append(const QsaKvCache& tree_kv, const __nv_bfloat16* qkv,
+                                  const float* q_norm, const float* k_norm,
+                                  const int32_t* positions, int32_t M, __nv_bfloat16* q_out,
+                                  __nv_bfloat16* k_scratch, cudaStream_t stream,
+                                  const int32_t* rope_delta_dev = nullptr);
+
+// Computes q_idx[u] at pos = tree->pos0 + depth[u], saves raw indexer keys into `tree_idx_raw[u]`,
+// and computes up to 2 branch-specific completed block keys `tree_idx_blk[u][0..1]` without
+// mutating `ring_pool` or `block_keys`.
+void indexer_prepare_tree(const __nv_bfloat16* idx, const SpecTreeDesc* tree_dev, int32_t M,
+                          const float* q_norm, const float* k_norm,
+                          const __nv_bfloat16* ring_pool, __nv_bfloat16* tree_idx_raw,
+                          __nv_bfloat16* tree_idx_blk, __nv_bfloat16* q_idx, cudaStream_t stream,
+                          const int32_t* rope_delta_dev = nullptr);
+
+// Scores all committed blocks 0..p0/4-1 from `block_keys`, patches branch-local completed blocks
+// from `tree_idx_blk`, and selects exact top-512 blocks for every tree node.
+void indexer_score_topk_tree(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                             const __nv_bfloat16* tree_idx_blk, const int32_t* positions,
+                             const SpecTreeDesc* tree_dev, int32_t M, int32_t max_blocks,
+                             void* workspace, size_t workspace_bytes, int32_t* selected,
+                             int32_t* counts, cudaStream_t stream,
+                             const int32_t* block_table = nullptr);
+
+// Tree sparse attention: reads p < tree->pos0 from paged `cache`, and p >= tree->pos0 from
+// 1-page `tree_kv` at offset `tree->ancestors[u][p - pos0]`.
+void qsa_attention_tree(const QsaKvCache& cache, const QsaKvCache& tree_kv,
+                        const __nv_bfloat16* q, const __nv_bfloat16* qkv, const int32_t* positions,
+                        const SpecTreeDesc* tree_dev, const int32_t* selected,
+                        const int32_t* counts, int32_t M, void* workspace, size_t workspace_bytes,
+                        __nv_bfloat16* out, cudaStream_t stream,
+                        const int32_t* block_table = nullptr);
+
+// Single-launch winning-path commit across all QSA layers (runs on bg_stream): copies ONLY the
+// committed path nodes `commit_dev->path[0..count-1]` from `QsaTreeScratch` into paged KV cache,
+// per-slot indexer rings, and paged indexer block_keys.
+void qsa_tree_commit(const QsaTreeCommitTable& table, QsaKvFormat format, int32_t kv_heads,
+                     const SpecTreeCommit* commit_dev, const int32_t* block_table_dev,
+                     cudaStream_t stream);
 
 }  // namespace qwengine::kernels

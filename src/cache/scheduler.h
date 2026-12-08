@@ -120,6 +120,10 @@ struct StepPlan {
         bool has_override_drafts = false;
         bool override_keep_dflash_dists = false;
         std::vector<TokenId> override_drafts;
+        // Optional Rank-0 PromptLookup suffix proposal for lossless dual-source verify trees.
+        std::vector<TokenId> lookup_drafts;
+        float lookup_log_prob = 0.0f;
+        bool lookup_confident = false;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };

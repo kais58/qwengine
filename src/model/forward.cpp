@@ -1,4 +1,5 @@
 #include "model/forward.h"
+#include "model/step_kernels.h"
 
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
@@ -1902,6 +1903,289 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
                                         drafts_out, dists_out, s, /*slot_base=*/0,
                                         /*per_seq_config=*/true,
                                         /*out_stride=*/k::kDflashDraftSlots);
+}
+
+void Forward::tree_ple(const TreeStepIo& tio, cudaStream_t s) {
+    Workspace& ws       = *ctx_.ws;
+    const PleWeights& w = ctx_.weights->ple();
+    const int32_t M     = tio.M;
+    if (ctx_.ple_device_table.data != nullptr) {
+        k::ple_gather_dequant_tree(ctx_.ple_device_table, tio.tree, M, tio.ple_history_dev, ws.E,
+                                   s);
+    } else {
+        const uint8_t* rows = tio.ple_rows ? tio.ple_rows : ctx_.ple_rows;
+        k::ple_dequant(rows, M, ctx_.ple_weight_scale, ws.E, s);
+    }
+    const cudaStream_t aux = fork_aux(Pass::Verify, M, s);
+    if (aux) {
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), aux);
+    }
+    dense(ws.E, M, w.key, k::linear_store_bf16(ws.K), s);
+    if (aux) {
+        join_aux(s);
+    } else {
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), s);
+    }
+    const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
+    k::ple_mix_tree(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state_pool(), ws.c_record, tio.tree,
+                    M, ws.ple_ws, ws.ple_ws_bytes, s);
+}
+
+void Forward::tree_gdn(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
+    Workspace& ws          = *ctx_.ws;
+    ModelState& st         = *ctx_.state;
+    const GdnWeights& w    = ctx_.weights->layer(l).gdn;
+    const int32_t gi       = dims::gdn_index(l);
+    const int32_t M        = tio.M;
+    const int32_t tp       = ctx_.tp_size;
+    const int32_t conv_c   = k::gdn_dims::conv_channels(tp);
+    const int32_t qkvz_ld  = k::gdn_dims::qkvz_ld(tp);
+    const cudaStream_t aux = fork_aux(Pass::Verify, M, s);
+    if (aux) {
+        dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), aux);
+        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, aux, tp);
+    }
+    dense(ws.mix, M, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
+    if (!aux) dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), s);
+    k::gdn_conv_record_tree(ws.qkvz, w.conv.data, st.gdn_pool(0), gi, tio.tree, st.gdn_records(0),
+                            M, ws.conv_out, s);
+    if (aux) join_aux(s);
+    else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
+    k::gdn_recurrent_record_tree(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, tio.tree,
+                                 st.gdn_records(0), M, ws.core, s);
+    k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, w.norm.data, ws.normed, M, s, tp);
+    if (tp == 1) {
+        dense(ws.normed, M, w.out, k::linear_gr_write(ws.X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.normed, M, w.out, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, ws.X, M);
+    }
+}
+
+void Forward::tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
+    Workspace& ws           = *ctx_.ws;
+    const QsaWeights& w     = ctx_.weights->layer(l).attn;
+    const int32_t cache     = dims::qsa_index(l);
+    const QsaLayerState& st = ctx_.state->qsa(cache);
+    __nv_bfloat16* rings    = ctx_.state->indexer_rings(cache);
+    const int32_t M         = tio.M;
+    const int32_t tp        = ctx_.tp_size;
+    const int32_t max_blk   = ctx_.state->max_blocks();
+    const cudaStream_t aux  = fork_aux(Pass::Verify, M, s);
+    if (aux) {
+        dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
+        k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
+                                ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx,
+                                aux, tio.rope_delta_dev);
+        k::indexer_score_topk_tree(ws.q_idx, st.block_keys, ws.qsa_tree.idx_blk[cache],
+                                   tio.positions, tio.tree, M, max_blk, ws.score_ws,
+                                   ws.score_ws_bytes, ws.selected, ws.counts, aux, tio.block_table);
+    }
+    dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
+    if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    k::qsa_qk_norm_rope_tree_append(ws.qsa_tree.kv[cache], ws.qkv, w.q_norm.data, w.k_norm.data,
+                                    tio.positions, M, ws.q, ws.k, s, tio.rope_delta_dev);
+    if (aux) {
+        join_aux(s);
+    } else {
+        k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
+                                ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx, s,
+                                tio.rope_delta_dev);
+        k::indexer_score_topk_tree(ws.q_idx, st.block_keys, ws.qsa_tree.idx_blk[cache],
+                                   tio.positions, tio.tree, M, max_blk, ws.score_ws,
+                                   ws.score_ws_bytes, ws.selected, ws.counts, s, tio.block_table);
+    }
+    k::qsa_attention_tree(st.kv, ws.qsa_tree.kv[cache], ws.q, ws.qkv, tio.positions, tio.tree,
+                          ws.selected, ws.counts, M, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s,
+                          tio.block_table);
+    if (tp == 1) {
+        dense(ws.attn, M, w.o, k::linear_gr_write(ws.X, ws.inj), s);
+    } else {
+        const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
+        const auto h             = ctx_.comm->device_handle();
+        auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
+        dense(ws.attn, M, w.o, k::linear_store_bf16(tx_ptr), s);
+        comm::launch_tp2_allreduce_gr_write(s, h, slot, tx_ptr, ws.inj, ws.X, M);
+    }
+}
+
+void Forward::tree_step(const TreeStepIo& tio, cudaStream_t s) {
+    Workspace& ws   = *ctx_.ws;
+    const int32_t M = tio.M;
+    if (M <= 0 || M > k::kSpecTreeMaxNodes) {
+        throw std::invalid_argument("Forward::tree_step: M must be in [1, 16]");
+    }
+    k::embed_gather(ctx_.weights->embedding().device, tio.tokens, M, ws.X, nullptr, s);
+
+    StepIo moe_io;
+    moe_io.T    = M;
+    moe_io.pass = Pass::Verify;
+
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        const LayerWeights& L = ctx_.weights->layer(l);
+        if (l == dims::kPleLayer) tree_ple(tio, s);
+        gr_read(L.attn_gr, ws.X, M, s, /*skip_norm=*/false);
+        if (tio.capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
+            const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
+            if (tap_slot >= 0) {
+                k::dflash_capture_tap(ws.mix, M, 0, tap_slot, ws.dflash_feat, s);
+            }
+        }
+        if (L.qsa) {
+            tree_qsa(l, tio, s);
+        } else {
+            tree_gdn(l, tio, s);
+        }
+        gr_read(L.mlp_gr, ws.X, M, s, /*skip_norm=*/false);
+        moe(L.moe, l, ws.X, moe_io, s, nullptr);
+    }
+    final_mixer(ctx_.weights->mixer(), ws.X, M, ws.mix, s);
+    lm_head(ws.mix, M, ws.logits, s);
+}
+
+void Forward::qsa_tree_commit_all(const k::SpecTreeCommit* commit_dev,
+                                  const int32_t* block_table_dev, cudaStream_t s) {
+    Workspace& ws  = *ctx_.ws;
+    ModelState& st = *ctx_.state;
+    k::QsaTreeCommitTable tbl{};
+    tbl.num_layers = k::kQsaTreeLayers;
+    for (int32_t c = 0; c < k::kQsaTreeLayers; ++c) {
+        const QsaLayerState& qs = st.qsa(c);
+        const k::QsaKvCache& tk = ws.qsa_tree.kv[c];
+        tbl.dst_k[c]            = qs.kv.k;
+        tbl.dst_v[c]            = qs.kv.v;
+        tbl.dst_ks[c]           = qs.kv.k_scale;
+        tbl.dst_vs[c]           = qs.kv.v_scale;
+        tbl.src_k[c]            = tk.k;
+        tbl.src_v[c]            = tk.v;
+        tbl.src_ks[c]           = tk.k_scale;
+        tbl.src_vs[c]           = tk.v_scale;
+        tbl.dst_ring_pool[c]    = st.indexer_rings(c);
+        tbl.dst_block_keys[c]   = qs.block_keys;
+        tbl.src_idx_raw[c]      = ws.qsa_tree.idx_raw[c];
+        tbl.src_idx_blk[c]      = ws.qsa_tree.idx_blk[c];
+    }
+    k::qsa_tree_commit(tbl, st.kv_format(), dims::kQsaKvHeads / ctx_.tp_size, commit_dev,
+                       block_table_dev, s);
+}
+
+void Forward::dflash_tree_context_materialize(const int32_t* active_slot_dev,
+                                              const int32_t* pos0_dev,
+                                              const k::SpecTreeCommit* commit_dev, cudaStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("dflash_tree_context_materialize: DFlash2 is not loaded");
+    }
+    Workspace& ws            = *ctx_.ws;
+    ModelState& st           = *ctx_.state;
+    const DFlashWeights& df  = *ctx_.dflash;
+    const DFlashConfig& cfg  = df.config();
+    constexpr int32_t kMaxL  = k::kSpecTreeMaxDepth;  // 8
+
+    step_gather_dflash_taps(ws.dflash_feat, commit_dev, ws.dflash_feat_tree, s);
+    dense(ws.dflash_feat_tree, kMaxL, df.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
+    k::dflash_rmsnorm_bf16(ws.dflash_ctx, df.hidden_norm(), kMaxL, cfg.rms_norm_eps, ws.dflash_ctx,
+                           s);
+    for (int32_t l = 0; l < k::kDflashLayers; ++l) {
+        const auto& L = df.layer(l);
+        dense(ws.dflash_ctx, kMaxL, L.kv_proj, k::linear_store_bf16(ws.dflash_ctx_kv), s);
+        k::dflash_context_kv_write_batched(ws.dflash_ctx_kv, L.k_norm, active_slot_dev, pos0_dev,
+                                           &commit_dev->count, 1, kMaxL, k::kDflashRingCapacity,
+                                           cfg.rms_norm_eps, st.dflash_k_ring_pool(l),
+                                           st.dflash_v_ring_pool(l), s);
+    }
+}
+
+void Forward::dflash_draft_tree(const int32_t* active_slot_dev, const int32_t* anchor_dev,
+                                const int32_t* pos0_dev, const int32_t* add_count_dev,
+                                const uint32_t* seq_dev, const k::SamplingConfig* cfg_dev,
+                                int32_t max_nodes, float greedy_tree_temp,
+                                float sampled_temp_scale_override, float sampled_cut_override,
+                                k::SpecTreeDesc* tree_out, k::DraftDistribution* node_dists_out,
+                                int32_t* spine_drafts_out, bool use_draft_head, cudaStream_t s) {
+    if (!ctx_.dflash || !ctx_.dflash->loaded()) {
+        throw std::logic_error("dflash_draft_tree: DFlash2 is not loaded");
+    }
+    Workspace& ws            = *ctx_.ws;
+    ModelState& st           = *ctx_.state;
+    const DFlashWeights& df  = *ctx_.dflash;
+    const DFlashConfig& cfg  = df.config();
+    constexpr int32_t kBlk   = k::kDflashBlockSize;   // 8
+    constexpr int32_t kSlots = k::kDflashDraftSlots;  // 7
+
+    k::dflash_embed_block_batched(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
+                                  df.layer(0).input_layernorm, 1, kBlk, cfg.rms_norm_eps,
+                                  ws.dflash_x, ws.dflash_n, pos0_dev, add_count_dev,
+                                  ws.dflash_frontier, s);
+
+    for (int32_t l = 0; l < k::kDflashLayers; ++l) {
+        const auto& L = df.layer(l);
+        dense(ws.dflash_n, kBlk, L.attention_conv.kernel_projection,
+              k::linear_store_bf16(ws.dflash_conv_proj), s);
+        k::dflash_conv_prepare_batched(ws.dflash_n, ws.dflash_conv_proj,
+                                       L.attention_conv.base_kernel, 1, kBlk, ws.dflash_conv_in, s);
+        dense(ws.dflash_conv_in, kBlk, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
+        k::dflash_qk_norm_rope_batched(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, 1,
+                                       kBlk, cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k,
+                                       ws.dflash_v, s);
+        k::dflash_swa_attention_batched(ws.dflash_q, ws.dflash_k, ws.dflash_v,
+                                        st.dflash_k_ring_pool(l), st.dflash_v_ring_pool(l),
+                                        active_slot_dev, ws.dflash_frontier, 1, kBlk,
+                                        cfg.sliding_window, k::kDflashRingCapacity, cfg.is_causal,
+                                        ws.dflash_attn_out, ws.dflash_attn_ws, s);
+        dense(ws.dflash_attn_out, kBlk, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        k::dflash_conv_finish_add_rmsnorm_batched(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                  L.attention_conv.base_kernel, ws.dflash_x,
+                                                  L.post_attention_layernorm, 1, kBlk, 0,
+                                                  cfg.rms_norm_eps, ws.dflash_n, s);
+
+        dense(ws.dflash_n, kBlk, L.mlp_conv.kernel_projection,
+              k::linear_store_bf16(ws.dflash_conv_proj), s);
+        k::dflash_conv_prepare_batched(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, 1,
+                                       kBlk, ws.dflash_conv_in, s);
+        dense(ws.dflash_conv_in, kBlk, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
+        dense(ws.dflash_mlp_h, kBlk, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        const bool last_layer          = (l + 1 == k::kDflashLayers);
+        const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
+        k::dflash_conv_finish_add_rmsnorm_batched(ws.dflash_sub_out, ws.dflash_conv_proj,
+                                                  L.mlp_conv.base_kernel, ws.dflash_x, next_norm, 1,
+                                                  kBlk, last_layer ? 1 : 0, cfg.rms_norm_eps,
+                                                  ws.dflash_n, s, last_layer ? kBlk : -1);
+    }
+
+    const bool use_short = (ctx_.tp_size > 1) ||
+                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
+    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
+        throw std::logic_error("dflash_draft_tree: replicated draft_head is required");
+    }
+    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
+    const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
+
+    const cudaStream_t aux = fork_aux(Pass::Decode, kSlots, s);
+    if (aux) {
+        dense(ws.dflash_n, kSlots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), aux);
+    }
+    if (use_short) {
+        draft_head(ws.dflash_n, kSlots, ws.logits, s);
+    } else {
+        lm_head(ws.dflash_n, kSlots, ws.logits, s);
+    }
+    if (!aux) {
+        dense(ws.dflash_n, kSlots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), s);
+    }
+    k::dflash_topk16(ws.logits, kSlots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                     ws.dflash_topk_ids, s);
+    if (aux) join_aux(s);
+
+    k::dflash_select_tree(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
+                          df.selector().predecessor_codebook, df.selector().successor_codebook,
+                          anchor_dev, ws.dflash_frontier, seq_dev, cfg_dev, 1, kSlots, max_nodes,
+                          greedy_tree_temp, sampled_temp_scale_override, sampled_cut_override,
+                          tree_out, node_dists_out, spine_drafts_out, s, /*per_seq_config=*/false);
 }
 
 }  // namespace qwengine::model

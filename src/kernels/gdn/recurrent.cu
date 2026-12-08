@@ -365,4 +365,65 @@ void gdn_checkpoint_restore_bf16(const GdnCheckpointPool& ckpt_pool, std::int32_
     launch_checkpoint_bf16<false>(active_pool, active_slot, ckpt_pool, ckpt_slot, stream,
                                   layer_begin, "gdn_checkpoint_restore_bf16");
 }
+
+void gdn_recurrent_record_tree(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                               const GdnStatePool& pool, std::int32_t layer,
+                               const SpecTreeDesc* tree_dev, const GdnRecords& records,
+                               std::int32_t M, __nv_bfloat16* core, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_record_tree";
+    require_pool_common(pool, layer, kOp);
+    require(aligned(tree_dev, 16), kOp, "invalid tree_dev pointer");
+    require(M >= 1 && M <= gdn_dims::kMaxRecordWidth, kOp, "M must be 1..16");
+    require_records(records, pool.tp_size, 1, kOp);
+    StagedParams p = source_params_common(conv_out, g, beta, pool, layer, core, M, kOp);
+    p.tree         = tree_dev;
+    p.key_record   = records.key;
+    p.value_record = records.value;
+    p.gate_record  = reinterpret_cast<uint2*>(records.gate);
+    const dim3 grid(static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)), 1,
+                    gdn::kStateTiles);
+    if (pool.tp_size == 1) {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<1>, grid, kBlock, 0, stream, p));
+    } else {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<2>, grid, kBlock, 0, stream, p));
+    }
+}
+
+void gdn_fold_tree(const GdnStatePool& pool, const GdnRecords& records,
+                   const SpecTreeCommit* commit_dev, std::int32_t width, cudaStream_t stream,
+                   std::int32_t ctas, std::int32_t layer_begin, std::int32_t layer_end) {
+    constexpr const char* kOp = "gdn_fold_tree";
+    require_pool_common(pool, 0, kOp);
+    require(aligned(pool.conv, 16), kOp, "invalid conv state pool");
+    require(aligned(commit_dev, 16), kOp, "invalid commit_dev pointer");
+    require_records(records, pool.tp_size, 1, kOp);
+    require(width >= 1 && width <= gdn_dims::kMaxRecordWidth, kOp, "width must be 1..16");
+    require(ctas >= 0, kOp, "ctas must be non-negative");
+    require(layer_begin >= 0 && layer_begin <= layer_end && layer_end <= gdn_dims::kLayers, kOp,
+            "invalid layer range");
+    if (layer_begin == layer_end) return;
+    StagedParams p{};
+    p.key_record   = records.key;
+    p.value_record = records.value;
+    p.gate_record  = reinterpret_cast<uint2*>(records.gate);
+    p.conv_record  = records.conv;
+    p.recurrent    = pool.recurrent;
+    p.conv_state   = pool.conv;
+    p.tree_commit  = commit_dev;
+    p.layer        = layer_begin;
+    p.layer_end    = layer_end;
+    p.width        = width;
+    p.batch_size   = 1;
+    const int n_layers = layer_end - layer_begin;
+    const dim3 grid = ctas > 0
+                          ? dim3(static_cast<unsigned>(ctas))
+                          : dim3(static_cast<unsigned>(gdn_dims::value_heads(pool.tp_size)), 1,
+                                 static_cast<unsigned>(n_layers * gdn::kStateTiles));
+    if (pool.tp_size == 1) {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_fold_tree_kernel<1>, grid, kBlock, 0, stream, p));
+    } else {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_fold_tree_kernel<2>, grid, kBlock, 0, stream, p));
+    }
+}
+
 } // namespace qwengine::kernels

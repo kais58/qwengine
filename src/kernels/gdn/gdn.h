@@ -34,6 +34,8 @@
 // Prefill paths (eager; host scalars are read at launch): gdn_conv_prefill and gdn_prefill
 // (chunked for the leading T - T%64 tokens, chunk 64, then a recurrent tail; any T >= 1).
 
+#include "kernels/common/spec_tree.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -316,5 +318,22 @@ void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w, const flo
                        float* tail_beta_scratch, __nv_bfloat16* tail_core_scratch,
                        void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
                        std::int32_t tp_size = 1);
+
+// Speculative tree GDN kernels (M <= kSpecTreeMaxNodes = 16, 1x DRAM state load + <=3 SMEM
+// checkpoints via Heavy-Child-Last DFS; bit-exact along every path in the tree).
+void gdn_conv_record_tree(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
+                          std::int32_t layer, const SpecTreeDesc* tree_dev,
+                          const GdnRecords& records, std::int32_t M, __nv_bfloat16* conv_out,
+                          cudaStream_t stream);
+
+void gdn_recurrent_record_tree(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                               const GdnStatePool& pool, std::int32_t layer,
+                               const SpecTreeDesc* tree_dev, const GdnRecords& records,
+                               std::int32_t M, __nv_bfloat16* core, cudaStream_t stream);
+
+void gdn_fold_tree(const GdnStatePool& pool, const GdnRecords& records,
+                   const SpecTreeCommit* commit_dev, std::int32_t width, cudaStream_t stream,
+                   std::int32_t ctas = 0, std::int32_t layer_begin = 0,
+                   std::int32_t layer_end = gdn_dims::kLayers);
 
 } // namespace qwengine::kernels

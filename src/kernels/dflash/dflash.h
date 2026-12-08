@@ -12,6 +12,7 @@
 //
 // All launchers are CUDA-graph capturable (no allocations, no host synchronizations).
 
+#include "kernels/common/spec_tree.h"
 #include "kernels/head/head.h"
 
 #include <cuda_bf16.h>
@@ -254,5 +255,24 @@ void dflash_context_kv_write_packed(
     const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
     const DflashPackedSeqTable& table, std::int32_t ring_cap, float eps,
     __nv_bfloat16* k_ring_pool, __nv_bfloat16* v_ring_pool, cudaStream_t stream);
+
+// Dynamic Sequoia speculative tree selector (1 CTA per sequence, 256 threads, CUDA-graph safe):
+// Builds a priority-ordered tree of up to `max_nodes` (<= kSpecTreeMaxNodes = 16) nodes using
+// DFlash2's bilinear candidate selector with ZERO extra DFlash2 backbone passes:
+//   - Greedy (`temperature <= 0`): expands best-first using softmax(scores / greedy_tree_temp)
+//     survival probabilities; marks edges point-mass (100% bit-exact argmax verify).
+//   - Sampled (`temperature > 0`): expands best-first using strictly causal without-replacement
+//     priority reach[v] * (sum q_rem^2 / sum q_rem), drawing each child without replacement from
+//     q_rem / sum(q_rem) AFTER committing to add that child, and records node u's full base
+//     DraftDistribution in `node_dists_out[seq * kSpecTreeMaxNodes + u]` for 100% lossless exact
+//     SpecInfer/Sequoia tree verification.
+void dflash_select_tree(
+    const float* topk_vals, const std::int32_t* topk_ids, const float* g_proj,
+    const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb, const std::int32_t* anchor_dev,
+    const std::int32_t* frontier_dev, const std::uint32_t* seq_dev, const SamplingConfig* configs,
+    std::int32_t num_seqs, std::int32_t slots, std::int32_t max_nodes, float greedy_tree_temp,
+    float sampled_temp_scale_override, float sampled_cut_override, SpecTreeDesc* trees_out,
+    DraftDistribution* node_dists_out, std::int32_t* spine_drafts_out, cudaStream_t stream,
+    bool per_seq_config = true);
 
 }  // namespace qwengine::kernels

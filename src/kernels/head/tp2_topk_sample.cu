@@ -37,7 +37,7 @@ __device__ __forceinline__ unsigned long long entry_to_key(LocalTopKEntry e) {
     return sampling_sort_key(e.logit, e.token_id);
 }
 
-template <bool Batched, bool SplitOut>
+template <bool Batched, bool SplitOut, bool TreeMode = false>
 __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     const float* __restrict__ logits, std::int32_t V_local, std::int32_t vocab_offset,
     std::int32_t K, std::int32_t num_splits, const SamplingConfig* __restrict__ cfgs,
@@ -46,7 +46,8 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     LocalTopKEntry* __restrict__ out_topk, unsigned long long* __restrict__ split_ws,
     const std::int32_t* __restrict__ drafts, std::int32_t verify_width,
     const std::uint32_t* __restrict__ logit_masks,
-    const std::int32_t* __restrict__ mask_row_indices, std::int32_t mask_stride_words) {
+    const std::int32_t* __restrict__ mask_row_indices, std::int32_t mask_stride_words,
+    const SpecTreeDesc* __restrict__ tree = nullptr) {
     const int split_id = SplitOut ? static_cast<int>(blockIdx.x) : 0;
     const int t        = SplitOut ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
     const int warp     = static_cast<int>(threadIdx.x) >> 5;
@@ -61,6 +62,9 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     drafts               = pdl_coherent(drafts);
     logit_masks          = pdl_coherent(logit_masks);
     mask_row_indices     = pdl_coherent(mask_row_indices);
+    if constexpr (TreeMode) {
+        tree = pdl_coherent(tree);
+    }
 
     const SamplingConfig* cfg_ptr = (cfgs == nullptr) ? nullptr : (Batched ? (cfgs + t) : cfgs);
     const float pres              = cfg_ptr != nullptr ? cfg_ptr->presence_penalty : 0.0f;
@@ -87,7 +91,19 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
             ? (logit_masks + static_cast<std::size_t>(mask_idx) * mask_stride_words)
             : nullptr;
 
-    const int col              = drafts && penalties ? t % verify_width : 0;
+    int col = 0;
+    std::int32_t tree_overlay[kSpecTreeMaxDepth];
+    if constexpr (TreeMode) {
+        if (penalties && tree != nullptr && t < tree->num_nodes) {
+            const int d = tree->depth[t];
+            col         = (d > 0 && d < kSpecTreeMaxDepth) ? d : 0;
+            for (int dd = 1; dd <= col; ++dd) {
+                tree_overlay[dd - 1] = tree->tokens[tree->ancestors[t][dd]];
+            }
+        }
+    } else {
+        col = drafts && penalties ? t % verify_width : 0;
+    }
     const int cap              = V_local < K ? V_local : K;
     const float* const row_ptr = logits + static_cast<std::int64_t>(t) * V_local;
 
@@ -104,7 +120,11 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
         } else if (counts_i32 != nullptr) {
             cnt = static_cast<std::uint32_t>(counts_i32[global_id]);
         }
-        for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
+        if constexpr (TreeMode) {
+            for (int j = 0; j < col; ++j) cnt += tree_overlay[j] == global_id;
+        } else {
+            for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
+        }
         return apply_token_penalties(x, *cfg_ptr, static_cast<int>(cnt));
     };
 
@@ -371,23 +391,25 @@ void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
     if (T == 0) return;
     const std::int32_t splits = choose_local_topk_splits(T, V_local, split_ws);
     if (splits > 1) {
-        CUDA_CHECK(pdl_launch(head_local_topk_kernel<false, true>,
+        CUDA_CHECK(pdl_launch(head_local_topk_kernel<false, true, false>,
                               dim3(static_cast<unsigned>(splits), static_cast<unsigned>(T)),
                               dim3(kLocalTopKThreads), 0, stream, logits, V_local, vocab_offset, K,
                               splits, cfg_dev, token_counts,
                               static_cast<const std::uint32_t* const*>(nullptr),
                               static_cast<LocalTopKEntry*>(nullptr), split_ws, drafts, T,
-                              logit_masks, mask_row_indices, mask_stride_words));
+                              logit_masks, mask_row_indices, mask_stride_words,
+                              static_cast<const SpecTreeDesc*>(nullptr)));
         CUDA_CHECK(pdl_launch(head_local_topk_merge_kernel, dim3(static_cast<unsigned>(T)),
                               dim3(256), 0, stream, static_cast<const unsigned long long*>(split_ws),
                               V_local, K, splits, out_topk));
     } else {
-        CUDA_CHECK(pdl_launch(head_local_topk_kernel<false, false>, dim3(static_cast<unsigned>(T)),
+        CUDA_CHECK(pdl_launch(head_local_topk_kernel<false, false, false>, dim3(static_cast<unsigned>(T)),
                               dim3(kLocalTopKThreads), 0, stream, logits, V_local, vocab_offset, K,
                               1, cfg_dev, token_counts,
                               static_cast<const std::uint32_t* const*>(nullptr), out_topk,
                               static_cast<unsigned long long*>(nullptr), drafts, T, logit_masks,
-                              mask_row_indices, mask_stride_words));
+                              mask_row_indices, mask_stride_words,
+                              static_cast<const SpecTreeDesc*>(nullptr)));
     }
 }
 
@@ -405,24 +427,41 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
     if (T == 0) return;
     const std::int32_t splits = choose_local_topk_splits(T, V_local, split_ws);
     if (splits > 1) {
-        CUDA_CHECK(pdl_launch(head_local_topk_kernel<true, true>,
+        CUDA_CHECK(pdl_launch(head_local_topk_kernel<true, true, false>,
                               dim3(static_cast<unsigned>(splits), static_cast<unsigned>(T)),
                               dim3(kLocalTopKThreads), 0, stream, logits, V_local, vocab_offset, K,
                               splits, cfgs_per_row, static_cast<const std::uint32_t*>(nullptr),
                               token_counts_per_row, static_cast<LocalTopKEntry*>(nullptr), split_ws,
                               drafts, verify_width, logit_masks, mask_row_indices,
-                              mask_stride_words));
+                              mask_stride_words, static_cast<const SpecTreeDesc*>(nullptr)));
         CUDA_CHECK(pdl_launch(head_local_topk_merge_kernel, dim3(static_cast<unsigned>(T)),
                               dim3(256), 0, stream, static_cast<const unsigned long long*>(split_ws),
                               V_local, K, splits, out_topk));
     } else {
-        CUDA_CHECK(pdl_launch(head_local_topk_kernel<true, false>, dim3(static_cast<unsigned>(T)),
+        CUDA_CHECK(pdl_launch(head_local_topk_kernel<true, false, false>, dim3(static_cast<unsigned>(T)),
                               dim3(kLocalTopKThreads), 0, stream, logits, V_local, vocab_offset, K,
                               1, cfgs_per_row, static_cast<const std::uint32_t*>(nullptr),
                               token_counts_per_row, out_topk,
                               static_cast<unsigned long long*>(nullptr), drafts, verify_width,
-                              logit_masks, mask_row_indices, mask_stride_words));
+                              logit_masks, mask_row_indices, mask_stride_words,
+                              static_cast<const SpecTreeDesc*>(nullptr)));
     }
+}
+
+void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_local,
+                          std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
+                          const SpecTreeDesc* tree_dev, LocalTopKEntry* out_topk,
+                          cudaStream_t stream) {
+    validate_topk_args(logits, M, V_local, vocab_offset, K, out_topk, "head_local_topk_tree");
+    if (M == 0) return;
+    CUDA_CHECK(pdl_launch(head_local_topk_kernel<false, false, true>, dim3(static_cast<unsigned>(M)),
+                          dim3(kLocalTopKThreads), 0, stream, logits, V_local, vocab_offset, K, 1,
+                          cfg_dev, static_cast<const std::uint32_t*>(nullptr),
+                          static_cast<const std::uint32_t* const*>(nullptr), out_topk,
+                          static_cast<unsigned long long*>(nullptr),
+                          static_cast<const std::int32_t*>(nullptr), 1,
+                          static_cast<const std::uint32_t*>(nullptr),
+                          static_cast<const std::int32_t*>(nullptr), 0, tree_dev));
 }
 
 void head_sample_from_merged_topk(const LocalTopKEntry* local_topk,

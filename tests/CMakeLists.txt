@@ -88,6 +88,11 @@ if(TARGET qwengine_cache)
   qwengine_internal_includes(test_radix_scheduler)
   target_link_libraries(test_radix_scheduler PRIVATE qwengine_cache)
   add_test(NAME radix_scheduler COMMAND test_radix_scheduler)
+
+  add_executable(test_spec_tree test_spec_tree.cpp)
+  qwengine_internal_includes(test_spec_tree)
+  target_link_libraries(test_spec_tree PRIVATE qwengine_cache qwengine_io qwengine_core)
+  add_test(NAME spec_tree COMMAND test_spec_tree)
 endif()
 
 add_executable(test_qsa_prefill test_qsa_prefill.cu)
@@ -99,3 +104,17 @@ target_link_libraries(test_qsa_prefill PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME qsa_prefill COMMAND test_qsa_prefill)
+
+add_executable(test_spec_tree_gpu test_spec_tree_gpu.cu)
+qwengine_internal_includes(test_spec_tree_gpu)
+target_link_libraries(test_spec_tree_gpu PRIVATE
+  qwengine_model
+  qwengine_kernels_ple
+  qwengine_kernels_gdn
+  qwengine_kernels_qsa
+  qwengine_kernels_head
+  qwengine_kernels_dflash
+  qwengine_kernels_linear
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME spec_tree_gpu COMMAND test_spec_tree_gpu)

@@ -60,6 +60,11 @@ struct NgramHistory {
 void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
                    const NgramHistory& history, std::uint64_t* out);
 
+// Computes global row ids out[T][16] for a speculative tree of T nodes (`parent[0] == -1`,
+// `0 <= parent[u] < u` for u > 0) following `history` at node 0.
+void ngram_tree_row_ids(const PleParams& p, const std::int32_t* tokens, const std::int32_t* parent,
+                        int T, const NgramHistory& history, std::uint64_t* out);
+
 class PleStore {
 public:
     explicit PleStore(const SafetensorsModel& model, std::int32_t eos = dims::kEosToken);
@@ -94,6 +99,10 @@ public:
     // Uses multi-threaded parallel gathers for T >= 64 to saturate NVMe/DRAM concurrency.
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                        std::uint8_t* staging);
+
+    // Tree variant: gathers raw FP8 E4M3 rows [T][16][128] for a speculative tree using `parent[]`.
+    void gather_tree_tokens(const std::int32_t* tokens, const std::int32_t* parent, int T,
+                            const NgramHistory& history, std::uint8_t* staging);
 
 private:
     struct MappedFile {

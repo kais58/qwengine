@@ -634,6 +634,8 @@ private:
         std::vector<TokenId> control_tokens_full;
         std::size_t control_cursor = 0;
         text::StructuredOutputMatcher matcher;
+        text::PromptLookup lookup;
+        std::vector<TokenId> lookup_ctx;
     };
 
     void run(std::promise<void>* ready);
@@ -1422,9 +1424,20 @@ double Engine::Impl::execute_step_plan(
             bde.rope_delta    = e.rope_delta;
             bde.loop          = e.loop;
 
-            if (batch_lookup_enabled_ && e.forced_token < 0 && !e.has_override_drafts &&
-                !e.has_logit_mask && e.spec_width > 1 && e.active_slot >= 0 &&
-                static_cast<std::size_t>(e.active_slot) < slot_tokens_.size()) {
+            if (!e.lookup_drafts.empty() && e.forced_token < 0 && !e.has_override_drafts &&
+                !e.has_logit_mask) {
+                const std::size_t pl_n = std::min<std::size_t>(
+                    e.lookup_drafts.size(), static_cast<std::size_t>(kernels::kDflashDraftSlots));
+                bde.lookup_count     = static_cast<std::int32_t>(pl_n);
+                bde.lookup_log_prob  = e.lookup_log_prob;
+                bde.lookup_prob      = std::exp(e.lookup_log_prob);
+                bde.lookup_confident = e.lookup_confident;
+                for (std::size_t j = 0; j < pl_n; ++j) {
+                    bde.lookup_drafts[j] = e.lookup_drafts[j];
+                }
+            } else if (batch_lookup_enabled_ && e.forced_token < 0 && !e.has_override_drafts &&
+                       !e.has_logit_mask && e.spec_width > 1 && e.active_slot >= 0 &&
+                       static_cast<std::size_t>(e.active_slot) < slot_tokens_.size()) {
                 auto& ctx_toks = slot_tokens_[static_cast<std::size_t>(e.active_slot)];
                 if (!ctx_toks.empty() && ctx_toks.back() != static_cast<TokenId>(e.last_token)) {
                     // Resync deterministically on both ranks after control-token truncation.
@@ -1442,7 +1455,7 @@ double Engine::Impl::execute_step_plan(
                     const std::size_t want = static_cast<std::size_t>(
                         std::min<std::int32_t>(e.spec_width - 1, kernels::kDflashDraftSlots));
                     std::array<TokenId, kernels::kDflashDraftSlots> prop{};
-                    auto& lk           = slot_lookup_[static_cast<std::size_t>(e.active_slot)];
+                    auto& lk                = slot_lookup_[static_cast<std::size_t>(e.active_slot)];
                     const std::uint32_t got =
                         lk.propose(ctx_toks, std::span<TokenId>(prop.data(), want));
                     if (got > 0u) {
@@ -1450,7 +1463,8 @@ double Engine::Impl::execute_step_plan(
                             bde.lookup_drafts[j] = static_cast<std::int32_t>(prop[j]);
                         }
                         bde.lookup_count     = static_cast<std::int32_t>(got);
-                        bde.lookup_prob      = std::exp(lk.log_probability());
+                        bde.lookup_log_prob  = lk.log_probability();
+                        bde.lookup_prob      = std::exp(bde.lookup_log_prob);
                         bde.lookup_confident = lk.confident();
                         lookup_proposed[i]   = 1u;
                     }
@@ -1700,6 +1714,7 @@ void Engine::Impl::run_batched_rank0() {
             ctx.result.timings.first_token_seconds =
                 ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, ctx.t_first);
         }
+        ctx.lookup_ctx.push_back(first_token);
 
         if (!ctx.control_tokens_full.empty()) {
             pcr.first_generated_token = first_token;
@@ -1899,6 +1914,7 @@ void Engine::Impl::run_batched_rank0() {
                 ctx.result.speculative.backend         = options.speculative.backend;
                 ctx.result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
                 ctx.result.timings.prepare_seconds     = ctx.rq->preparation.seconds;
+                ctx.lookup_ctx                         = rq->prompt.token_ids;
                 req_id = scheduler.submit_request(std::move(spec));
                 ctx.req_id = req_id;
                 active_requests.emplace(req_id, std::move(ctx));
@@ -2315,6 +2331,25 @@ void Engine::Impl::run_batched_rank0() {
                                          entry_peer_masks.end());
                 }
             }
+            if (plan.kind == cache::StepPlan::Kind::DecodeBatch &&
+                plan.decode_entries.size() == 1u && batch_runner_->spec_tree_enabled() &&
+                options.speculative.backend == SpeculativeBackend::Auto) {
+                auto& entry = plan.decode_entries[0];
+                if (entry.enable_dflash && entry.forced_token < 0 && !entry.has_override_drafts &&
+                    !entry.has_logit_mask && entry.token_filter.ids.empty() &&
+                    entry.loop.depth <= 1 && entry.spec_width >= kernels::kSpecTreeMaxDepth) {
+                    auto& ctx = active_requests.at(entry.request_id);
+                    if (!ctx.lookup_ctx.empty() && ctx.lookup_ctx.back() == entry.last_token) {
+                        TokenId pl_buf[kernels::kDflashDraftSlots] = {};
+                        const std::uint32_t pl_n = ctx.lookup.propose(ctx.lookup_ctx, pl_buf);
+                        if (pl_n > 0) {
+                            entry.lookup_drafts.assign(pl_buf, pl_buf + pl_n);
+                            entry.lookup_log_prob  = ctx.lookup.log_probability();
+                            entry.lookup_confident = ctx.lookup.confident();
+                        }
+                    }
+                }
+            }
 
             const bool has_step_masks = any_logit_mask(plan);
             if (comm != nullptr) {
@@ -2518,6 +2553,10 @@ void Engine::Impl::run_batched_rank0() {
                         ++ctx.result.speculative.plain_steps;
                     }
 
+                    if (!entry.lookup_drafts.empty()) {
+                        ctx.lookup.observe(out.tokens());
+                    }
+
                     cache::DecodeStepResult dsr;
                     dsr.request_id = entry.request_id;
                     const std::uint32_t pos_after =
@@ -2525,6 +2564,7 @@ void Engine::Impl::run_batched_rank0() {
 
                     if (!ctx.control_tokens_full.empty()) {
                         dsr.accepted_tokens = {out.accepted_tokens[0]};
+                        ctx.lookup_ctx.push_back(out.accepted_tokens[0]);
                         consume_control(ctx, pos_after, dsr);
                     } else {
                         const std::uint32_t rem =
@@ -2543,6 +2583,9 @@ void Engine::Impl::run_batched_rank0() {
                                 (void)ctx.matcher.advance_token(out.accepted_tokens[t]);
                             }
                         }
+                        ctx.lookup_ctx.insert(
+                            ctx.lookup_ctx.end(), out.accepted_tokens,
+                            out.accepted_tokens + static_cast<std::ptrdiff_t>(dec.accepted_tokens));
                         push_ctx_timing(ctx);
 
                         dsr.accepted_tokens.assign(

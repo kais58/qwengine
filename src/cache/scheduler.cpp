@@ -400,7 +400,10 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            max_valid_drafts == other.max_valid_drafts &&
            has_override_drafts == other.has_override_drafts &&
            override_keep_dflash_dists == other.override_keep_dflash_dists &&
-           override_drafts == other.override_drafts;
+           override_drafts == other.override_drafts &&
+           lookup_drafts == other.lookup_drafts &&
+           float_bits_equal(lookup_log_prob, other.lookup_log_prob) &&
+           lookup_confident == other.lookup_confident;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -448,6 +451,9 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_bool(e.has_override_drafts);
             w.write_bool(e.override_keep_dflash_dists);
             w.write_i32_vec(e.override_drafts);
+            w.write_i32_vec(e.lookup_drafts);
+            w.write_f32(e.lookup_log_prob);
+            w.write_bool(e.lookup_confident);
         }
     }
 
@@ -510,6 +516,9 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.has_override_drafts = r.read_bool();
             e.override_keep_dflash_dists = r.read_bool();
             e.override_drafts = r.read_i32_vec();
+            e.lookup_drafts = r.read_i32_vec();
+            e.lookup_log_prob = r.read_f32();
+            e.lookup_confident = r.read_bool();
             plan.decode_entries.push_back(std::move(e));
         }
     }

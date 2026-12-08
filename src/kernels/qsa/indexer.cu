@@ -387,7 +387,7 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
     }
 }
 
-template <int ScoreWarps>
+template <int ScoreWarps, bool MaxScanPos = false>
 __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ block_table,
@@ -405,8 +405,16 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
     const int token_base = static_cast<int>(blockIdx.y) * kScoreTokens;
 
     // Highest block count among this CTA's queries; all-dense CTAs have nothing to score.
-    const int last_token = min(tokens, token_base + kScoreTokens) - 1;
-    const int last_pos   = positions[last_token];
+    const int tok_end = min(tokens, token_base + kScoreTokens);
+    int last_pos      = -1;
+    if constexpr (MaxScanPos) {
+        for (int t = token_base; t < tok_end; ++t) {
+            const int pt = positions[t];
+            if (pt > last_pos) last_pos = pt;
+        }
+    } else {
+        last_pos = positions[tok_end - 1];
+    }
     if (last_pos < 0) return;
     const int nb_max     = min(max_blocks, (last_pos + 1) / qsa::kBlock);
     if (nb_max <= qsa::kTopBlocks) return;
@@ -2023,6 +2031,186 @@ void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16*
                               counts + tok_begin));
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+namespace {
+
+// Single-CTA tree indexer prepare (M <= kSpecTreeMaxNodes = 16):
+//   - computes q_idx[u][0..3] at pos = tree->pos0 + tree->depth[u]
+//   - saves raw keys idx[u][512..639] into tree_idx_raw[u]
+//   - computes up to 2 branch-local completed block keys tree_idx_blk[u][0..1]
+//   - NEVER mutates ring_pool or block_keys (zero race across tree branches).
+__global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_tree_kernel(
+    const __nv_bfloat16* __restrict__ idx, const SpecTreeDesc* __restrict__ tree, std::int32_t M,
+    const std::int32_t* __restrict__ rope_delta_dev, const float2* __restrict__ q_norm,
+    const float2* __restrict__ k_norm, const __nv_bfloat16* __restrict__ ring_pool,
+    __nv_bfloat16* __restrict__ tree_idx_raw, __nv_bfloat16* __restrict__ tree_idx_blk,
+    __nv_bfloat16* __restrict__ q_idx) {
+    pdl_trigger();
+    pdl_wait();
+    idx  = pdl_coherent(idx);
+    tree = pdl_coherent(tree);
+    const int slot = tree->active_slot;
+    const int p0   = tree->pos0;
+    if (slot < 0 || p0 < 0) return;
+    const int n          = min(tree->num_nodes, M);
+    const int rope_delta = rope_delta_dev != nullptr ? *rope_delta_dev : 0;
+    const int thread     = static_cast<int>(threadIdx.x);
+    const int warp       = thread >> 5;
+    const int lane       = thread & 31;
+
+    const __nv_bfloat16* seq_ring =
+        ring_pool + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+
+    // 1. Copy raw indexer keys [0..n) -> tree_idx_raw (16 int4 chunks per node).
+    const int raw_units = n * 16;
+    for (int u_chunk = thread; u_chunk < raw_units; u_chunk += kPrepareWarps * 32) {
+        const int u     = u_chunk >> 4;
+        const int chunk = u_chunk & 15;
+        const int4 val  = load_vec<int4>(idx + static_cast<std::int64_t>(u) * qsa::kIdxLd +
+                                         qsa::kIdxHeads * qsa::kIdxDim + chunk * 8);
+        store_vec(tree_idx_raw + static_cast<std::int64_t>(u) * qsa::kIdxDim + chunk * 8, val);
+    }
+
+    // 2. Query rows [0, n * 4) + branch-local completed block rows [n * 4, n * 4 + n * 2).
+    const int q_rows     = n * qsa::kIdxHeads;
+    const int total_rows = q_rows + n * 2;
+    const int b_base     = p0 / qsa::kBlock;
+    for (int row = warp; row < total_rows; row += kPrepareWarps) {
+        if (row < q_rows) {
+            const int u    = row / qsa::kIdxHeads;
+            const int head = row % qsa::kIdxHeads;
+            const int pos  = p0 + tree->depth[u];
+            const auto* src = reinterpret_cast<const __nv_bfloat162*>(
+                idx + static_cast<std::int64_t>(u) * qsa::kIdxLd + head * qsa::kIdxDim);
+            float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
+            __nv_bfloat162 out[2];
+            idx_norm_rope_row(x, q_norm, pos, u, nullptr, 0, rope_delta, lane, out);
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(
+                q_idx + static_cast<std::int64_t>(row) * qsa::kIdxDim);
+            dst[lane]      = out[0];
+            dst[lane + 32] = out[1];
+        } else {
+            const int br  = row - q_rows;
+            const int u   = br >> 1;
+            const int bi  = br & 1;
+            const int blk = b_base + bi;
+            const int pos = p0 + tree->depth[u];
+            if (pos < blk * qsa::kBlock + (qsa::kBlock - 1)) continue;
+            float2 sum[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
+#pragma unroll
+            for (int j = 0; j < qsa::kBlock; ++j) {
+                const int kp = blk * qsa::kBlock + j;
+                const __nv_bfloat16* raw =
+                    (kp >= p0) ? (idx + static_cast<std::int64_t>(tree->ancestors[u][kp - p0]) *
+                                            qsa::kIdxLd +
+                                  qsa::kIdxHeads * qsa::kIdxDim)
+                               : (seq_ring + (kp % qsa::kRing) * qsa::kIdxDim);
+                const auto* raw2 = reinterpret_cast<const __nv_bfloat162*>(raw);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const float2 v = __bfloat1622float2(raw2[lane + 32 * s]);
+                    sum[s].x       = __fadd_rn(sum[s].x, v.x);
+                    sum[s].y       = __fadd_rn(sum[s].y, v.y);
+                }
+            }
+            float2 x[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
+            }
+            __nv_bfloat162 out[2];
+            idx_norm_rope_row(x, k_norm, blk * qsa::kBlock, u, nullptr, 0, rope_delta, lane, out);
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(
+                tree_idx_blk + static_cast<std::int64_t>(u * 2 + bi) * qsa::kIdxDim);
+            dst[lane]      = out[0];
+            dst[lane + 32] = out[1];
+        }
+    }
+}
+
+// Patches the 1..2 branch-local completed blocks [p0/4, p0/4 + 1] into `scores[u][blk]` with
+// exact FP32 sum_h relu(q_idx[u][h] . tree_idx_blk[u][bi]) before top-512 selection.
+__global__ __launch_bounds__(128) void indexer_score_tree_patch_kernel(
+    const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ tree_idx_blk,
+    const SpecTreeDesc* __restrict__ tree, std::int32_t max_blocks, float* __restrict__ scores,
+    std::int32_t ld) {
+    const int u  = static_cast<int>(blockIdx.x);
+    const int bi = static_cast<int>(blockIdx.y);
+    const int h  = static_cast<int>(threadIdx.x) >> 5;  // 0..3
+    const int ln = static_cast<int>(threadIdx.x) & 31;
+    if (u >= tree->num_nodes || tree->pos0 < 0) return;
+    const int pos = tree->pos0 + tree->depth[u];
+    const int nb  = min(max_blocks, (pos + 1) / qsa::kBlock);
+    if (nb <= qsa::kTopBlocks) return;
+    const int blk = (tree->pos0 / qsa::kBlock) + bi;
+    if (blk >= nb) return;
+
+    const auto* qp = reinterpret_cast<const __nv_bfloat162*>(
+        q_idx + static_cast<std::int64_t>(u * qsa::kIdxHeads + h) * qsa::kIdxDim);
+    const auto* kp = reinterpret_cast<const __nv_bfloat162*>(
+        tree_idx_blk + static_cast<std::int64_t>(u * 2 + bi) * qsa::kIdxDim);
+    const float2 q0 = __bfloat1622float2(qp[ln]);
+    const float2 q1 = __bfloat1622float2(qp[ln + 32]);
+    const float2 k0 = __bfloat1622float2(kp[ln]);
+    const float2 k1 = __bfloat1622float2(kp[ln + 32]);
+    float acc       = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q1.x, k1.x, q1.y * k1.y)));
+    acc             = warp_sum(acc);
+
+    __shared__ float head_relu[qsa::kIdxHeads];
+    if (ln == 0) head_relu[h] = fmaxf(acc, 0.0f);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        scores[static_cast<std::int64_t>(u) * ld + blk] =
+            head_relu[0] + head_relu[1] + head_relu[2] + head_relu[3];
+    }
+}
+
+}  // namespace
+
+void indexer_prepare_tree(const __nv_bfloat16* idx, const SpecTreeDesc* tree_dev, int32_t M,
+                          const float* q_norm, const float* k_norm,
+                          const __nv_bfloat16* ring_pool, __nv_bfloat16* tree_idx_raw,
+                          __nv_bfloat16* tree_idx_blk, __nv_bfloat16* q_idx, cudaStream_t stream,
+                          const int32_t* rope_delta_dev) {
+    if (M <= 0) return;
+    const auto* qn = reinterpret_cast<const float2*>(q_norm);
+    const auto* kn = reinterpret_cast<const float2*>(k_norm);
+    CUDA_CHECK(pdl_launch(indexer_prepare_tree_kernel, dim3(1u), dim3(kPrepareWarps * 32), 0,
+                          stream, idx, tree_dev, M, rope_delta_dev, qn, kn, ring_pool,
+                          tree_idx_raw, tree_idx_blk, q_idx));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_score_topk_tree(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                             const __nv_bfloat16* tree_idx_blk, const int32_t* positions,
+                             const SpecTreeDesc* tree_dev, int32_t M, int32_t max_blocks,
+                             void* workspace, size_t workspace_bytes, int32_t* selected,
+                             int32_t* counts, cudaStream_t stream, const int32_t* block_table) {
+    if (M <= 0) return;
+    if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk_tree: negative max_blocks");
+    const bool need_scores = max_blocks > qsa::kTopBlocks;
+    if (need_scores && workspace_bytes < indexer_score_workspace_bytes(M, max_blocks)) {
+        throw std::invalid_argument("indexer_score_topk_tree: workspace too small");
+    }
+    auto* scores          = static_cast<float*>(workspace);
+    const int ld          = score_ld(max_blocks);
+    const int total_tiles = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
+    if (need_scores) {
+        const int tiles_per_cta = total_tiles > 2048 ? 4 : 2;
+        const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
+                        static_cast<unsigned>((M + kScoreTokensSmall - 1) / kScoreTokensSmall));
+        CUDA_CHECK(pdl_launch(indexer_score_kernel<kScoreWarpsSmall, true>, grid,
+                              dim3(kScoreWarpsSmall * 32), 0, stream, q_idx, block_keys, positions,
+                              block_table, M, max_blocks, tiles_per_cta, scores, ld));
+        indexer_score_tree_patch_kernel<<<dim3(static_cast<unsigned>(M), 2u), 128, 0, stream>>>(
+            q_idx, tree_idx_blk, tree_dev, max_blocks, scores, ld);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(static_cast<unsigned>(M)),
+                          dim3(kSelectThreads), 0, stream, static_cast<const float*>(scores),
+                          max_blocks, ld, positions, selected, counts));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace qwengine::kernels
