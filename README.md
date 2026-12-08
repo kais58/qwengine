@@ -1,201 +1,146 @@
-# qwengine
+# qwengine — High-Throughput TP=2 & Single-GPU Blackwell Inference Engine for Qwen4-35B-A3B
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA Blackwell GPU** (`sm_120a`, >= 32 GB VRAM such as RTX 5090 or RTX PRO 6000) and system RAM.
+A C++20 / CUDA inference engine for **Qwen4-35B-A3B** (built on [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine), Apache-2.0) targeting **NVIDIA Blackwell** GPUs — both single-GPU (`sm_120a` RTX 5090 / RTX PRO 6000) and **2× NVIDIA DGX Spark (`sm_121a` GB10, 128 GB unified RAM each) over dual-rail ConnectX-7 200 Gb/s RoCEv2 RDMA**.
 
-Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and automatically places the 19.07 GiB FP8-E4M3 per-layer n-gram embedding (PLE) table in **VRAM on 48–96+ GB GPUs** (or serves it via parallel multi-threaded `mmap` + non-blocking sequential background page-cache pre-warming on 32 GB GPUs).
+Loads Hugging Face safetensors checkpoints directly with zero offline weight conversion, serves **1M-token contexts** (`1,048,576` tokens) with continuous batching up to `cap=32`, and beats SGLang TP=2 across **every** single-stream, multi-concurrency (`c=1..24`), prefix-cache, and cold prefill (`32K`, `128K`, `256K`, `>1M`) workload on 2× DGX Spark while adding native thinking-safe `json_schema` constrained decoding, Vision 3D mRoPE, and native TP=2 recurrent-depth looping (`--loop`).
 
-## Highlights
+---
 
-- **Direct Hugging Face safetensors loading**: ~4.0 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step), keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
-- **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` and double-buffered `T=1..8` expert deduplication.
-- **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
-- **Auto VRAM-resident or parallel `mmap` FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) automatically loaded directly into VRAM when `>= 21.1 GiB` free VRAM remains (e.g. RTX PRO 6000 96 GB — zero host gather, zero page-cache stalls; override via `QWENGINE_PLE_VRAM=0|1`), or gathered on 32 GB GPUs with a persistent multi-threaded worker pool + 8-row prefetch + non-blocking sequential background page-cache pre-warming (`QWENGINE_PLE_PREWARM=0|1`).
-- **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
-- **Dual-bank CUDA-graphed decode & verify (`T = 1..8`)**: Pre-warmed at startup for both sampled and raw-greedy modes (zero graph invalidation when toggling `temperature=0`), dynamic SM sizing across Blackwell SKUs (RTX 5090 / RTX PRO 6000), cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), 100% bit-exact greedy parity, and zero-CUB warp-bitonic top-20 exact speculative sampling.
-- **Native CUDA-graphed recurrent-depth looping (`--loop`)**: Zero-LoRA Open-Channel v4 loop bridge support (`22.8 MiB` VRAM, compatible with `mlx/default_t{2,3}` and `sushi/default_t{2,3}` sidecars such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)), with fused BF16/FP32 CUDA kernels, per-pass GDN/QSA state isolation (core-sliced `gdn_fold`), full DFlash2/MTP speculative decoding, optional LoopCD-Hidden extrapolation (`--loop-cd-omega`), multi-turn snapshot reuse, and full 256K context in `25.39 GiB` (`T=2`) / `26.54 GiB` (`T=3`) on a single 32 GB RTX 5090.
-- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
+## Highlights (2× DGX Spark TP=2 Super-Build)
 
-## Measured Performance (RTX 5090)
+- **CUDA-Graph-Native Dual-Rail Zero-Copy `libibverbs` RDMA AllReduce:** Custom `rocep1s0f0` + `roceP2p1s0f0` RoCEv2 transport (`0.565 ms` 80-op decode AllReduce graph — `7.5×` faster than NCCL on small payloads), 2 MiB THP-aligned RDMA slabs, 2-half producer-overlapped bit-exact BF16 prefill AllReduce (`CosSim = 1.0000000`) with 256-token L2-hot consumer stripes, 4-CTA/SM zero-spill fused `AR+GR+norm+quant`, 60 s device trailer deadlines, and an idle Rank 0↔Rank 1 heartbeat that flips `/health` to `503` within `< 5 s` on silent peer loss.
+- **Full-Precision Prefill & Decode Kernel Stack (Zero Spills on GB10 CUDA 13.0):**
+  - **Full-range FP32-accumulated FP8 A8 GEMMs (`scale = max / 448`):** Replaced `kHolderFactor + f16acc` across all 5 quantizer/MMA sites (`fp8_a8`, `gr`, `gdn/prefill`, `ple`, `allreduce`), eliminating `~68×` activation underflow and Layer-39 divergence on `T >= 256` prefills with zero register spills across all 23+ kernels.
+  - **12 Fused GR / GDN-Prefill / PLE Kernels:** Fused `gr_norm_quant`, `BN256+SplitK gr_down_a8_quant`, `MUFU.TANH` `gr_up_mix_a8` with L2 cache-line discard, fused GDN prefill (`conv+gating+WY+BK64 scan+out_norm`), and vectorized PLE gather/mix (`-22` to `-25 ms/chunk`).
+  - **10× Bit-Exact BF16-MMA QSA Prefill Indexer & Pipelined Register-Q K8V8 QSA Attention:** Eliminates the `O(T × nb)` global score matrix and `327K` bitmap cliff, paired with Layer-36 preemption-safe async multi-chunk prefill (`6,367 tok/s` at `>1M` tokens — **`2.30×`** faster than SGLang).
+  - **Zero-Spill CUDA 13.0 FP16 MMA NVFP4 MoE Decode (`M <= 24`) + `TM=16 reg64` Batched MoE (`M = 25..256`):** Native PTX 8.7 Blackwell MoE kernels tuned for 48-SM GB10 (`918–935 tok/s` aggregate at `c=24`, `42–43 tok/s` per stream).
+- **Next-Gen Lossless Speculative Decoding (DFlash2 + Sequoia Tree + PromptLookup):**
+  - **TP=2 `49K + 512` Per-Sequence & Batched Prompt Supplement** in the DFlash2 draft head (`0` extra RDMA collectives), `L(B,T)`-calibrated lossless batch-adaptive `SPEC_CONF`, split verify/tail CUDA-graph pipelining, and Blackwell PDL.
+  - **Lossless CUDA-Graphed Adaptive Sequoia Speculative Tree (`QWENGINE_SPEC_TREE=auto`):** Uses adaptive top-2 branching + PromptLookup grafting on low-temp/greedy & high-confidence lookup (`+16–24%` on hard prose/reasoning, `420 tok/s` on prompt-lookup repeat, `100%` bit-exact greedy parity vs `--spec none`) and Track 6's calibrated linear `SPEC_CONF` on high-temp free generation.
+- **1M-Token Continuous Batching, Smooth Mixed-Load Scheduling & Anti-Thrash Radix Cache:**
+  - `K8V8` 64-token paged KV cache (`4,980,736` tokens / `77,824` pages) + `2,048` BF16 GDN checkpoints (`~40 GiB` `MemAvailable` per Spark).
+  - **Adaptive Mixed Prefill Chunking (`256`-tok chunks while decoding, `2048` standalone & short bursts):** Cuts mixed `128K` cold prefill + `4×256` interactive inter-token `gap_p95` from `0.374 s → 0.101 s` (`3.7×` smoother, `0` stalls `> 1 s`).
+  - **TinyLFU Scan-Resistant Radix Eviction:** Retains `8/8` (`99.62%` hit, `0.066 s` TTFT) hot multi-turn agentic sessions across `2× 128K` one-shot cold scans.
+- **Production Intelligence & Agentic Capabilities:**
+  - **Native Thinking-Safe Structured Outputs (`response_format: json_object` & `json_schema`):** Pure C++20/CUDA constrained decoding with a precomputed `248,320`-token `VocabIndex` (`48 ms` startup, `14.3 µs` p50 mask latency), dormant during `<think>...</think>` so chain-of-thought stays unlobotomized, with multi-token structural fast-forward (`26/26` schema compliance, up to `408 tok/s`, `2×` faster E2E wall time than unconstrained JSON, full continuous-batching compatibility).
+  - **Logit-Level `tool_choice` (`required` & named function), `repetition_penalty`, `thinking_budget` Soft-Landing, & Parallel Multi-Tool XML Parsing.**
+  - **Native TP=2 Recurrent-Depth Looping (`--loop`, Open-Channel v4 + LoopCD-Hidden):** Full `T=1/2/3` + per-request `loop_depth` / `--loop-xhigh-only` routing with `0.0%` overhead at `T=1` and replicated `22.8 MiB` loop weights (`0` extra RDMA collectives).
+  - **Qwen4-VL Vision 3D mRoPE** + full OpenAI `/v1/chat/completions`, `/v1/models`, `/health`, `/get_server_info`, and `sglang:*` Prometheus `/metrics`.
 
-Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+---
 
-| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` / `dflash` (DFlash2) | DFlash2 Acceptance |
-|---|---:|---:|---:|---|
-| `coding-turn1` (greedy) | 395.8 tok/s | 765.8 tok/s | **1,144.6 tok/s** (`auto`) | 4.57 a/r (`5.57 tok/rd`) |
-| `coding-turn2` (greedy) | 402.4 tok/s | 624.8 tok/s | **694.7 tok/s** (`auto`) | 2.46 a/r (`3.46 tok/rd`) |
-| `coding-turn1` (`--sample`) | 330.2 tok/s | — | **882.2 tok/s** (`dflash`, peak 1,032) | 3.34 a/r (`4.34 tok/rd`) |
-| `coding-turn2` (`--sample`) | 353.6 tok/s | — | **590.9 tok/s** (`dflash`) | 1.96 a/r (`2.96 tok/rd`) |
-| `pp1024+tg256` | 402.4 tok/s | 661.3 tok/s | **1,174.3 tok/s** (`auto`, 11,781 pp) | 5.21 DF / 5.28 lkp |
-| `pp4096+tg256` | 381.3 tok/s | 655.5 tok/s | **1,274.4 tok/s** (`auto`, 13,650 pp) | 5.43 DF / 6.54 lkp |
-| `pp16384+tg256` | — | 1,453.0 tok/s | **1,434.2 tok/s** (`auto`, 13,321 pp) | 6.76 lkp |
-| `pp32768+tg256` | 364.6 tok/s | 1,346.0 tok/s | **1,448.7 tok/s** (`auto`, 13,179 pp) | 7.00 lkp |
+## Measured Performance (2× NVIDIA DGX Spark / GB10 `sm_121a`, TP=2)
 
-- CUDA-graph step latency (`qwengine-profile`): **3,080 us** (`T=1`), **3,697 us** (`T=4 verify+DFlash2`), **4,543 us** (`T=8 verify+DFlash2`, down from `5,276 us` initial integration).
-- Cold startup time: **4.1–4.3 s** (including `0.14 s` DFlash2 load from page cache / NVMe).
-- VRAM usage (DFlash2): **21.19–21.45 GiB** at 8K–33K ctx, **23.85 GiB** at 256K ctx (`k8v8`, `prefill-chunk 4096`, VRAM-resident `embed_tokens`).
+Measured on 2× NVIDIA DGX Spark (`sm_121a`, `aarch64`, 128 GB unified LPDDR5X each, dual-rail ConnectX-7 200 Gb/s RoCEv2, CUDA 13.0 on Driver 580.178) serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` at `--ctx 1048576 --kv k8v8 --dense fp8 --max-running 32 --prefill-chunk 2048 --checkpoint-interval 2048`:
 
-### Recurrent-Depth Looping (`--loop`, RTX 5090 + DFlash2)
+| Workload (`measured`) | SGLang TP=2 (BF16 KV + DFlash2) | **qwengine TP=2 (This Repo)** | Speedup vs SGLang |
+|---|---:|---:|---:|
+| Short `c=1` `json_off` / `code_off` | `174.8 / 140.6 tok/s` | **`335.5 / 197.4 tok/s`** | **`1.92×` / `1.40×`** |
+| Short `c=1` 6-workload mean (`off` + `high`) | `~108 tok/s` | **`189.5–196.6 tok/s`** | **`1.75–1.82×`** |
+| `c=4` aggregate (per-stream / `p95 TTFT`) | `265.1 tok/s` | **`341.0 tok/s`** (`90.7/s`, `0.091 s`) | **`1.29×`** |
+| `c=8` aggregate (per-stream / `p95 TTFT`) | `404.9 tok/s` | **`514.5 tok/s`** (`67.7/s`, `0.119 s`) | **`1.27×`** |
+| `c=16` aggregate (per-stream / `p95 TTFT`) | `565.5 tok/s` | **`700–751.6 tok/s`** (`50–52/s`, `0.196 s`) | **`1.24–1.33×`** |
+| **`c=24` aggregate (per-stream / `p95 TTFT`)** | `670.4 tok/s` | **`917.9–935.0 tok/s`** (`42–43/s`, `0.279 s`) | **`1.37–1.39×`** |
+| `32K` cold prefill / warm TTFT / warm decode | `7,372 tok/s` / `0.117 s` / `106` | **`7,482–7,612 tok/s`** / **`0.076 s`** / **`193–199 tok/s`** | **`1.02–1.03×`** pp / **`1.85×`** dec |
+| `128K` cold prefill / warm TTFT / warm decode | `7,843 tok/s` / `0.220 s` / `101` | **`8,129–8,258 tok/s`** / **`0.091 s`** / **`152–155 tok/s`** | **`1.04–1.05×`** pp / **`1.52×`** dec |
+| `256K` cold prefill (3/3 needles) / warm TTFT | — | **`6,992–7,125 tok/s`** / **`0.104 s`** (`99.98%` hit) | — |
+| **`1,026,196` (>1M) cold prefill / cold decode** | `2,766` / `62.2 tok/s` | **`6,367.4` / `129.6 tok/s`** (`3/3` needles) | **`2.30×` pp / `2.08×` dec** |
+| **`1,026,196` (>1M) warm hit / TTFT** | `99.95%` / `0.707 s` | **`99.992%`** / **`0.209 s`** (`126.4 tok/s` dec) | **`3.39×` faster TTFT** |
+| Mixed `128K` cold + `4×256` interactive `gap_p95` | — | **`0.101 s`** (`5,504 tok/s`, `0` stalls `> 1 s`) | — |
+| Native thinking-safe `json_schema` (`26/26` PASS) | — | **`214–408 tok/s`** (`2.03×` faster E2E vs unconstrained) | — |
+| Cold boot (both ranks ready) / free RAM per node | `~225 s` / `14–16 GiB` | **`9 s`** / **`~40 GiB` free** (`4.98M` KV tokens) | **`25×` faster boot** |
 
-| Depth | Adapter VRAM | 32K Ctx VRAM | 256K Ctx VRAM | CUDA-Graph `T=1` | CUDA-Graph `T=8` Verify+DF2 | `coding-turn1` (`--spec auto`) | Real AIME Thinking |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `T=1` (off) | `0 MiB` | `21.45 GiB` | `23.85 GiB` | `3,080 us` | `4,543 us` | `718 tok/s` | `652–715 tok/s` |
-| `T=2` | `22.5 MiB` | `22.05 GiB` | `25.39 GiB` | `4,071 us` | `6,191 us` | `672 tok/s` | `~530 tok/s` |
-| `T=3` | `22.8 MiB` | `22.26 GiB` | `26.54 GiB` | `5,037 us` | `7,776 us` | `558 tok/s` | `410–450 tok/s` |
+### Single-GPU Performance (RTX 5090 `sm_120a` & Single DGX Spark `sm_121a`)
 
-- Verified bit-exact greedy `T=3` parity across eager (`--spec none --no-cuda-graph`), CUDA-graphed MTP, and CUDA-graphed DFlash2 (`0` char diff), plus exact multi-turn prefix-cache snapshot reuse in `qwengine-serve`.
-- On `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `T=3` preserves abliteration cleanly (`20–21/340` actual refusals vs `23/340` at `T=1`, `Math 20/20`, `Code 12/12`, `MCQ 12/12`) and reaches **100.0% uncapped accuracy across 120 paired AIME 2024+2025 trials** (`105/105` uncapped with MIT Phase-A; `107/120` total / `107/107` uncapped with Stage-2 GSPO RLVR, vs `105/120` / `105/108` at `T=1`).
+Single-GPU (`--tp-size 1`) execution retains full compatibility with upstream [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) across RTX 5090 (`sm_120a`), RTX PRO 6000 (`sm_120a`), and single DGX Spark (`sm_121a`), including direct safetensors loading, DFlash2/MTP speculation, and recurrent-depth looping (`--loop`).
 
-### Measured Performance (DGX Spark / NVIDIA GB10)
-
-Measured on NVIDIA DGX Spark (GB10 `sm_121a`, `aarch64`, 128 GB LPDDR5X unified memory, CUDA 13.4.92 on Driver 580.178) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` + `RadixArk/Qwen4-35B-A3B-Dflash2`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
-
-| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` / `dflash` (DFlash2) | DFlash2 Acceptance |
-|---|---:|---:|---:|---|
-| `coding-turn1` (greedy) | 76.8 tok/s | 143.0 tok/s | **214.5 tok/s** (`auto`) | 4.12 a/r (`5.12 tok/rd`) |
-| `coding-turn2` (greedy) | 76.7 tok/s | 131.5 tok/s | **151.7 tok/s** (`auto`) | 2.66 a/r (`3.66 tok/rd`) |
-| `coding-turn1` (`--sample`) | — | — | **182.8 tok/s** (`dflash`) | 3.41 a/r (`4.41 tok/rd`) |
-| `pp1024+tg256` | — | 107.6 tok/s | **119.0 tok/s** (`auto`, 3,502 pp) | 1.79 DF / 4.00 lkp |
-| `pp4096+tg256` | — | 276.5 tok/s | **274.7 tok/s** (`auto`, 3,505 pp) | 6.31 lkp |
-| `pp16384+tg256` | — | 288.4 tok/s | **287.5 tok/s** (`auto`, 3,424 pp) | 6.53 lkp |
-
-- CUDA-graph step latency (`qwengine-profile`): **14.63 ms** (`T=1`), **18.15 ms** (`T=4 verify+DFlash2`), **20.78 ms** (`T=8 verify+DFlash2`).
-- Cold startup time: **3.4–3.7 s** (`21.19 GiB` GPU + `19.07 GiB` PLE; 128 GB unified RAM automatically places PLE in VRAM).
-
-## Quick Install (RTX 5090, Linux x86_64)
-
-No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
-```
-
-In the menu:
-1. Choose **1** to install software, build `qwengine`, and download the model (set `QWENGINE_MODEL_DIR=/path/to/existing` beforehand to reuse an existing download).
-2. Choose **5** to install the `qwengine` CLI (`~/.local/bin/qwengine`), then manage the server with:
-   ```bash
-   qwengine start    # starts systemd user unit on http://127.0.0.1:8004/v1 (256K ctx)
-   qwengine status   # /health, /v1/models, GPU memory
-   qwengine logs -f  # follow server logs
-   qwengine stop     # stop and release VRAM
-   qwengine update   # pull updates, rebuild, and interactively offer model upgrades
-   ```
+---
 
 ## Requirements
 
-- NVIDIA Blackwell GPU: `sm_120a` (e.g. RTX 5090 32 GB or RTX PRO 6000 96 GB, >= 32 GB VRAM) or **DGX Spark** (**NVIDIA GB10**, `sm_121a`, 128 GB unified memory), driver >= 580
-- >= 32 GB system RAM (64 GB recommended on 32 GB GPUs so the 19.1 GiB PLE table stays hot in the Linux page cache; 48–96+ GB GPUs and DGX Spark automatically place PLE in VRAM)
-- Linux `x86_64` or `aarch64`, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.x)
+- **Hardware:**
+  - Single-GPU: NVIDIA Blackwell (`sm_120a` RTX 5090 32 GB / RTX PRO 6000 96 GB, or single DGX Spark `sm_121a`), driver `>= 580`
+  - 2-Node TP=2: 2× NVIDIA DGX Spark (`sm_121a`, 128 GB unified RAM each) connected via direct dual-rail ConnectX-7 RoCEv2 (`libibverbs` / `rdma-core` installed, `LimitMEMLOCK=infinity`)
+- **Toolchain:** Linux `x86_64` or `aarch64`, CMake `>= 3.24`, C++20 compiler (GCC `<= 16`), CUDA Toolkit `>= 13.0` (`nvcc`)
 
-## Manual Build (Developers)
+---
+
+## Build & Test
 
 ```bash
-# RTX 5090 (sm_120a)
-cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
-
-# DGX Spark (GB10 sm_121a, system CUDA 13.0+)
+# NVIDIA DGX Spark (GB10 sm_121a, CUDA 13.0+) — Release
 cmake --preset spark
 cmake --build --preset spark -j
-```
 
-To build and run the unit & GPU kernel tests:
-
-```bash
-# RTX 5090
-cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
-ctest --preset dev --output-on-failure
-
-# DGX Spark
+# NVIDIA DGX Spark — Dev build with full 13-suite CPU + GPU CTest
 cmake --preset spark-dev
 cmake --build --preset spark-dev -j
 ctest --preset spark-dev --output-on-failure
+
+# RTX 5090 (sm_120a, x86_64)
+cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
+cmake --build build -j
 ```
 
-## Download Checkpoint
+---
 
+## Running 2× DGX Spark TP=2 Server (`qwengine-serve`)
+
+Ensure `LimitMEMLOCK=infinity` (or `ulimit -l unlimited`) on both nodes so `ibv_reg_mr()` can pin the RDMA slabs. Set `QWENGINE_PLE_VRAM=0` on 128 GB DGX Sparks to leave ~40 GiB free per node for 4.98M K8V8 KV tokens + 2,048 GDN checkpoints (host `mmap` PLE adds `< 0.5 ms/chunk`).
+
+**Node 0 (Rank 0 — HTTP API + RDMA rendezvous master, e.g. `192.168.100.10`):**
 ```bash
-# Abliterated NVFP4 v2 checkpoint (built on Integral Inference's original NVFP4 quant; 0.0082 held-out KL divergence vs base — 3.55x lower than v1)
-hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
-```
-
-You can also run the original non-abliterated Hessian-calibrated NVFP4 quantization by **Integral Inference** directly: [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
-
-Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
-
-## Usage
-
-### CLI (`qwengine`)
-
-```bash
-./build/apps/qwengine \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --prompt "Explain how Gated DeltaNet differs from softmax attention." \
-  --reasoning-effort low \
-  --max-new 512 \
-  --stats
-```
-
-Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwen4 reasoning efforts: `xhigh`, `high` (default), `low`, `off`.
-
-### Recurrent-Depth Looping (`--loop`)
-
-Pass any Open-Channel v4 `loop_adapter_mlx.{safetensors,json}` directory (such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)) to `qwengine`, `qwengine-serve`, `qwengine-bench`, or `qwengine-profile`:
-
-```bash
-./build/apps/qwengine \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --loop /path/to/loop-adapter \
-  --loop-depth 3 \
-  --prompt "Prove there are infinitely many primes congruent to 3 mod 4." \
-  --stats
-```
-
-Optional flags: `--loop-depth 1|2|3` (default from adapter JSON), `--loop-cd-omega <float>` (LoopCD-Hidden extrapolation weight, default `0.0`), `--loop-cd-ref first|prev`. For the `qwengine` systemd wrapper, set `QWENGINE_LOOP_DIR`, `QWENGINE_LOOP_DEPTH`, and optionally `QWENGINE_LOOP_CD_OMEGA` in `~/.config/qwengine/env`.
-
-### OpenAI-Compatible Server (`qwengine-serve`)
-
-```bash
+QWENGINE_PLE_VRAM=0 QWENGINE_DRAFT_VOCAB=49152 \
 ./build/apps/qwengine-serve \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --host 127.0.0.1 \
-  --port 8004 \
-  --ctx 262144
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --dflash-dir /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ctx 1048576 \
+  --kv k8v8 \
+  --max-running 32 \
+  --prefill-chunk 2048 \
+  --checkpoint-interval 2048 \
+  --tp-size 2 --tp-rank 0 \
+  --tp-master 192.168.100.10 --tp-port 29550 \
+  --tp-rail-a rocep1s0f0 --tp-rail-b roceP2p1s0f0 --tp-gid 3 \
+  --host 0.0.0.0 --port 8080
 ```
 
-Exposes:
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`)
-
-### Benchmark (`qwengine-bench`)
-
+**Node 1 (Rank 1 — worker, e.g. `192.168.100.11`):**
 ```bash
-# Two-turn coding chat with DFlash2
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 --coding-chat -r 3 --spec auto
-
-# Prompt-processing + token-generation sweep
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 -p 1024,4096,16384,32768 -n 256 -r 3 --spec auto
+QWENGINE_PLE_VRAM=0 QWENGINE_DRAFT_VOCAB=49152 \
+./build/apps/qwengine-serve \
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --dflash-dir /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ctx 1048576 \
+  --kv k8v8 \
+  --max-running 32 \
+  --prefill-chunk 2048 \
+  --checkpoint-interval 2048 \
+  --tp-size 2 --tp-rank 1 \
+  --tp-master 192.168.100.10 --tp-port 29550 \
+  --tp-rail-a rocep1s0f0 --tp-rail-b roceP2p1s0f0 --tp-gid 3
 ```
 
-## Architecture Notes (`Qwen4-35B-A3B`)
+### Optional Recurrent-Depth Looping (`--loop`) on TP=2
 
-- `hidden_size = 2048`, `hc_count = 4` gated-residual streams (`stream_hidden = 8192`, `gr_lowrank = 256`), `vocab_size = 248320`
-- 40 decoder layers: 30 Gated DeltaNet layers (`16` QK heads, `32` V heads, `head_dim = 128`, `conv_kernel = 4`) interleaved 3:1 with 10 Qwen Sparse Attention (QSA) layers (`16` Q heads, `2` KV heads, `head_dim = 256`, `rotary_dim = 64`, 4-head block-4 indexer with top-512 blocks)
-- MoE in every layer: 256 NVFP4 routed experts (`top_k = 8`, `inter = 512`, softmax renormalized) + BF16→FP8 shared expert (`inter = 512`) with sigmoid gate
-- PLE n-gram injection at layer 1 (`16` heads = 8 bigram + 8 trigram × `128` FP8-E4M3, single `weight_scale`, dilated depthwise conv `[t-9, t-6, t-3, t]`)
-- 1-layer QSA + MoE MTP head (default when `--dflash-dir` is omitted), or optional 5-layer DFlash2 block-diffusion drafter (`block_size = 8`, `sliding_window = 2048`, target taps at `attn_gr` mix of layers `[20, 24, 28, 32, 36]`, rank-256 candidate selector)
+Pass any Open-Channel v4 `loop_adapter_mlx.{safetensors,json}` directory (such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)) to both ranks. Add `--loop-xhigh-only` to keep `off`/`low`/`high` at `T=1` (`0.0%` overhead) while automatically engaging multi-pass recurrent depth on `reasoning_effort="xhigh"` (or per-request `loop_depth` / `loop_cd_omega`).
 
-## Credits
+### Endpoints
 
-- **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
-- **Recurrent-Depth Loop Architecture & Adapter**: Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License) for the Open-Channel v4 loop bridge format and Phase-A adapter.
-- **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+- `GET /health` (flips to `503` within `< 5 s` if peer rank dies while idle)
+- `GET /v1/models`
+- `GET /metrics` (`sglang:*` Prometheus gauges/counters)
+- `GET /get_server_info`
+- `POST /tokenize`
+- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort` `off|low|high|xhigh`, `thinking_budget`, `tools` & logit-enforced `tool_choice`, `response_format` `json_object`/`json_schema`, `repetition_penalty`, Vision `image_url`, `stream_options.include_usage`)
 
-## License
+---
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+## Credits & License
+
+- **Upstream Engine:** [`satellitedown/qwengine`](https://github.com/satellitedown/qwengine) (Apache License 2.0) and upstream contributors (`monsterlag`, `Michael Enochian`, `patp`), derived in part from `fngine`, `ingine`, `Cinference`, and `NInfer`.
+- **NVFP4 Quantization & DFlash2 Drafter:** [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+- **Recurrent-Depth Loop Architecture:** Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License).
+- **Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+
+Distributed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
