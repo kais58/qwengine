@@ -80,8 +80,8 @@ def tool_processor(tokenizer, names, prompt_size):
 
 
 class SchemaEngine(chat.QwenEngine):
-    def __init__(self, model, tokenizer, *, config):
-        super().__init__(model, tokenizer, config=config)
+    def __init__(self, model, tokenizer, *, config, gpu_ple=False):
+        super().__init__(model, tokenizer, config=config, gpu_ple=gpu_ple)
         path = Path(tokenizer.name_or_path)
         self.vocab = qwbench_schema.Vocabulary(
             *(

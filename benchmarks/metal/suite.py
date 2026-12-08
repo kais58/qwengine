@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures as futures
+import hashlib
 import json
 import os
 import random
@@ -129,6 +130,8 @@ class Run:
         row.update(end=self.now(), events=times, text="".join(content))
         thought = "".join(reasoning)
         row["reasoning_chars"] = len(thought)
+        if case.startswith("decode/"):
+            row["reasoning_sha256"] = hashlib.sha256(thought.encode()).hexdigest()
         if case.startswith(("budget/", "effort/")) and self.tokenizer is not None:
             row["reasoning_tokens_reencoded"] = len(
                 self.tokenizer.encode(thought, add_special_tokens=False)
@@ -160,6 +163,27 @@ class Run:
         for effort in ("off", "high"):
             for kind, prompt in PROMPTS.items():
                 self.chat(f"single/{kind}/{effort}", msg(prompt), 384, effort=effort)
+
+    def decode(self):
+        self.chat("decode/warmup", msg("List the integers from five to twenty."), 24)
+        for repeat in range(3):
+            for effort in ("off", "high"):
+                for kind in ("code", "prose", "json"):
+                    self.chat(
+                        f"decode/{kind}/{effort}/{repeat}",
+                        msg(PROMPTS[kind]),
+                        384,
+                        effort=effort,
+                    )
+
+    def decode_context(self):
+        for target in (4096, 32010, 127868):
+            messages, keys = self.ledger(target, target + 11)
+            for phase in ("cold", "warm"):
+                self.chat(
+                    f"decode/context/{target}/{phase}", messages, 128, expected=keys
+                )
+                print(target, phase, flush=True)
 
     def reasoning(self):
         from mlx_lm.utils import load_tokenizer
@@ -464,6 +488,8 @@ def main():
         nargs="+",
         choices=(
             "basics",
+            "decode",
+            "decode_context",
             "answer_recovery",
             "reasoning",
             "code_effort",

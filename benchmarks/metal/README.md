@@ -100,3 +100,18 @@ PYTHONPATH="$BENCH_BUILD" .venv/bin/python benchmarks/metal/score_equivalents.py
 ```
 
 The scorer accepts raw or gzip-compressed JSONL. It checks for missing or duplicate requests, independently validates each completed JSON value against Draft 2020-12, and scores the tool name and arguments in the API response. The named and required tool experiments use reasoning off. The JSON semantic tasks run at both off and high effort. After the benchmark, resume the ordinary server with its usual launch flags.
+
+## Measuring single-stream generation
+
+Run the same client on each server revision with the GPU-resident serial profile. Start a fresh worker for each revision. The `decode` group warms the worker, then repeats the code, prose and JSON prompts three times with reasoning off and high. Each request allows 384 generated tokens. The `decode_context` group reads three ledgers and immediately repeats each request against the prefix cache.
+
+```bash
+.venv/bin/python benchmarks/metal/suite.py --url "$BASE/v1" --tokenizer "$CHECKPOINT" \
+  --output before.jsonl decode decode_context
+# Restart with the candidate revision and the same launch flags.
+.venv/bin/python benchmarks/metal/suite.py --url "$BASE/v1" --tokenizer "$CHECKPOINT" \
+  --output after.jsonl decode decode_context
+.venv/bin/python benchmarks/metal/compare_decode.py before.jsonl after.jsonl
+```
+
+The comparison reports median per-request generation speed from first to last nonempty stream event. It checks final text, the SHA-256 of streamed reasoning, completion token counts and finish reasons for every matched request. The long-context rows report first-token latency, cached token counts, decode throughput and retrieval accuracy separately.

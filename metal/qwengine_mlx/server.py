@@ -65,7 +65,7 @@ def main():
         prompt_cache_bytes=args.prompt_cache_mib * 1024**2,
     )
     state = app.ServerState(
-        engine=QwenEngine(model, tokenizer, config=config),
+        engine=QwenEngine(model, tokenizer, config=config, gpu_ple=args.ple == "gpu"),
         tokenizer=tokenizer,
         config=settings.ServerConfig(
             model_id="qwen4",

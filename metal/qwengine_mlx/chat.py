@@ -3,6 +3,7 @@
 import dataclasses
 
 import fastapi
+import mlx.core as mx
 import pydantic
 from mlx_lm.server_v2 import settings
 from mlx_lm.server_v2.api import app
@@ -57,16 +58,37 @@ router.routes.extend(
 
 
 class QwenEngine(Engine):
-    def __init__(self, model, tokenizer, *, config):
+    def __init__(self, model, tokenizer, *, config, gpu_ple=False):
         super().__init__(model, tokenizer, config=config)
         self._budget_tokenizer = tokenizer
+        self._decode_buffers = {}
+        if (
+            gpu_ple
+            and config.decode_concurrency == 1
+            and hasattr(mx, "config")
+            and mx.device_info()["device_name"] == "Apple M4 Max"
+        ):
+            # Respect explicit MLX settings, including environment overrides.
+            defaults = {"MLX_MAX_OPS_PER_BUFFER": 600, "MLX_MAX_MB_PER_BUFFER": 1024}
+            self._decode_buffers = {
+                k: v for k, v in defaults.items() if mx.config.get(k, -1) == -1
+            }
 
     async def start(self):
         await super().start()
         # MLX-LM constructs the decode queue on its worker during warm-up.
-        # Attach at row admission so batching, sampling, cancellation and usage
-        # follow the same paths as unmodified MLX-LM. This hook is instance-local.
         decoding = self._worker._decoding
+        if self._decode_buffers:
+            decode = decoding.decode
+
+            def decode_with_buffers():
+                # The same worker also runs prefill. Apply these settings only
+                # while it submits a decode step, including its MLX evaluation.
+                with mx.config.scoped_update(**self._decode_buffers):
+                    return decode()
+
+            decoding.decode = decode_with_buffers
+        # Attach the thinking budget at row admission so it is per request.
         add = decoding.add
 
         def add_with_budget(generation, *, sampler, logits_processors):
