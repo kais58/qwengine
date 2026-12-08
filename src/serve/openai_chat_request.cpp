@@ -852,6 +852,10 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_stream_options(body, output);
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
+    if (const auto budget = optional_int(body, "thinking_budget")) {
+        if (*budget <= 0) bad_request("thinking_budget must be a positive integer", "thinking_budget");
+        output.generation.thinking_budget = static_cast<std::uint32_t>(*budget);
+    }
     parse_reasoning_effort(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;

@@ -61,6 +61,21 @@ void test_tool_and_sampling_request() {
     const auto parse = [&] { return parse_chat_completion_request(body, {}).generation; };
     const auto lower = [&](const auto& req) { return to_request_options(req, {}, {}); };
     auto req = parse();
+    body["thinking_budget"] = 128;
+    require(lower(parse()).execution.thinking.budget == 128, "explicit HTTP thinking budget");
+    body["reasoning_effort"] = "off";
+    try {
+        const auto off = parse();
+        (void)to_request_options(off, {}, resolve_prompt_semantics(off, {}));
+        require(false, "explicit budget with thinking off accepted");
+    } catch (const ApiException& e) { require(e.error().param == "thinking_budget", "off budget error"); }
+    body.erase("reasoning_effort");
+    body["thinking_budget"] = 0;
+    try {
+        (void)parse();
+        require(false, "zero thinking budget accepted");
+    } catch (const ApiException& e) { require(e.error().param == "thinking_budget", "zero budget error"); }
+    body.erase("thinking_budget");
     require(lower(req).output.require_tool_call && req.tools.size() == 2, "required tool set");
     require(lower(req).execution.sampling.repetition_penalty == 1.25F &&
             lower(req).execution.sampling.seed == 0, "wire sampling overrides");
