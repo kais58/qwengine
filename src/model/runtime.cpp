@@ -263,13 +263,16 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
         }
-        // Room for tokens[T+1] + positions[T] + mrope_pos[3*(T+1)] + vision_chunk_pos[T].
+        // Room for tokens[T+1] + positions[T] + hpair[2] + mrope_pos[3*(T+1)] +
+        // vision_chunk_pos[T] + block_table_delta[max_pages_per_seq].
         const std::size_t in_bytes =
-            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 64);
+            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) +
+                               std::size_t(state_->max_pages_per_seq()) + 64);
         for (int i = 0; i < 2; ++i) {
             input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
             CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
         }
+        CUDA_CHECK(cudaEventCreateWithFlags(&prefill_near_done_, cudaEventDisableTiming));
         prefill_sample_dev_ = DeviceBuffer(
             std::max(sizeof(PrefillSampleScratch), sizeof(PrefillBatchSampleScratch)));
         prefill_sample_dev_.fill(0);
@@ -329,13 +332,37 @@ ModelRuntime::~ModelRuntime() {
                 ev = nullptr;
             }
         }
+        if (prefill_near_done_) {
+            cudaEventDestroy(prefill_near_done_);
+            prefill_near_done_ = nullptr;
+        }
         cudaStreamDestroy(stream_);
     }
     comm_.reset();
 }
 
+void ModelRuntime::sync_stage_slot(int32_t slot) {
+    if (slot < 0 || slot >= 2 || stage_done_[slot] == nullptr) return;
+    CUDA_CHECK(cudaEventSynchronize(stage_done_[slot]));
+}
+
+void ModelRuntime::sync_prefill_near_done() {
+    if (!prefill_near_done_pending_ || prefill_near_done_ == nullptr) return;
+    CUDA_CHECK(cudaEventSynchronize(prefill_near_done_));
+    prefill_near_done_pending_ = false;
+}
+
+void ModelRuntime::drain_async_prefill() {
+    if (!async_tail_pending_) return;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    prefill_near_done_pending_ = false;
+    async_tail_pending_        = false;
+}
+
 void ModelRuntime::reset_sequence() {
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    prefill_near_done_pending_ = false;
+    async_tail_pending_        = false;
     state_->reset(stream_);
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
@@ -621,7 +648,8 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                        int32_t* first_token_out, const VisionChunkInput* vision,
                                        bool cold_start,
                                        const std::function<void(int32_t)>& on_first_token,
-                                       bool sync_after_dflash) {
+                                       bool sync_after_dflash, int32_t block_table_offset,
+                                       bool async_overlap) {
     if (tokens.empty()) return;
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
@@ -633,46 +661,80 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
 
     Workspace& w = ws();
 
-    if (!block_table.empty()) {
-        state_->upload_block_table(active_slot, block_table, 0, stream_);
-    }
+    const bool use_async = async_overlap && !compute_last_logits && (vision == nullptr);
+    const int32_t slot   = use_async ? stage_slot_ : 0;
+    if (use_async) stage_slot_ ^= 1;
+    // Wait until the previous user of `slot` has finished reading input_staging_[slot] / ple_buf_[slot].
+    CUDA_CHECK(cudaEventSynchronize(stage_done_[slot]));
+
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    const io::NgramHistory next_hist = history.advanced(tokens.data(), T, eos);
+    if (history_out != nullptr) *history_out = next_hist;
 
     if (ple_in_vram()) {
         ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
     } else {
         ple_store_->gather_tokens(tokens.data(), T, history,
-                                  static_cast<uint8_t*>(ple_buf_[0].data()));
+                                  static_cast<uint8_t*>(ple_buf_[slot].data()));
     }
 
-    auto* stage = static_cast<int32_t*>(input_staging_[0]->data());
+    auto* stage     = static_cast<int32_t*>(input_staging_[slot]->data());
+    int32_t* pos    = stage + T + 1;
+    int32_t* hpair  = pos + T;
+    int32_t* bt_dst = stage + 6 * T + 8;
+
     std::memcpy(stage, tokens.data(), sizeof(int32_t) * std::size_t(T));
-    stage[T]     = 0;
-    int32_t* pos = stage + T + 1;
+    stage[T] = 0;
     for (int32_t t = 0; t < T; ++t) pos[t] = start_pos + t;
+    hpair[0] = next_hist.prev1;
+    hpair[1] = next_hist.prev2;
+
+    if (!block_table.empty()) {
+        if (block_table_offset < 0 ||
+            block_table_offset + static_cast<int32_t>(block_table.size()) >
+                state_->max_pages_per_seq()) {
+            throw std::out_of_range("prefill_paged_chunk: block_table range exceeds max_pages_per_seq");
+        }
+        std::memcpy(bt_dst, block_table.data(), sizeof(int32_t) * block_table.size());
+        CUDA_CHECK(cudaMemcpyAsync(state_->block_table_slot(active_slot) + block_table_offset,
+                                   bt_dst, sizeof(int32_t) * block_table.size(),
+                                   cudaMemcpyHostToDevice, stream_));
+    }
     CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t) * std::size_t(T + 1),
                                cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
                                cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(active_slot), hpair, sizeof(int32_t) * 2,
+                               cudaMemcpyHostToDevice, stream_));
+
+    const bool do_dflash =
+        dflash_weights_.loaded() && (compute_last_logits || T < options_.prefill_chunk);
 
     StepIo io;
-    io.T             = T;
-    io.tokens        = w.tokens;
-    io.positions     = w.positions;
-    io.pass          = Pass::Prefill;
-    io.last_position = start_pos + T - 1;
-    io.ple_prev1     = history.prev1;
-    io.ple_prev2     = history.prev2;
-    io.active_slot   = active_slot;
-    io.block_table   = state_->block_table_slot(active_slot);
-    io.cold_start    = cold_start;
+    io.T              = T;
+    io.tokens         = w.tokens;
+    io.positions      = w.positions;
+    io.pass           = Pass::Prefill;
+    io.last_position  = start_pos + T - 1;
+    io.ple_prev1      = history.prev1;
+    io.ple_prev2      = history.prev2;
+    io.active_slot    = active_slot;
+    io.block_table    = state_->block_table_slot(active_slot);
+    io.cold_start     = cold_start;
+    io.capture_dflash = do_dflash;
+    io.near_done      = use_async ? prefill_near_done_ : nullptr;
     if (!ple_in_vram()) {
-        io.ple_rows = static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
+        io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
+        if (use_async) io.ple_done = stage_done_[slot];
+    } else if (use_async) {
+        CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
     }
 
     if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
         vision->mrope_w != nullptr) {
         const int32_t ld     = T + 1;
-        int32_t* mrope_stage = pos + T;
+        int32_t* mrope_stage = hpair + 2;
         int32_t* dst_t       = mrope_stage;
         int32_t* dst_h       = mrope_stage + ld;
         int32_t* dst_w       = mrope_stage + 2 * ld;
@@ -715,17 +777,6 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     forward_->embed(io, stream_);
     forward_->all_layers(io, stream_);
 
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    const io::NgramHistory next_hist = history.advanced(tokens.data(), T, eos);
-    if (history_out != nullptr) *history_out = next_hist;
-    const int32_t hpair[2] = {next_hist.prev1, next_hist.prev2};
-    CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(active_slot), hpair, sizeof(hpair),
-                               cudaMemcpyHostToDevice, stream_));
-
-    const bool do_dflash =
-        dflash_weights_.loaded() && (compute_last_logits || T < options_.prefill_chunk);
-
     if (compute_last_logits && first_token_out != nullptr) {
         const float* x_last = w.X + std::size_t(T - 1) * dims::kStreamHidden;
         forward_->final_mixer(weights_.mixer(), x_last, 1, w.mix, stream_);
@@ -759,6 +810,8 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
         CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_));
+        prefill_near_done_pending_ = false;
+        async_tail_pending_        = false;
         if (on_first_token) {
             on_first_token(*first_token_out);
         }
@@ -774,7 +827,14 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
             forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_,
                                                  active_slot);
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (use_async) {
+            prefill_near_done_pending_ = true;
+            async_tail_pending_        = true;
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            prefill_near_done_pending_ = false;
+            async_tail_pending_        = false;
+        }
     }
 }
 
@@ -812,6 +872,7 @@ void ModelRuntime::prefill_packed_batch(
         throw std::invalid_argument("prefill_packed_batch: M_total exceeds prefill_chunk");
     }
 
+    sync_stage_slot(0);
     auto* stage            = static_cast<int32_t*>(input_staging_[0]->data());
     int32_t* tok_stage     = stage;
     int32_t* pos_stage     = tok_stage + M_total;
@@ -926,6 +987,8 @@ void ModelRuntime::prefill_packed_batch(
     CUDA_CHECK(cudaMemcpyAsync(first_tokens_out.data(), d_bs->tokens_out,
                                sizeof(int32_t) * std::size_t(K), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    prefill_near_done_pending_ = false;
+    async_tail_pending_        = false;
     if (on_first_tokens) {
         on_first_tokens(first_tokens_out.subspan(0, std::size_t(K)));
     }

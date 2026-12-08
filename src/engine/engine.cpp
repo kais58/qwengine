@@ -858,10 +858,6 @@ double Engine::Impl::execute_step_plan(
             }
             batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
         }
-        if (!pf.block_table_delta.empty()) {
-            rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
-                                            static_cast<std::int32_t>(pf.block_table_offset), s);
-        }
 
         model::EncodedVisionBatch encoded_vision;
         std::vector<std::int32_t> vision_chunk_pos;
@@ -921,11 +917,13 @@ double Engine::Impl::execute_step_plan(
                 on_first_token(tok);
             };
         }
+        const bool async_overlap = !pf.is_final_chunk && (vci_ptr == nullptr);
         rt_->prefill_paged_chunk(
-            pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos), {}, hist,
-            &batch_runner_->slot_history(pf.active_slot), pf.is_final_chunk, &sc, sc.seed,
-            pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr, cold_start, on_chunk_first,
-            /*sync_after_dflash=*/!pf.is_final_chunk);
+            pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos),
+            pf.block_table_delta, hist, &batch_runner_->slot_history(pf.active_slot),
+            pf.is_final_chunk, &sc, sc.seed, pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr,
+            cold_start, on_chunk_first, /*sync_after_dflash=*/!pf.is_final_chunk,
+            static_cast<std::int32_t>(pf.block_table_offset), async_overlap);
 
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
@@ -937,6 +935,8 @@ double Engine::Impl::execute_step_plan(
                 CUDA_CHECK(cudaStreamSynchronize(s));
             }
             if (first_token_out != nullptr) *first_token_out = sampled_first;
+        } else if (async_overlap) {
+            rt_->sync_prefill_near_done();
         } else if (!plan.post_ops.empty()) {
             CUDA_CHECK(cudaStreamSynchronize(s));
         }
@@ -1494,6 +1494,7 @@ void Engine::Impl::run_batched_rank0() {
 
             if (scheduler.empty()) {
                 flush_pending_extra_ops();
+                rt_->drain_async_prefill();
                 publish_batched_stats(radix_tree, scheduler);
                 std::unique_lock lock(mu);
                 cv.wait(lock, [this] { return stopping || !queue.empty(); });
@@ -1552,6 +1553,7 @@ void Engine::Impl::run_batched_rank0() {
             cache::StepPlan plan = scheduler.next_step();
             drain_completed();
             if (plan.kind == cache::StepPlan::Kind::Idle) {
+                rt_->drain_async_prefill();
                 continue;
             }
 
@@ -1841,6 +1843,8 @@ void Engine::Impl::run_batched_rank0() {
         }
     }
 
+    rt_->drain_async_prefill();
+
     // Signal Rank 1 cleanly on shutdown.
     if (comm != nullptr) {
         try {
@@ -1894,10 +1898,12 @@ void Engine::Impl::run_batched_rank1() {
         try {
             const auto plan = cache::StepPlan::deserialize(frame);
             if (plan.kind == cache::StepPlan::Kind::Shutdown) {
+                rt_->drain_async_prefill();
                 spdlog::info("rank 1 received shutdown plan");
                 break;
             }
             if (plan.kind == cache::StepPlan::Kind::Idle) {
+                rt_->drain_async_prefill();
                 if (!plan.pre_ops.empty()) {
                     execute_checkpoint_ops(plan.pre_ops, nullptr, rt_->stream());
                     CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));

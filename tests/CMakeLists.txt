@@ -66,3 +66,13 @@ if(TARGET qwengine_cache)
   target_link_libraries(test_radix_scheduler PRIVATE qwengine_cache)
   add_test(NAME radix_scheduler COMMAND test_radix_scheduler)
 endif()
+
+add_executable(test_qsa_prefill test_qsa_prefill.cu)
+qwengine_internal_includes(test_qsa_prefill)
+target_link_libraries(test_qsa_prefill PRIVATE
+  qwengine_kernels_qsa
+  qwengine_kernels_gdn
+  qwengine_kernels_ple
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME qsa_prefill COMMAND test_qsa_prefill)

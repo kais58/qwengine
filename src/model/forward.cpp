@@ -659,10 +659,13 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
             const std::uint32_t mlp_slot = tp2_ar_slot(l, /*is_mlp=*/true, io.T);
             const bool pipe_next =
                 can_pipe_tp2_ar_gr(io.T, io.pass, mlp_slot, next_gr, ablate_mlp);
-            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/true, have_attn_norm, next_gr,
-                  have_attn_read);
+            layer(l, io, s, /*loop_pass=*/0, /*capture_dflash=*/io.capture_dflash, have_attn_norm,
+                  next_gr, have_attn_read);
             have_attn_norm = fuse_next && !pipe_next;
             have_attn_read = pipe_next;
+            if (io.near_done != nullptr && l == dims::kLayers - 4) {
+                check(cudaEventRecord(io.near_done, s), "near_done record");
+            }
             if (after_layer) after_layer(l);
         }
         return;

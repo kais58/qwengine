@@ -208,7 +208,15 @@ public:
                              uint64_t seed, int32_t* first_token_out,
                              const VisionChunkInput* vision = nullptr, bool cold_start = false,
                              const std::function<void(int32_t)>& on_first_token = {},
-                             bool sync_after_dflash = true);
+                             bool sync_after_dflash = true, int32_t block_table_offset = 0,
+                             bool async_overlap = false);
+
+    // Wait for pinned staging slot `slot` (0 or 1) to finish H2D/PLE reads on GPU.
+    void sync_stage_slot(int32_t slot);
+    // Wait for the layer-(kLayers-4) overlap event recorded by an async_overlap prefill chunk.
+    void sync_prefill_near_done();
+    // Synchronize the main compute stream if an overlapped prefill chunk is still in flight.
+    void drain_async_prefill();
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
@@ -261,8 +269,11 @@ private:
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     MappedHostBuffer ple_buf_[2];
     std::unique_ptr<PinnedHostBuffer> input_staging_[2];
-    cudaEvent_t stage_done_[2] = {nullptr, nullptr};
-    int32_t stage_slot_        = 0;
+    cudaEvent_t stage_done_[2]       = {nullptr, nullptr};
+    cudaEvent_t prefill_near_done_   = nullptr;
+    bool prefill_near_done_pending_  = false;
+    bool async_tail_pending_         = false;
+    int32_t stage_slot_              = 0;
     DeviceBuffer prefill_sample_dev_;  // SamplingConfig + step_counter + token_out
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
