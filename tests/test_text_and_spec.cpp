@@ -3,6 +3,7 @@
 #include "engine/speculation.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
+#include "serve/http_transport.h"
 #include "text/frontend.h"
 #include "text/image_processor.h"
 
@@ -152,6 +153,34 @@ void test_qwen4_frontend_if_present() {
     std::cout << "  qwen4 frontend + reasoning + tool-call parsing ok\n";
 }
 
+void test_sse_transport_coalescing_and_cancel() {
+    httplib::DataSink sink;
+    std::vector<std::string> frames;
+    sink.write = [&](const char* data, std::size_t len) -> bool {
+        frames.emplace_back(data, len);
+        return true;
+    };
+    sink.is_writable = []() -> bool { return true; };
+
+    std::atomic<bool> cancelled{false};
+    serve::SseTransport transport(sink, cancelled);
+    const std::vector<std::string> terminal = {
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"usage\":{\"total_tokens\":10}}\n\n",
+        "data: [DONE]\n\n",
+    };
+    transport.write(terminal);
+    require(frames.size() == 1U, "terminal SSE events should coalesce into one write frame");
+    require(frames[0] == terminal[0] + terminal[1] + terminal[2],
+            "coalesced SSE frame content mismatch");
+
+    // Concurrent cancellation visibility check (for TSan).
+    std::jthread canceller([&] { cancelled.store(true, std::memory_order_release); });
+    canceller.join();
+    require(transport.poll(), "transport.poll must observe concurrent cancellation");
+    std::cout << "  sse_transport coalescing & cancel ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -159,6 +188,7 @@ int main() {
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_image_input();
+    test_sse_transport_coalescing_and_cancel();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

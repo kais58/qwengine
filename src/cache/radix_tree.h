@@ -56,6 +56,8 @@ struct RadixNode {
     std::uint32_t lock_ref = 0;
     std::uint32_t direct_locks = 0;
     std::uint64_t last_access_seq = 0;
+    std::uint64_t last_hit_epoch = 0;
+    std::uint64_t prefix_signature = 0;
     std::uint32_t hit_count = 0;
     // Distance in tokens from root to the end of this node.
     std::uint32_t depth_tokens = 0;
@@ -175,10 +177,37 @@ public:
     // PageKey consistency. Throws std::logic_error on violation.
     void validate_invariants() const;
 
+    [[nodiscard]] std::uint64_t request_epoch() const noexcept { return request_epoch_; }
+
 private:
+    // Compact 2 KiB 4-row x 1024-col 4-bit Count-Min Sketch (TinyLFU) with periodic halving so
+    // frequently reused prefixes survive one-shot scan floods while stale prefixes decay naturally.
+    class TinyLfuSketch {
+    public:
+        static constexpr std::size_t kRows = 4;
+        static constexpr std::size_t kCols = 1024;
+        static constexpr std::size_t kBytesPerRow = kCols / 2;
+        static constexpr std::uint32_t kDecayThreshold = 2048;
+
+        void increment(std::uint64_t key) noexcept;
+        [[nodiscard]] std::uint8_t estimate(std::uint64_t key) const noexcept;
+        void reset() noexcept;
+
+    private:
+        std::array<std::uint8_t, kRows * kBytesPerRow> table_{};
+        std::uint32_t samples_ = 0;
+    };
+
+    struct ReuseProfile {
+        bool is_hot = false;
+        double freq_weight = 1.0;
+    };
+
     RadixNode* get_node_mut(RadixNodeId node_id, const char* op);
     const RadixNode* get_node_const(RadixNodeId node_id, const char* op) const;
     PageKey make_node_page_key(const RadixNode& node, std::size_t page_idx) const;
+    std::uint64_t compute_node_signature(std::uint64_t parent_sig, const RadixNode& node) const;
+    ReuseProfile reuse_profile(const RadixNode* node) const noexcept;
     void touch_path(RadixNodeId node_id, std::uint64_t seq);
     void adjust_subtree_ckpts(RadixNodeId node_id, std::int32_t delta);
     void attach_checkpoint(RadixNode* node, std::int32_t gdn_ckpt_slot);
@@ -193,6 +222,8 @@ private:
 
     RadixNodeId next_node_id_ = kRootNodeId + 1;
     std::uint64_t access_clock_ = 0;
+    std::uint64_t request_epoch_ = 0;
+    TinyLfuSketch lfu_sketch_{};
     std::unordered_map<RadixNodeId, std::unique_ptr<RadixNode>> nodes_;
 
     std::uint64_t cached_tokens_total_ = 0;

@@ -20,6 +20,11 @@ struct SchedulerConfig {
     int max_running = 32;
     int max_pending = 128;
     int prefill_chunk_size = 1024;
+    // Adaptive chunk cap for multi-chunk long prefills while decoding_ is active (0 = disabled).
+    int mixed_prefill_chunk_size = 0;
+    // Optional tighter mixed chunk cap when decoding_.size() >= high_load_decode_threshold (0 = use mixed_prefill_chunk_size).
+    int high_load_mixed_prefill_chunk_size = 0;
+    int high_load_decode_threshold = 8;
     int checkpoint_interval = 1024;
     int decode_priority_ratio = 2;
     int short_prefill_threshold = 256;
@@ -28,6 +33,10 @@ struct SchedulerConfig {
     int high_batch_spec_width = 4;
     int high_batch_threshold = 2;
     int min_prompt_split_tokens = 512;
+    // Minimum uncached tokens required before splitting at aligned prompt-end (A-64 / A).
+    // Skipping splits on tiny warm tails (< 2 pages) eliminates double-pass TTFT stalls and enables
+    // PrefillBatch packing while preserving multi-turn checkpoints on >= 128-tok continuations.
+    int min_uncached_prompt_split_tokens = 128;
     std::uint32_t max_context = 0;  // 0 = unbounded in unit tests
 };
 
@@ -307,6 +316,7 @@ private:
     void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);
     [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
+    [[nodiscard]] std::uint32_t effective_long_prefill_chunk_size() const noexcept;
     [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
     void erase_from_phase_list(std::uint64_t request_id);
 

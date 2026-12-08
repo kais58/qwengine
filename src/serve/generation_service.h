@@ -107,11 +107,34 @@ public:
         return engine_->sampling_defaults();
     }
 
+    // RAII hint tracking an in-flight HTTP request across JSON parse + validation + prepare() so
+    // the engine burst coalescer sees concurrent arrivals immediately without idle bubbles.
+    class IngressGuard {
+    public:
+        IngressGuard() noexcept = default;
+        explicit IngressGuard(const qwengine::Engine* engine) noexcept;
+        ~IngressGuard();
+        IngressGuard(IngressGuard&& other) noexcept;
+        IngressGuard& operator=(IngressGuard&& other) noexcept;
+        IngressGuard(const IngressGuard&)            = delete;
+        IngressGuard& operator=(const IngressGuard&) = delete;
+
+        void release() noexcept;
+
+    private:
+        const qwengine::Engine* engine_ = nullptr;
+    };
+
+    [[nodiscard]] IngressGuard begin_ingress() const noexcept;
+
     // Admission: up to max_running_requests + max_pending_requests; beyond that 429.
+    // If the caller already holds an IngressGuard covering JSON parse, pass it so prepare()
+    // releases it immediately before Engine::submit() (preventing lone c=1 self-coalescing).
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
                                           GenerationConsumerMode consumer_mode,
                                           qwengine::GenerationObservationOptions observation = {},
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          IngressGuard* ingress = nullptr) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] std::vector<qwengine::TokenId> tokenize_text(std::string_view text) const {
@@ -134,7 +157,8 @@ private:
                                                GenerationConsumerMode consumer_mode,
                                                qwengine::GenerationObservationOptions observation,
                                                std::function<bool()> is_cancelled,
-                                               DeadlinePolicy deadline_policy) const;
+                                               DeadlinePolicy deadline_policy,
+                                               IngressGuard* ingress = nullptr) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 

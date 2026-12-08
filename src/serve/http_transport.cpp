@@ -66,7 +66,18 @@ void SseTransport::write(std::string_view item, Clock::time_point now) {
 }
 
 void SseTransport::write(const std::vector<std::string>& items, Clock::time_point now) {
-    for (const std::string& item : items) { write(item, now); }
+    if (items.empty()) { return; }
+    if (items.size() == 1U) {
+        write(items.front(), now);
+        return;
+    }
+    std::size_t total = 0;
+    for (const std::string& item : items) { total += item.size(); }
+    if (total == 0) { return; }
+    std::string combined;
+    combined.reserve(total);
+    for (const std::string& item : items) { combined.append(item); }
+    write(combined, now);
 }
 
 bool SseTransport::poll(Clock::time_point now) {
@@ -87,6 +98,7 @@ void configure_http_server_socket(socket_t socket) noexcept {
     // cpp-httplib defaults to SO_REUSEPORT instead of SO_REUSEADDR on Linux, which can fail with
     // EADDRINUSE when restarting over TIME-WAIT sockets from a non-SO_REUSEPORT listener.
     set_socket_option(socket, SOL_SOCKET, SO_REUSEADDR, enabled);
+    set_socket_option(socket, IPPROTO_TCP, TCP_NODELAY, enabled);
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, kKeepAliveIdleSeconds);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL, kKeepAliveIntervalSeconds);

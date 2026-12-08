@@ -43,6 +43,10 @@ std::string request_summary(const OpenAIChatRequest& request, int prompt_tokens)
 } // namespace
 
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
+    // Track ingress from JSON parse through engine submit so the burst coalescer sees concurrent
+    // arrivals immediately without sleeping on idle quiet gaps.
+    auto ingress = service_ != nullptr ? service_->begin_ingress()
+                                       : GenerationService::IngressGuard{};
     OpenAIChatRequest request;
     try {
         RequestLimits limits;
@@ -65,7 +69,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepared = service_->prepare(request.generation,
                                      request.stream ? GenerationConsumerMode::Streaming
                                                     : GenerationConsumerMode::Aggregate,
-                                     observation, [&req] { return client_disconnected(req); });
+                                     observation, [&req] { return client_disconnected(req); },
+                                     &ingress);
     } catch (const ApiException& exception) {
         logger_->info("request {} rejected: {} ({})", req_id, exception.error().message,
                       exception.error().status);
@@ -76,6 +81,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         write_openai_error(res, internal_error(exception.what()));
         return;
     }
+    ingress.release();
 
     const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
     auto lifecycle = std::make_shared<RequestLifecycle>(
