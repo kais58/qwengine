@@ -29,12 +29,21 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             engine = QwenEngine(
                 None, None, config=SimpleNamespace(decode_concurrency=1), gpu_ple=True
             )
-            decoding = SimpleNamespace(decode=limits, add=lambda *args, **kwargs: None)
+            row = SimpleNamespace(
+                request=SimpleNamespace(tokens=range(32_768)), num_generated=0
+            )
+            decoding = SimpleNamespace(
+                decode=limits, add=lambda *args, **kwargs: None, _generations={0: row}
+            )
             engine._worker = SimpleNamespace(_decoding=decoding)
             await engine.start()
             self.assertEqual(limits(), (73, 50))
             self.assertEqual(decoding.decode(), (73, 1024))
             self.assertEqual(limits(), (73, 50))
+            row.num_generated = 1
+            self.assertEqual(decoding.decode(), (73, 50))
+            decoding._generations.clear()
+            self.assertEqual(decoding.decode(), (73, 50))
 
     @unittest.skipUnless(hasattr(mx, "config"), "requires scoped MLX configuration")
     def test_warmed_device_defaults_and_explicit_environment(self):

@@ -86,6 +86,11 @@ class QwenEngine(Engine):
             decode = decoding.decode
 
             def decode_with_buffers():
+                # There is at most one row. Larger buffers helped through 32K
+                # tokens, but gave inconsistent throughput near the 128K limit.
+                row = next(iter(decoding._generations.values()), None)
+                if row is None or len(row.request.tokens) + row.num_generated > 32_768:
+                    return decode()
                 # The same worker also runs prefill. Apply these settings only
                 # while it submits a decode step, including its MLX evaluation.
                 with mx.config.scoped_update(**self._decode_buffers):
