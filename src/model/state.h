@@ -80,7 +80,8 @@ public:
     void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot, cudaStream_t stream);
     void save_dflash_tip(int32_t active_slot, int32_t tip_slot, cudaStream_t stream);
     void restore_dflash_tip(int32_t tip_slot, int32_t active_slot, cudaStream_t stream);
-    void clear_active_slot(int32_t active_slot, cudaStream_t stream);
+    void clear_active_slot(int32_t active_slot, cudaStream_t stream, bool skip_gdn = false,
+                           bool skip_dflash = false, bool skip_ple = false);
     void upload_block_table(int32_t active_slot, std::span<const int32_t> pages,
                             int32_t start_logical_page, cudaStream_t stream);
 

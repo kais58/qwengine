@@ -15,6 +15,7 @@
 #include "model/step_kernels.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace qwengine::model {
@@ -37,6 +38,33 @@ std::uint32_t tp2_ar_slot(int32_t layer_idx, bool is_mlp, int32_t T) {
     if (layer_idx < 0) return is_mlp ? 83u : 82u;
     const std::uint32_t id = static_cast<std::uint32_t>(2 * layer_idx + (is_mlp ? 1 : 0));
     return (T <= 256) ? id : (128u + (id & 1u));
+}
+
+int32_t moe_decode_max_m() noexcept {
+    static const int32_t cap = [] {
+        const char* env = std::getenv("QWENGINE_MOE_DECODE_MAX_M");
+        if (env == nullptr || env[0] == '\0') return k::kMoeDecodeMaxTokens;
+        return std::clamp<int32_t>(std::atoi(env), 0, k::kMoeDecodeMaxTokens);
+    }();
+    return cap;
+}
+
+int32_t aux_stream_max_tokens() noexcept {
+    static const int32_t cap = [] {
+        int32_t a8_min = 256;
+        if (const char* a8_env = std::getenv("QWENGINE_FP8_A8_MIN_TOKENS");
+            a8_env != nullptr && a8_env[0] != '\0') {
+            const int32_t parsed = std::atoi(a8_env);
+            if (parsed >= 0) a8_min = parsed;
+        }
+        int32_t want = 128;
+        if (const char* env = std::getenv("QWENGINE_AUX_MAX_TOKENS");
+            env != nullptr && env[0] != '\0') {
+            want = std::atoi(env);
+        }
+        return std::clamp<int32_t>(want, 0, std::max<int32_t>(0, a8_min - 1));
+    }();
+    return cap;
 }
 
 }  // namespace
@@ -87,8 +115,8 @@ void Forward::join_background(cudaStream_t s) {
 }
 
 cudaStream_t Forward::fork_aux(Pass pass, int32_t T, cudaStream_t s) {
-    // Only overlap aux_stream when T <= 16 (GEMV / A16 paths never touch ws.linear_ws).
-    if (!aux_fork_ || pass == Pass::Prefill || T > 16) return nullptr;
+    // Overlap aux_stream whenever FP8 stays on A16 (T < a8_min_tokens, never touches ws.linear_ws).
+    if (!aux_fork_ || pass == Pass::Prefill || T > aux_stream_max_tokens()) return nullptr;
     check(cudaEventRecord(aux_fork_, s), "aux fork");
     check(cudaStreamWaitEvent(ctx_.aux_stream, aux_fork_, 0), "aux fork wait");
     return ctx_.aux_stream;
@@ -210,14 +238,16 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
     if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
     switch (io.pass) {
-    case Pass::Prefill:
-        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass, io.active_slot),
-                            st.gdn_conv(gi, loop_pass, io.active_slot), ws.conv_out, T, s, tp);
+    case Pass::Prefill: {
+        __nv_bfloat16* conv_dst = st.gdn_conv(gi, loop_pass, io.active_slot);
+        float* rec_dst          = st.gdn_recurrent(gi, loop_pass, io.active_slot);
+        k::gdn_conv_prefill(ws.qkvz, w.conv.data, io.cold_start ? nullptr : conv_dst, conv_dst,
+                            ws.conv_out, T, s, tp);
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s, tp);
-        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass, io.active_slot),
-                       st.gdn_recurrent(gi, loop_pass, io.active_slot), ws.core, T, ws.gdn_ws,
-                       ws.gdn_ws_bytes, s, tp);
+        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, io.cold_start ? nullptr : rec_dst, rec_dst,
+                       ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s, tp);
         break;
+    }
     case Pass::Decode:
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            ws.conv_out, s);
@@ -361,17 +391,20 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         target_X = ws.X_mtp;
     }
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
-    const bool use_prefill_moe = (io.pass == Pass::Prefill) || (T > k::kMoeDecodeMaxTokens);
+    const bool use_prefill_moe = (io.pass == Pass::Prefill) || (T > moe_decode_max_m());
     if (tp == 1) {
         if (use_prefill_moe) {
-            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+            const cudaStream_t aux =
+                (proj_in_hook_ && io.pass == Pass::Prefill && !mtp) ? nullptr : fork_aux(io.pass, T, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
             if (proj_in_hook_ && io.pass == Pass::Prefill && !mtp) {
                 check(cudaStreamSynchronize(s), "proj_in_hook shared");
                 proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
             }
             dense(ws.shared_h, T, w.shared_down,
                   k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
-                  s);
+                  shared);
             k::MoeNextGrNorm next{};
             const k::MoeNextGrNorm* next_ptr = nullptr;
             if (io.pass == Pass::Prefill && next_attn_gr != nullptr && !ablate_mlp) {
@@ -381,8 +414,16 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                 next.inj_out = ws.inj;
                 next_ptr     = &next;
             }
-            k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj,
-                           target_X, ws.moe_prefill, s, next_ptr);
+            if (aux) {
+                k::moe_prefill_routed(ws.mix, ws.router, dims::kRouterStride, T, exp,
+                                      ws.moe_prefill, s);
+                join_aux(s);
+                k::moe_prefill_combine(T, ws.y_shared, ws.inj, target_X, ws.moe_prefill, s,
+                                       next_ptr);
+            } else {
+                k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj,
+                               target_X, ws.moe_prefill, s, next_ptr);
+            }
         } else {
             const cudaStream_t aux    = fork_aux(io.pass, T, s);
             const cudaStream_t shared = aux ? aux : s;
@@ -402,12 +443,23 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
         if (use_prefill_moe) {
-            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+            const cudaStream_t aux    = fork_aux(io.pass, T, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
             dense(ws.shared_h, T, w.shared_down,
                   k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
-                  s);
-            k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, nullptr,
-                           nullptr, ws.moe_prefill, s, /*next_gr=*/nullptr, /*y_partial_out=*/tx_ptr);
+                  shared);
+            if (aux) {
+                k::moe_prefill_routed(ws.mix, ws.router, dims::kRouterStride, T, exp,
+                                      ws.moe_prefill, s);
+                join_aux(s);
+                k::moe_prefill_combine(T, ws.y_shared, nullptr, nullptr, ws.moe_prefill, s,
+                                       /*next_gr=*/nullptr, /*y_partial_out=*/tx_ptr);
+            } else {
+                k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, nullptr,
+                               nullptr, ws.moe_prefill, s, /*next_gr=*/nullptr,
+                               /*y_partial_out=*/tx_ptr);
+            }
         } else {
             const cudaStream_t aux    = fork_aux(io.pass, T, s);
             const cudaStream_t shared = aux ? aux : s;
@@ -766,18 +818,31 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
 
     k::embed_gather(ctx_.weights->embedding().device, pio.tokens, M, ws.X, nullptr, s);
 
-    const int32_t qkv_stride  = dims::kQsaQkvRows / tp;
-    const int32_t attn_stride = dims::kQsaAttnOut / tp;
-    const int32_t k_stride    = (dims::kQsaKvHeads / tp) * dims::kQsaHeadDim;
     const int32_t qidx_stride = dims::kIndexerHeads * dims::kIndexerHeadDim;
     const int32_t qkvz_ld     = k::gdn_dims::qkvz_ld(tp);
     const int32_t conv_c      = k::gdn_dims::conv_channels(tp);
-    const int32_t v_heads     = k::gdn_dims::value_heads(tp);
-    const int32_t v_dim       = k::gdn_dims::value_dim(tp);
 
     const bool do_capture_dflash =
         pio.capture_dflash && ctx_.dflash && ctx_.dflash->loaded() && (M <= ws.dflash_max_ctx_rows);
     const bool fuse_mlp_norm = (tp == 2) && (M > k::kGrNormDownMaxTokens);
+
+    k::PlePackedSeqTable ple_tbl{};
+    k::QsaPackedSeqTable qsa_tbl{};
+    k::GdnPackedSeqTable gdn_tbl{};
+    ple_tbl.num_seqs = pio.num_seqs;
+    qsa_tbl.num_seqs = pio.num_seqs;
+    gdn_tbl.num_seqs = pio.num_seqs;
+    bool all_qsa_dense = true;
+    for (int32_t si = 0; si < pio.num_seqs; ++si) {
+        const auto& seq = pio.seqs[si];
+        ple_tbl.seqs[si] = k::PlePackedSeqDesc{seq.offset, seq.length, seq.active_slot,
+                                               seq.ple_prev1, seq.ple_prev2, seq.cold_start ? 1 : 0};
+        qsa_tbl.seqs[si] = k::QsaPackedSeqDesc{seq.offset, seq.length, seq.start_pos,
+                                               seq.active_slot, seq.block_table};
+        gdn_tbl.seqs[si] = k::GdnPackedSeqDesc{seq.offset, seq.length, seq.active_slot,
+                                               seq.cold_start ? 1 : 0};
+        if (seq.start_pos + seq.length > 2051) all_qsa_dense = false;
+    }
 
     StepIo moe_io;
     moe_io.T    = M;
@@ -789,12 +854,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
         if (l == dims::kPleLayer) {
             const PleWeights& pw = ctx_.weights->ple();
             if (ctx_.ple_device_table.data != nullptr) {
-                for (int32_t si = 0; si < pio.num_seqs; ++si) {
-                    const auto& seq = pio.seqs[si];
-                    k::ple_gather_dequant(ctx_.ple_device_table, pio.tokens + seq.offset,
-                                          seq.length, nullptr, seq.ple_prev1, seq.ple_prev2,
-                                          ws.E + std::size_t(seq.offset) * dims::kHidden, s);
-                }
+                k::ple_gather_dequant_packed(ctx_.ple_device_table, pio.tokens, ple_tbl, ws.E, s);
             } else {
                 const uint8_t* rows = pio.ple_rows ? pio.ple_rows : ctx_.ple_rows;
                 k::ple_dequant(rows, M, ctx_.ple_weight_scale, ws.E, s);
@@ -803,14 +863,8 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             dense(ws.E, M, pw.value, k::linear_store_bf16(ws.V), s);
             const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data,
                                       pw.conv.data};
-            for (int32_t si = 0; si < pio.num_seqs; ++si) {
-                const auto& seq       = pio.seqs[si];
-                const std::size_t off = std::size_t(seq.offset);
-                k::ple_mix(ws.X + off * dims::kStreamHidden, ws.K + off * dims::kStreamHidden,
-                           ws.V + off * dims::kHidden, mw, st.ple_conv_state(seq.active_slot),
-                           ws.c_record + off * dims::kStreamHidden, seq.length,
-                           /*commit_state=*/true, ws.ple_ws, ws.ple_ws_bytes, s);
-            }
+            k::ple_mix_packed(ws.X, ws.K, ws.V, mw, st.ple_conv_state_pool(), ws.c_record, ple_tbl,
+                              ws.ple_ws, ws.ple_ws_bytes, s);
         }
 
         gr_read(L.attn_gr, ws.X, M, s, /*skip_norm=*/have_attn_norm);
@@ -828,28 +882,29 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             const QsaLayerState& qs = st.qsa(cache);
             dense(ws.mix, M, qw.qkv, k::linear_store_bf16(ws.qkv), s);
             dense(ws.mix, M, qw.idx_qk, k::linear_store_bf16(ws.idx), s);
-            for (int32_t si = 0; si < pio.num_seqs; ++si) {
-                const auto& seq         = pio.seqs[si];
-                const std::size_t off   = std::size_t(seq.offset);
-                const int32_t Tk        = seq.length;
-                const int32_t* pos_k    = pio.positions + off;
-                __nv_bfloat16* ring_k   = st.indexer_ring_slot(cache, seq.active_slot);
-                const int32_t max_blk_k = std::max<int32_t>(1, (seq.start_pos + Tk) / 4);
-                k::qsa_qk_norm_rope_kv_append(qs.kv, ws.qkv + off * qkv_stride, qw.q_norm.data,
-                                              qw.k_norm.data, pos_k, Tk, ws.q + off * attn_stride,
-                                              ws.k + off * k_stride, s, seq.block_table);
-                k::indexer_prepare(ws.idx + off * dims::kIndexerRows, pos_k, Tk,
-                                   qw.idx_q_norm.data, qw.idx_k_norm.data, ring_k, qs.block_keys,
-                                   ws.q_idx + off * qidx_stride, s, seq.block_table);
-                k::indexer_score_topk(ws.q_idx + off * qidx_stride, qs.block_keys, pos_k, Tk,
-                                      max_blk_k, ws.score_ws, ws.score_ws_bytes,
-                                      ws.selected + off * dims::kIndexerTopBlocks, ws.counts + off,
-                                      s, seq.block_table);
-                k::qsa_attention(qs.kv, ws.q + off * attn_stride, ws.qkv + off * qkv_stride, pos_k,
-                                 ws.selected + off * dims::kIndexerTopBlocks, ws.counts + off, Tk,
-                                 ws.attn_ws, ws.attn_ws_bytes, ws.attn + off * attn_stride, s,
-                                 seq.block_table);
+            k::qsa_qk_norm_rope_kv_append_packed(qs.kv, ws.qkv, qw.q_norm.data, qw.k_norm.data,
+                                                 pio.positions, qsa_tbl, ws.q, ws.k, s);
+            k::indexer_prepare_packed(ws.idx, pio.positions, qsa_tbl, qw.idx_q_norm.data,
+                                      qw.idx_k_norm.data, st.indexer_rings(cache), qs.block_keys,
+                                      ws.q_idx, s);
+            if (!all_qsa_dense) {
+                for (int32_t si = 0; si < pio.num_seqs; ++si) {
+                    const auto& seq = pio.seqs[si];
+                    if (seq.start_pos + seq.length <= 2051) continue;
+                    const std::size_t off   = std::size_t(seq.offset);
+                    const int32_t Tk        = seq.length;
+                    const int32_t max_blk_k = std::max<int32_t>(1, (seq.start_pos + Tk) / 4);
+                    k::indexer_score_topk(ws.q_idx + off * qidx_stride, qs.block_keys,
+                                          pio.positions + off, Tk, max_blk_k, ws.score_ws,
+                                          ws.score_ws_bytes,
+                                          ws.selected + off * dims::kIndexerTopBlocks,
+                                          ws.counts + off, s, seq.block_table);
+                }
             }
+            k::qsa_attention_packed(qs.kv, ws.q, ws.qkv, pio.positions,
+                                    all_qsa_dense ? nullptr : ws.selected,
+                                    all_qsa_dense ? nullptr : ws.counts, qsa_tbl, ws.attn_ws,
+                                    ws.attn_ws_bytes, ws.attn, s);
             if (tp == 1) {
                 dense(ws.attn, M, qw.o, k::linear_gr_write(ws.X, ws.inj), s);
             } else {
@@ -872,19 +927,10 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             dense(ws.mix, M, gw.qkvz, k::linear_store_bf16(ws.qkvz), s);
             dense(ws.mix, M, gw.ab, k::linear_store_f32(ws.ab), s);
             k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, M, s, tp);
-            for (int32_t si = 0; si < pio.num_seqs; ++si) {
-                const auto& seq       = pio.seqs[si];
-                const std::size_t off = std::size_t(seq.offset);
-                const int32_t Tk      = seq.length;
-                k::gdn_conv_prefill(ws.qkvz + off * qkvz_ld, gw.conv.data,
-                                    st.gdn_conv(gi, 0, seq.active_slot),
-                                    st.gdn_conv(gi, 0, seq.active_slot),
-                                    ws.conv_out + off * conv_c, Tk, s, tp);
-                k::gdn_prefill(ws.conv_out + off * conv_c, ws.g + off * v_heads,
-                               ws.beta + off * v_heads, st.gdn_recurrent(gi, 0, seq.active_slot),
-                               st.gdn_recurrent(gi, 0, seq.active_slot), ws.core + off * v_dim, Tk,
-                               ws.gdn_ws, ws.gdn_ws_bytes, s, tp);
-            }
+            k::gdn_conv_prefill_packed(ws.qkvz, gw.conv.data, st.gdn_pool(0), gi, gdn_tbl,
+                                       ws.conv_out, s);
+            k::gdn_prefill_packed(ws.conv_out, ws.g, ws.beta, st.gdn_pool(0), gi, gdn_tbl, ws.core,
+                                  ws.gdn_ws, ws.gdn_ws_bytes, s);
             k::gdn_out_norm(ws.core, ws.qkvz + conv_c, qkvz_ld, gw.norm.data, ws.normed, M, s, tp);
             if (tp == 1) {
                 dense(ws.normed, M, gw.out, k::linear_gr_write(ws.X, ws.inj), s);
@@ -930,19 +976,22 @@ void Forward::packed_dflash_context_materialize(const PackedPrefillIo& pio, cuda
     const DFlashConfig& cfg = df.config();
     const int32_t M         = pio.M_total;
 
+    k::DflashPackedSeqTable df_tbl{};
+    df_tbl.num_seqs = pio.num_seqs;
+    for (int32_t si = 0; si < pio.num_seqs; ++si) {
+        const auto& seq = pio.seqs[si];
+        df_tbl.seqs[si] =
+            k::DflashPackedSeqDesc{seq.offset, seq.length, seq.start_pos, seq.active_slot};
+    }
+
     dense(ws.dflash_feat, M, df.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
     k::dflash_rmsnorm_bf16(ws.dflash_ctx, df.hidden_norm(), M, cfg.rms_norm_eps, ws.dflash_ctx, s);
     for (int32_t l = 0; l < k::kDflashLayers; ++l) {
         const auto& L = df.layer(l);
         dense(ws.dflash_ctx, M, L.kv_proj, k::linear_store_bf16(ws.dflash_ctx_kv), s);
-        for (int32_t si = 0; si < pio.num_seqs; ++si) {
-            const auto& seq = pio.seqs[si];
-            k::dflash_context_kv_write(
-                ws.dflash_ctx_kv + std::size_t(seq.offset) * 2 * k::kDflashKvDim, L.k_norm,
-                nullptr, nullptr, seq.length, seq.start_pos, k::kDflashRingCapacity,
-                cfg.rms_norm_eps, st.dflash_k_ring(l, seq.active_slot),
-                st.dflash_v_ring(l, seq.active_slot), s);
-        }
+        k::dflash_context_kv_write_packed(ws.dflash_ctx_kv, L.k_norm, df_tbl,
+                                          k::kDflashRingCapacity, cfg.rms_norm_eps,
+                                          st.dflash_k_ring_pool(l), st.dflash_v_ring_pool(l), s);
     }
 }
 
@@ -1227,7 +1276,7 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
                                    const int32_t* add_count_dev, const uint32_t* seq_dev,
                                    const k::SamplingConfig* configs_dev, int32_t* drafts_out,
                                    k::DraftDistribution* dists_out, bool use_draft_head,
-                                   cudaStream_t s) {
+                                   cudaStream_t s, int32_t draft_slots) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("batched_dflash_draft: DFlash2 is not loaded");
     }
@@ -1237,9 +1286,9 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     const DFlashWeights& df  = *ctx_.dflash;
     const DFlashConfig& cfg  = df.config();
     constexpr int32_t kBlk   = k::kDflashBlockSize;
-    constexpr int32_t kSlots = k::kDflashDraftSlots;
+    const int32_t slots      = std::clamp<int32_t>(draft_slots, 1, k::kDflashDraftSlots);
     const int32_t M_blk      = B * kBlk;
-    const int32_t M_slots    = B * kSlots;
+    const int32_t M_slots    = B * slots;
 
     k::dflash_embed_block_batched(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
                                   df.layer(0).input_layernorm, B, kBlk, cfg.rms_norm_eps,
@@ -1278,7 +1327,8 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
         k::dflash_conv_finish_add_rmsnorm_batched(ws.dflash_sub_out, ws.dflash_conv_proj,
                                                   L.mlp_conv.base_kernel, ws.dflash_x, next_norm, B,
                                                   kBlk, last_layer ? 1 : 0, cfg.rms_norm_eps,
-                                                  ws.dflash_n, s);
+                                                  ws.dflash_n, s,
+                                                  last_layer ? (1 + slots) : -1);
     }
 
     const bool use_short = (ctx_.tp_size > 1) ||
@@ -1289,21 +1339,32 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
     const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
     const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
 
+    // draft_head & lm_head are kFp8AutoNeverA8 (A16 only, never touch cublas/ws.linear_ws), so
+    // selector.hidden_projection can safely overlap on aux_stream at any M_slots!
+    const cudaStream_t aux = fork_aux(Pass::Decode, std::min<int32_t>(M_slots, 128), s);
+    if (aux) {
+        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), aux);
+    }
     if (use_short) {
         draft_head(ws.dflash_n, M_slots, ws.logits, s);
     } else {
         lm_head(ws.dflash_n, M_slots, ws.logits, s);
     }
-    dense(ws.dflash_n, M_slots, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
-          s);
+    if (!aux) {
+        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), s);
+    }
     k::dflash_topk16(ws.logits, M_slots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
                      ws.dflash_topk_ids, s);
+    if (aux) join_aux(s);
     k::dflash_select_candidates_batched(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                         df.selector().predecessor_codebook,
                                         df.selector().successor_codebook, anchor_dev,
-                                        ws.dflash_frontier, seq_dev, configs_dev, B, kSlots,
+                                        ws.dflash_frontier, seq_dev, configs_dev, B, slots,
                                         drafts_out, dists_out, s, /*slot_base=*/0,
-                                        /*per_seq_config=*/true);
+                                        /*per_seq_config=*/true,
+                                        /*out_stride=*/k::kDflashDraftSlots);
 }
 
 }  // namespace qwengine::model

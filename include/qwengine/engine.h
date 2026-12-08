@@ -105,6 +105,10 @@ public:
 
     void reset_memory_peaks() noexcept;
 
+    // Optional burst-coalescing hints from front-end HTTP workers during prompt preparation.
+    void note_prepare_begin() const noexcept;
+    void note_prepare_end() const noexcept;
+
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;

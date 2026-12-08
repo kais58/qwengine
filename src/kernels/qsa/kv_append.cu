@@ -317,6 +317,105 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     }
 }
 
+template <int KvHeads>
+__global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_packed_kernel(
+    const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
+    const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
+    QsaPackedSeqTable table, __nv_bfloat162* __restrict__ q_out,
+    std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
+    __half* __restrict__ scale_k, __half* __restrict__ scale_v) {
+    using Geometry                    = qsa::TpGeometry<KvHeads>;
+    constexpr int kFusedUnitsPerToken = Geometry::kHeads + 2 * Geometry::kKvHeads;
+    __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
+    pdl_trigger();
+    const int seq = static_cast<int>(blockIdx.y);
+    if (seq >= table.num_seqs) return;
+    const QsaPackedSeqDesc desc = table.seqs[seq];
+    const int lane              = static_cast<int>(threadIdx.x);
+    const int unit              = static_cast<int>(blockIdx.x);
+    const int local_tok         = unit / kFusedUnitsPerToken;
+    if (local_tok >= desc.length) return;
+    const int sub               = unit - local_tok * kFusedUnitsPerToken;
+    const int global_tok        = desc.offset + local_tok;
+    const std::int32_t* bt      = desc.block_table;
+
+    if (sub >= Geometry::kHeads + Geometry::kKvHeads) {
+        const int kv_head  = sub - (Geometry::kHeads + Geometry::kKvHeads);
+        const int position = pdl_load_settled(&positions[global_tok]);
+        if (position < 0) return;
+        const int page   = paged_kv_physical_page(position, bt);
+        const int offset = position & kPagedKVPageMask;
+        pdl_wait();
+        const __nv_bfloat16* v_row = pdl_coherent(qkv) +
+                                     static_cast<std::int64_t>(global_tok) * Geometry::kQkvLd +
+                                     Geometry::kValueCol + kv_head * qsa::kHeadDim;
+        append_fp8_row<Geometry>(v_row, cache_v, scale_v, kv_head, page, offset, lane);
+        return;
+    }
+
+    const bool query   = sub < Geometry::kHeads;
+    const auto* weight = reinterpret_cast<const float2*>(query ? q_weight : k_weight);
+    float2 weights[4];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) weights[step] = weight[lane + step * kWarpSize];
+    const std::int32_t position = pdl_load_settled(&positions[global_tok]);
+    if (position < 0) return;
+    const int frequency = 2 * (lane & (kFusedRotaryPairs - 1));
+    float s0, c0, s1, c1;
+    qsa_rope_sincos(position, frequency, &s0, &c0);
+    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    pdl_wait();
+    const std::int64_t in_offset =
+        static_cast<std::int64_t>(global_tok) * Geometry::kQkvLd +
+        (query ? sub * 2 * qsa::kHeadDim
+               : Geometry::kKeyCol + (sub - Geometry::kHeads) * qsa::kHeadDim);
+    const auto* x = reinterpret_cast<const __nv_bfloat162*>(pdl_coherent(qkv) + in_offset);
+    float2 values[4];
+    float sum = 0.0f;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int pair = lane + step * kWarpSize;
+        values[step]   = __bfloat1622float2(x[pair]);
+        sum = __fadd_rn(sum, __fmaf_rn(values[step].x, values[step].x,
+                                       __fmul_rn(values[step].y, values[step].y)));
+    }
+    sum             = warp_sum(sum);
+    const float inv = rsqrtf(sum / static_cast<float>(qsa::kHeadDim) + qsa::kEps);
+
+    __nv_bfloat162 out[4];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        out[step] = __floats2bfloat162_rn(values[step].x * inv * weights[step].x,
+                                          values[step].y * inv * weights[step].y);
+    }
+    const float2 own     = __bfloat1622float2(out[0]);
+    const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kFusedRotaryPairs),
+                                       __shfl_xor_sync(kFullWarpMask, own.y, kFusedRotaryPairs));
+    const bool first_half = lane < kFusedRotaryPairs;
+    const float2 rotated_x =
+        rope_rotate_pair(first_half ? own.x : partner.x, first_half ? partner.x : own.x, c0, s0);
+    const float2 rotated_y =
+        rope_rotate_pair(first_half ? own.y : partner.y, first_half ? partner.y : own.y, c1, s1);
+    out[0] = first_half ? __floats2bfloat162_rn(rotated_x.x, rotated_y.x)
+                        : __floats2bfloat162_rn(rotated_x.y, rotated_y.y);
+
+    if (query) {
+        __nv_bfloat162* dst =
+            q_out + (static_cast<std::int64_t>(global_tok) * Geometry::kHeads + sub) *
+                        kFusedHeadPairs;
+#pragma unroll
+        for (int step = 0; step < 4; ++step) dst[lane + step * kWarpSize] = out[step];
+    } else {
+        const int kv_head = sub - Geometry::kHeads;
+#pragma unroll
+        for (int step = 0; step < 4; ++step) s_k[lane + step * kWarpSize] = out[step];
+        __syncwarp();
+        append_fp8_row<Geometry>(reinterpret_cast<const __nv_bfloat16*>(s_k), cache_k, scale_k,
+                                 kv_head, paged_kv_physical_page(position, bt),
+                                 position & kPagedKVPageMask, lane);
+    }
+}
+
 std::size_t pages_for(std::int32_t capacity_tokens) {
     if (capacity_tokens < 0) throw std::invalid_argument("qsa kv: negative capacity");
     return static_cast<std::size_t>((capacity_tokens + kQsaKvPageTokens - 1) / kQsaKvPageTokens);
@@ -368,6 +467,24 @@ void launch_fused_append_k8v8(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                           dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32), 0,
                           stream, qkv, q_norm, k_norm, positions, block_tables, max_pages_per_seq,
                           tokens_per_seq, mrope_pos, mrope_ld, rope_delta_dev,
+                          reinterpret_cast<__nv_bfloat162*>(q_out),
+                          static_cast<std::uint8_t*>(cache.k),
+                          static_cast<std::uint8_t*>(cache.v),
+                          static_cast<__half*>(cache.k_scale),
+                          static_cast<__half*>(cache.v_scale)));
+}
+
+template <int KvHeads>
+void launch_fused_append_k8v8_packed(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                     const float* q_norm, const float* k_norm,
+                                     const int32_t* positions, const QsaPackedSeqTable& table,
+                                     int32_t max_tk, __nv_bfloat16* q_out, cudaStream_t stream) {
+    using Geometry                    = qsa::TpGeometry<KvHeads>;
+    constexpr int kFusedUnitsPerToken = Geometry::kHeads + 2 * Geometry::kKvHeads;
+    const dim3 grid(static_cast<unsigned>(max_tk * kFusedUnitsPerToken),
+                    static_cast<unsigned>(table.num_seqs));
+    CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_packed_kernel<KvHeads>, grid, dim3(32), 0,
+                          stream, qkv, q_norm, k_norm, positions, table,
                           reinterpret_cast<__nv_bfloat162*>(q_out),
                           static_cast<std::uint8_t*>(cache.k),
                           static_cast<std::uint8_t*>(cache.v),
@@ -537,6 +654,45 @@ void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bflo
     }
     qsa_kv_append_batched(cache, k_scratch, qkv + value_col, qkv_ld, positions, block_tables,
                           max_pages_per_seq, B, T_per_seq, stream);
+}
+
+void qsa_qk_norm_rope_kv_append_packed(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                       const float* q_norm, const float* k_norm,
+                                       const int32_t* positions, const QsaPackedSeqTable& table,
+                                       __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                       cudaStream_t stream) {
+    if (table.num_seqs <= 0) return;
+    if (table.num_seqs > kQsaMaxPackedSeqs) {
+        throw std::invalid_argument(
+            "qsa_qk_norm_rope_kv_append_packed: num_seqs exceeds kQsaMaxPackedSeqs");
+    }
+    require_kv_heads(cache.kv_heads, "qsa_qk_norm_rope_kv_append_packed");
+    int32_t max_tk = 0;
+    for (int32_t si = 0; si < table.num_seqs; ++si) {
+        if (table.seqs[si].length > max_tk) max_tk = table.seqs[si].length;
+    }
+    if (max_tk <= 0) return;
+    if (cache.format == QsaKvFormat::K8V8) {
+        if (cache.kv_heads == 2) {
+            launch_fused_append_k8v8_packed<2>(cache, qkv, q_norm, k_norm, positions, table, max_tk,
+                                               q_out, stream);
+        } else {
+            launch_fused_append_k8v8_packed<1>(cache, qkv, q_norm, k_norm, positions, table, max_tk,
+                                               q_out, stream);
+        }
+        return;
+    }
+    const int64_t qkv_ld = cache.kv_heads == 2 ? qsa::TpGeometry<2>::kQkvLd
+                                               : qsa::TpGeometry<1>::kQkvLd;
+    const int64_t q_ld   = static_cast<int64_t>(cache.kv_heads * qsa::kGroup) * qsa::kHeadDim;
+    for (int32_t si = 0; si < table.num_seqs; ++si) {
+        const auto& desc = table.seqs[si];
+        if (desc.length <= 0) continue;
+        qsa_qk_norm_rope_kv_append(cache, qkv + static_cast<int64_t>(desc.offset) * qkv_ld, q_norm,
+                                   k_norm, positions + desc.offset, desc.length,
+                                   q_out + static_cast<int64_t>(desc.offset) * q_ld, k_scratch,
+                                   stream, desc.block_table);
+    }
 }
 
 }  // namespace qwengine::kernels

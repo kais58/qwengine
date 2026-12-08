@@ -214,4 +214,40 @@ void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
                            int32_t B, int32_t T_per_seq, void* workspace, size_t workspace_bytes,
                            __nv_bfloat16* out, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------------------------
+// 6. Packed multi-sequence prefill (variable Tk per sequence, up to kQsaMaxPackedSeqs).
+// ---------------------------------------------------------------------------------------------
+inline constexpr int32_t kQsaMaxPackedSeqs = 32;
+
+struct QsaPackedSeqDesc {
+    int32_t offset             = 0;        // start token in packed [0..M_total)
+    int32_t length             = 0;        // Tk >= 1
+    int32_t start_pos          = 0;        // logical position of token 0
+    int32_t active_slot        = 0;        // slot index for indexer_rings[slot]
+    const int32_t* block_table = nullptr;  // device [max_pages_per_seq]
+};
+
+struct QsaPackedSeqTable {
+    QsaPackedSeqDesc seqs[kQsaMaxPackedSeqs];
+    int32_t num_seqs = 0;
+};
+
+void qsa_qk_norm_rope_kv_append_packed(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                       const float* q_norm, const float* k_norm,
+                                       const int32_t* positions, const QsaPackedSeqTable& table,
+                                       __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                       cudaStream_t stream);
+
+void indexer_prepare_packed(const __nv_bfloat16* idx, const int32_t* positions,
+                            const QsaPackedSeqTable& table, const float* q_norm,
+                            const float* k_norm, __nv_bfloat16* indexer_rings,
+                            __nv_bfloat16* block_keys, __nv_bfloat16* q_idx,
+                            cudaStream_t stream);
+
+void qsa_attention_packed(const QsaKvCache& cache, const __nv_bfloat16* q,
+                          const __nv_bfloat16* qkv, const int32_t* positions,
+                          const int32_t* selected, const int32_t* counts,
+                          const QsaPackedSeqTable& table, void* workspace,
+                          size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream);
+
 }  // namespace qwengine::kernels

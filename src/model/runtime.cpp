@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
+#include "model/step_kernels.h"
 #include "qwengine/types.h"
 
 #include <spdlog/spdlog.h>
@@ -614,7 +615,10 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                        const io::NgramHistory& history,
                                        io::NgramHistory* history_out, bool compute_last_logits,
                                        const kernels::SamplingConfig* sample_cfg, uint64_t seed,
-                                       int32_t* first_token_out, const VisionChunkInput* vision) {
+                                       int32_t* first_token_out, const VisionChunkInput* vision,
+                                       bool cold_start,
+                                       const std::function<void(int32_t)>& on_first_token,
+                                       bool sync_after_dflash) {
     if (tokens.empty()) return;
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
@@ -625,7 +629,6 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     }
 
     Workspace& w = ws();
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     if (!block_table.empty()) {
         state_->upload_block_table(active_slot, block_table, 0, stream_);
@@ -658,6 +661,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     io.ple_prev2     = history.prev2;
     io.active_slot   = active_slot;
     io.block_table   = state_->block_table_slot(active_slot);
+    io.cold_start    = cold_start;
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
     }
@@ -707,9 +711,6 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
 
     forward_->embed(io, stream_);
     forward_->all_layers(io, stream_);
-    if (dflash_weights_.loaded() && (compute_last_logits || T < options_.prefill_chunk)) {
-        forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_, active_slot);
-    }
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
@@ -718,6 +719,9 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     const int32_t hpair[2] = {next_hist.prev1, next_hist.prev2};
     CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(active_slot), hpair, sizeof(hpair),
                                cudaMemcpyHostToDevice, stream_));
+
+    const bool do_dflash =
+        dflash_weights_.loaded() && (compute_last_logits || T < options_.prefill_chunk);
 
     if (compute_last_logits && first_token_out != nullptr) {
         const float* x_last = w.X + std::size_t(T - 1) * dims::kStreamHidden;
@@ -752,13 +756,30 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
         }
         CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (on_first_token) {
+            on_first_token(*first_token_out);
+        }
+        if (do_dflash) {
+            forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_,
+                                                 active_slot);
+            if (sync_after_dflash) {
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+            }
+        }
+    } else {
+        if (do_dflash) {
+            forward_->dflash_context_materialize(T, nullptr, nullptr, start_pos, stream_,
+                                                 active_slot);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
-
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> reqs,
-                                        std::span<int32_t> first_tokens_out) {
+void ModelRuntime::prefill_packed_batch(
+    std::span<const PackedPrefillRequest> reqs, std::span<int32_t> first_tokens_out,
+    const std::function<void(std::span<const int32_t>)>& on_first_tokens,
+    bool sync_after_dflash) {
     if (reqs.empty()) return;
     const int32_t K = static_cast<int32_t>(reqs.size());
     if (K > kMaxPackedPrefillSeqs) {
@@ -789,12 +810,9 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
         throw std::invalid_argument("prefill_packed_batch: M_total exceeds prefill_chunk");
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-
     auto* stage            = static_cast<int32_t*>(input_staging_[0]->data());
     int32_t* tok_stage     = stage;
     int32_t* pos_stage     = tok_stage + M_total;
-    int32_t* hist_stage    = pos_stage + M_total;
     uint8_t* ple_stage     = ple_in_vram() ? nullptr : static_cast<uint8_t*>(ple_buf_[0].data());
     const std::size_t ple_row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
 
@@ -802,6 +820,11 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
 
     std::array<PackedPrefillSeq, kMaxPackedPrefillSeqs> seqs{};
+    PackedPleHistoryTable ple_hist_tbl{};
+    ple_hist_tbl.num_items = K;
+    PackedRowGatherTable gather_tbl{};
+    gather_tbl.num_rows = K;
+
     bool any_dflash = false;
     int32_t offset  = 0;
     for (int32_t i = 0; i < K; ++i) {
@@ -816,8 +839,8 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
                                       ple_stage + std::size_t(offset) * ple_row_bytes);
         }
         const io::NgramHistory next_hist = r.history.advanced(r.tokens.data(), Tk, eos);
-        hist_stage[2 * i + 0]            = next_hist.prev1;
-        hist_stage[2 * i + 1]            = next_hist.prev2;
+        ple_hist_tbl.items[i] = PackedPleHistoryItem{r.active_slot, next_hist.prev1, next_hist.prev2};
+        gather_tbl.row_indices[i] = offset + Tk - 1;
 
         PackedPrefillSeq& s = seqs[std::size_t(i)];
         s.active_slot       = r.active_slot;
@@ -827,6 +850,7 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
         s.ple_prev1         = r.history.prev1;
         s.ple_prev2         = r.history.prev2;
         s.block_table       = state_->block_table_slot(r.active_slot);
+        s.cold_start        = r.cold_start;
         if (r.enable_dflash) any_dflash = true;
         offset += Tk;
     }
@@ -853,25 +877,9 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
     pio.capture_dflash = do_dflash;
 
     forward_->packed_prefill(pio, stream_);
-    if (do_dflash) {
-        forward_->packed_dflash_context_materialize(pio, stream_);
-    }
 
-    for (int32_t i = 0; i < K; ++i) {
-        CUDA_CHECK(cudaMemcpyAsync(state_->ple_history_slot(seqs[std::size_t(i)].active_slot),
-                                   hist_stage + 2 * i, sizeof(int32_t) * 2u,
-                                   cudaMemcpyHostToDevice, stream_));
-    }
-
-    // Gather last-token residual rows for all K sequences contiguously into w.X_mtp[0..K).
-    const std::size_t row_bytes = std::size_t(dims::kStreamHidden) * sizeof(float);
-    for (int32_t i = 0; i < K; ++i) {
-        const auto& s         = seqs[std::size_t(i)];
-        const int32_t last_id = s.offset + s.length - 1;
-        CUDA_CHECK(cudaMemcpyAsync(w.X_mtp + std::size_t(i) * dims::kStreamHidden,
-                                   w.X + std::size_t(last_id) * dims::kStreamHidden, row_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    }
+    step_scatter_ple_history(state_->ple_history_dev(), ple_hist_tbl, stream_);
+    step_gather_rows_f32(w.X, gather_tbl, dims::kStreamHidden, w.X_mtp, stream_);
 
     forward_->final_mixer(weights_.mixer(), w.X_mtp, K, w.mix, stream_);
     forward_->lm_head(w.mix, K, w.logits, stream_);
@@ -916,6 +924,15 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
     CUDA_CHECK(cudaMemcpyAsync(first_tokens_out.data(), d_bs->tokens_out,
                                sizeof(int32_t) * std::size_t(K), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (on_first_tokens) {
+        on_first_tokens(first_tokens_out.subspan(0, std::size_t(K)));
+    }
+    if (do_dflash) {
+        forward_->packed_dflash_context_materialize(pio, stream_);
+        if (sync_after_dflash) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+    }
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {

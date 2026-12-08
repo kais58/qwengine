@@ -185,12 +185,31 @@ void gdn_conv_record_batched(const __nv_bfloat16* qkvz, const float* conv_w,
                              const GdnRecords& records, __nv_bfloat16* conv_out,
                              cudaStream_t stream);
 
-// Prefill (eager), any T >= 1: reads history `state_in`, writes conv_out and the trailing
-// history to `state_out` (may alias state_in).
+// Prefill (eager), any T >= 1: reads history `state_in` (nullptr -> zero history), writes
+// conv_out and the trailing history to `state_out` (may alias state_in).
 void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                       const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
                       __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream,
                       std::int32_t tp_size = 1);
+
+inline constexpr std::int32_t kGdnMaxPackedSeqs = 32;
+
+struct GdnPackedSeqDesc {
+    std::int32_t offset      = 0;  // start token offset in packed buffers
+    std::int32_t length      = 0;  // Tk >= 1
+    std::int32_t active_slot = 0;  // slot in GdnStatePool
+    std::int32_t cold_start  = 0;  // 1 -> initial state is zero (skip DRAM state read)
+};
+
+struct GdnPackedSeqTable {
+    GdnPackedSeqDesc seqs[kGdnMaxPackedSeqs];
+    std::int32_t num_seqs = 0;
+};
+
+void gdn_conv_prefill_packed(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const GdnPackedSeqTable& table, __nv_bfloat16* conv_out,
+                             cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // Gating: ab FP32 [T][2*v_heads] -> g, beta FP32 [T][v_heads]. A_log, dt_bias F32 [v_heads].
@@ -251,12 +270,18 @@ void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);
 
 // Prefill recurrence (eager), any T >= 1: chunked WY form (chunk 64) over the leading T - T%64
 // tokens with FP32 intermediates and FP32 FMA throughout, recurrent kernel for the tail.
-// state_in/state_out are one layer's FP32 [v_heads][128][128] (may alias).
+// state_in/state_out are one layer's FP32 [v_heads][128][128] (may alias; state_in == nullptr ->
+// zero initial state).
 std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens, std::int32_t tp_size = 1);
 void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                  const float* state_in, float* state_out, __nv_bfloat16* core,
                  std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                  cudaStream_t stream, std::int32_t tp_size = 1);
+
+void gdn_prefill_packed(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                        const GdnStatePool& pool, std::int32_t layer,
+                        const GdnPackedSeqTable& table, __nv_bfloat16* core,
+                        void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // Gated output norm. core BF16 [T][value_dim]; z = qkvz + conv_channels with row stride z_ld

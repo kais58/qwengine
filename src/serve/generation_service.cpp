@@ -143,6 +143,16 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                 qwengine::GenerationObservationOptions observation,
                                                 std::function<bool()> is_cancelled,
                                                 DeadlinePolicy deadline_policy) const {
+    struct PrepareScope {
+        const qwengine::Engine* eng = nullptr;
+        explicit PrepareScope(const qwengine::Engine* e) noexcept : eng(e) {
+            if (eng != nullptr) eng->note_prepare_begin();
+        }
+        ~PrepareScope() {
+            if (eng != nullptr) eng->note_prepare_end();
+        }
+    } prepare_scope(engine_.get());
+
     PreparedRequest prepared;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     qwengine::RequestOptions request_options  = to_request_options(request, options_, semantics);

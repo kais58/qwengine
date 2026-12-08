@@ -198,12 +198,14 @@ void dflash_conv_prepare_batched(const __nv_bfloat16* x, const __nv_bfloat16* pr
                                  cudaStream_t stream);
 
 // Batched side-1 dynamic grouped 2-tap convolution + residual add + plain RMSNorm.
-// Writes `norm_out` BF16 [num_seqs * (block_size - norm_start_row)][2048].
+// Updates `residual_inout` for all rows [0, block_size); writes `norm_out` for rows
+// [norm_start_row, end_row) where end_row = (norm_end_row > 0 && norm_end_row <= block_size) ?
+// norm_end_row : block_size.
 void dflash_conv_finish_add_rmsnorm_batched(
     const __nv_bfloat16* sub_out, const __nv_bfloat16* proj_out,
     const __nv_bfloat16* base_kernel, __nv_bfloat16* residual_inout, const __nv_bfloat16* norm_w,
     std::int32_t num_seqs, std::int32_t block_size, std::int32_t norm_start_row, float eps,
-    __nv_bfloat16* norm_out, cudaStream_t stream);
+    __nv_bfloat16* norm_out, cudaStream_t stream, std::int32_t norm_end_row = -1);
 
 // Batched block Q/K per-head plain RMSNorm + RoPE (at `frontier_dev[b] + t`) + V split.
 void dflash_qk_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
@@ -223,12 +225,34 @@ void dflash_swa_attention_batched(
 
 // Batched lazy sequential DFlash2 candidate-selector walk (1 CTA per sequence, 256 threads).
 // When `per_seq_config == true`, `configs` is `[num_seqs]`; otherwise all sequences share `configs[0]`.
+// Inputs are strided by `slots` per sequence; outputs are strided by `out_stride` (zero-filling
+// `[slots, out_stride)` when `out_stride > slots`).
 void dflash_select_candidates_batched(
     const float* topk_vals, const std::int32_t* topk_ids, const float* g_proj,
     const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb, const std::int32_t* anchor_dev,
     const std::int32_t* frontier_dev, const std::uint32_t* seq_dev, const SamplingConfig* configs,
     std::int32_t num_seqs, std::int32_t slots, std::int32_t* drafts_out,
     DraftDistribution* dists_out, cudaStream_t stream, std::int32_t slot_base = 0,
-    bool per_seq_config = true);
+    bool per_seq_config = true, std::int32_t out_stride = kDflashDraftSlots);
+
+// Packed multi-sequence prefill context KV ring write (variable Tk per sequence).
+inline constexpr std::int32_t kDflashMaxPackedSeqs = 32;
+
+struct DflashPackedSeqDesc {
+    std::int32_t offset      = 0;
+    std::int32_t length      = 0;
+    std::int32_t start_pos   = 0;
+    std::int32_t active_slot = 0;
+};
+
+struct DflashPackedSeqTable {
+    DflashPackedSeqDesc seqs[kDflashMaxPackedSeqs];
+    std::int32_t num_seqs = 0;
+};
+
+void dflash_context_kv_write_packed(
+    const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+    const DflashPackedSeqTable& table, std::int32_t ring_cap, float eps,
+    __nv_bfloat16* k_ring_pool, __nv_bfloat16* v_ring_pool, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

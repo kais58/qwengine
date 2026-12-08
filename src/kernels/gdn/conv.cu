@@ -125,8 +125,8 @@ void launch_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                          __nv_bfloat16* conv_out, std::int32_t tokens, cudaStream_t stream) {
     using G = gdn::TpGeometry<TpSize>;
     constexpr const char* kOp = "gdn_conv_prefill";
-    if (tokens >= 16 && aligned(qkvz, 8) && aligned(state_in, 8) && aligned(conv_out, 8) &&
-        (G::kConvC % 4) == 0 && (G::kQkvzLd % 4) == 0) {
+    if (tokens >= 16 && aligned(qkvz, 8) && (state_in == nullptr || aligned(state_in, 8)) &&
+        aligned(conv_out, 8) && (G::kConvC % 4) == 0 && (G::kQkvzLd % 4) == 0) {
         constexpr int kTokTile = 32;
         constexpr unsigned gx  = static_cast<unsigned>((G::kConvC / 4 + kThreads - 1) / kThreads);
         const unsigned gy      = static_cast<unsigned>((tokens + kTokTile - 1) / kTokTile);
@@ -142,6 +142,38 @@ void launch_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
     CUDA_CHECK(cudaGetLastError());
     gdn::conv_prefill_state_kernel<TpSize><<<G::kConvC / kThreads, kThreads, 0, stream>>>(
         qkvz, state_in, state_out, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int TpSize>
+void launch_conv_prefill_packed(const __nv_bfloat16* qkvz, const float* conv_w,
+                                const GdnStatePool& pool, std::int32_t layer,
+                                const GdnPackedSeqTable& table, std::int32_t max_len,
+                                __nv_bfloat16* conv_out, cudaStream_t stream) {
+    using G = gdn::TpGeometry<TpSize>;
+    constexpr const char* kOp = "gdn_conv_prefill_packed";
+    constexpr int kTokTile    = 32;
+    const std::int64_t max_tok_tiles = (static_cast<std::int64_t>(max_len) + kTokTile - 1) / kTokTile;
+    if (aligned(qkvz, 8) && aligned(pool.conv, 8) && aligned(conv_out, 8) &&
+        (G::kConvC % 4) == 0 && (G::kQkvzLd % 4) == 0 && max_tok_tiles <= 65535) {
+        constexpr unsigned gx = static_cast<unsigned>((G::kConvC / 4 + kThreads - 1) / kThreads);
+        const dim3 grid(gx, static_cast<unsigned>(max_tok_tiles),
+                        static_cast<unsigned>(table.num_seqs));
+        gdn::conv_prefill_vec4_packed_kernel<TpSize, kTokTile><<<grid, kThreads, 0, stream>>>(
+            qkvz, conv_w, static_cast<const __nv_bfloat16*>(pool.conv), layer, table, conv_out);
+    } else {
+        constexpr std::int64_t pair_blocks = (G::kConvC / 2 + kThreads - 1) / kThreads;
+        const std::int64_t blocks          = pair_blocks * max_len;
+        require(blocks <= 0x7fffffff, kOp, "grid too large");
+        const dim3 grid(static_cast<unsigned>(blocks), 1u, static_cast<unsigned>(table.num_seqs));
+        gdn::conv_prefill_packed_kernel<TpSize><<<grid, kThreads, 0, stream>>>(
+            qkvz, conv_w, static_cast<const __nv_bfloat16*>(pool.conv), layer, table, conv_out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 state_grid(static_cast<unsigned>(G::kConvC / kThreads),
+                          static_cast<unsigned>(table.num_seqs));
+    gdn::conv_prefill_state_packed_kernel<TpSize><<<state_grid, kThreads, 0, stream>>>(
+        qkvz, pool.conv, layer, table);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -224,13 +256,38 @@ void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
                       std::int32_t tp_size) {
     constexpr const char* kOp = "gdn_conv_prefill";
     require_common(qkvz, conv_w, conv_out, kOp);
-    require(aligned(state_in, 4) && aligned(state_out, 4), kOp, "invalid state pointer");
+    require((state_in == nullptr || aligned(state_in, 4)) && aligned(state_out, 4), kOp,
+            "invalid state pointer");
     require(tokens >= 1, kOp, "tokens must be positive");
     require(tp_size == 1 || tp_size == 2, kOp, "tp_size must be 1 or 2");
     if (tp_size == 1) {
         launch_conv_prefill<1>(qkvz, conv_w, state_in, state_out, conv_out, tokens, stream);
     } else {
         launch_conv_prefill<2>(qkvz, conv_w, state_in, state_out, conv_out, tokens, stream);
+    }
+}
+
+void gdn_conv_prefill_packed(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const GdnPackedSeqTable& table, __nv_bfloat16* conv_out,
+                             cudaStream_t stream) {
+    if (table.num_seqs <= 0) { return; }
+    constexpr const char* kOp = "gdn_conv_prefill_packed";
+    require(table.num_seqs <= kGdnMaxPackedSeqs, kOp, "too many packed sequences");
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool_common(pool, layer, kOp);
+    std::int32_t max_len = 0;
+    for (std::int32_t si = 0; si < table.num_seqs; ++si) {
+        const GdnPackedSeqDesc& seq = table.seqs[si];
+        require(seq.offset >= 0 && seq.length >= 1, kOp, "invalid sequence range");
+        require(seq.active_slot >= 0 && seq.active_slot < pool.slots, kOp,
+                "active_slot out of range");
+        if (seq.length > max_len) { max_len = seq.length; }
+    }
+    if (pool.tp_size == 1) {
+        launch_conv_prefill_packed<1>(qkvz, conv_w, pool, layer, table, max_len, conv_out, stream);
+    } else {
+        launch_conv_prefill_packed<2>(qkvz, conv_w, pool, layer, table, max_len, conv_out, stream);
     }
 }
 

@@ -14,10 +14,13 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -284,13 +287,15 @@ void test_nvfp4_moe_decode_and_prefill() {
             std::cout << " decode_rel_rmse=" << max_rel_dec << " dec_vs_pre=" << max_rel_diff;
         }
         std::cout << "\n";
-        // T <= 256 uses exact BF16 MMA (1.5e-2); T > 256 uses 2-term residual NVFP4 (~0.9% per
-        // GEMM, ~1.7% chained through quadratic SwiGLU).
-        const double pre_tol = (T <= 256) ? 1.5e-2 : 2.5e-2;
+        // T <= 256 uses exact FP16/BF16 MMA (1.5e-2) unless fp4_tm16 is forced (2.5e-2);
+        // T > 256 uses 2-term residual NVFP4 (~0.9% per GEMM, ~1.7% chained through SwiGLU).
+        const char* bmode    = std::getenv("QWENGINE_MOE_BATCH_MODE");
+        const bool is_fp4_16 = (bmode != nullptr && std::string_view(bmode) == "fp4_tm16");
+        const double pre_tol = (T <= 256 && !is_fp4_16) ? 1.5e-2 : 2.5e-2;
         require(max_rel_pre < pre_tol, "NVFP4 MoE prefill relative RMSE too large");
         if (check_decode) {
             require(max_rel_dec < 5e-3, "NVFP4 MoE decode relative RMSE too large");
-            require(max_rel_diff < 1.5e-2, "NVFP4 MoE decode vs prefill mismatch");
+            require(max_rel_diff < pre_tol, "NVFP4 MoE decode vs prefill mismatch");
         }
     };
 
@@ -300,7 +305,336 @@ void test_nvfp4_moe_decode_and_prefill() {
     run_case(16, true);
     run_case(24, true);
     run_case(35, false);
+    run_case(64, false);
+    run_case(96, false);
+    run_case(128, false);
     run_case(280, false);
+}
+
+void test_nvfp4_moe_prefill_tp2_batched() {
+    std::mt19937 rng(9001);
+    std::uniform_int_distribution<int> nib_dist(0, 15);
+    std::uniform_int_distribution<int> exp_dist(4, 9);
+    std::uniform_int_distribution<int> man_dist(0, 7);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    constexpr int inter_dim           = 256;
+    const std::size_t w13_bytes       = std::size_t(kE) * (2 * inter_dim) * (kH / 2);
+    const std::size_t w13_scale_bytes = std::size_t(kE) * (2 * inter_dim) * (kH / 16);
+    const std::size_t w2_bytes        = std::size_t(kE) * kH * (inter_dim / 2);
+    const std::size_t w2_scale_bytes  = std::size_t(kE) * kH * (inter_dim / 16);
+
+    std::vector<uint8_t> h_w13(w13_bytes, 0), h_w13_s(w13_scale_bytes, 0);
+    std::vector<float> h_gfac(kE, 1.0f), h_ufac(kE, 1.0f), h_dfac(kE, 1.0f);
+    std::vector<uint8_t> h_w2(w2_bytes, 0), h_w2_s(w2_scale_bytes, 0);
+
+    // Populate 16 experts so at M = 48..96 some experts exceed 8 tokens (exercising grp=1 AND
+    // multi-tile TM=16 boundaries) while others have <= 8 tokens!
+    constexpr int kActiveExperts = 16;
+    for (int e = 0; e < kActiveExperts; ++e) {
+        h_gfac[e] = 0.013f + 0.002f * float(e % 5);
+        h_ufac[e] = 0.027f + 0.003f * float((e + 1) % 7);
+        h_dfac[e] = 0.018f + 0.001f * float(e % 6);
+        uint8_t* w13_e = h_w13.data() + std::size_t(e) * (2 * inter_dim) * (kH / 2);
+        uint8_t* s13_e = h_w13_s.data() + std::size_t(e) * (2 * inter_dim) * (kH / 16);
+        for (std::size_t i = 0; i < std::size_t(2 * inter_dim) * (kH / 2); ++i)
+            w13_e[i] = uint8_t((nib_dist(rng) & 0xF) | ((nib_dist(rng) & 0xF) << 4));
+        for (std::size_t i = 0; i < std::size_t(2 * inter_dim) * (kH / 16); ++i)
+            s13_e[i] = uint8_t((exp_dist(rng) << 3) | man_dist(rng));
+        uint8_t* w2_e = h_w2.data() + std::size_t(e) * kH * (inter_dim / 2);
+        uint8_t* s2_e = h_w2_s.data() + std::size_t(e) * kH * (inter_dim / 16);
+        for (std::size_t i = 0; i < std::size_t(kH) * (inter_dim / 2); ++i)
+            w2_e[i] = uint8_t((nib_dist(rng) & 0xF) | ((nib_dist(rng) & 0xF) << 4));
+        for (std::size_t i = 0; i < std::size_t(kH) * (inter_dim / 16); ++i)
+            s2_e[i] = uint8_t((exp_dist(rng) << 3) | man_dist(rng));
+    }
+
+    DeviceBuffer d_w13(w13_bytes), d_w13_s(w13_scale_bytes);
+    DeviceBuffer d_gfac(kE * sizeof(float)), d_ufac(kE * sizeof(float)), d_dfac(kE * sizeof(float));
+    DeviceBuffer d_w2(w2_bytes), d_w2_s(w2_scale_bytes);
+    CUDA_CHECK(cudaMemcpy(d_w13.p, h_w13.data(), w13_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w13_s.p, h_w13_s.data(), w13_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gfac.p, h_gfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ufac.p, h_ufac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2.p, h_w2.data(), w2_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2_s.p, h_w2_s.data(), w2_scale_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dfac.p, h_dfac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+
+    Nvfp4Experts exp{};
+    exp.w13             = static_cast<const uint8_t*>(d_w13.p);
+    exp.w13_scale       = static_cast<const uint8_t*>(d_w13_s.p);
+    exp.w13_gate_factor = static_cast<const float*>(d_gfac.p);
+    exp.w13_up_factor   = static_cast<const float*>(d_ufac.p);
+    exp.w2              = static_cast<const uint8_t*>(d_w2.p);
+    exp.w2_scale        = static_cast<const uint8_t*>(d_w2_s.p);
+    exp.w2_factor       = static_cast<const float*>(d_dfac.p);
+    exp.inter_dim       = inter_dim;
+
+    constexpr int kMaxT = 128;
+    DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
+    DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
+    DeviceBuffer d_partial(kMaxT * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_pre_ws(moe_prefill_workspace_bytes(kMaxT));
+    MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT);
+
+    const char* bmode    = std::getenv("QWENGINE_MOE_BATCH_MODE");
+    const bool is_fp4_16 = (bmode != nullptr && std::string_view(bmode) == "fp4_tm16");
+    const double tol     = is_fp4_16 ? 2.5e-2 : 1.5e-2;
+
+    for (int T : {8, 16, 24, 32, 48, 64, 96, 128}) {
+        std::vector<__nv_bfloat16> h_x(std::size_t(T) * kH);
+        std::vector<float> h_router(std::size_t(T) * kRld, -50.0f);
+        std::vector<float> h_yshared(std::size_t(T) * kH);
+        for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.5f);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < kActiveExperts; ++e)
+                h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+            h_router[std::size_t(t) * kRld + kE] = 0.25f;
+        }
+        for (auto& v : h_yshared) v = fdist(rng) * 0.1f;
+
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_router.p, h_router.data(), h_router.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_yshared.p, h_yshared.data(), h_yshared.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        moe_prefill_routed(static_cast<const __nv_bfloat16*>(d_x.p),
+                           static_cast<const float*>(d_router.p), kRld, T, exp, pre_ws, nullptr);
+        moe_prefill_combine(T, static_cast<const float*>(d_yshared.p), nullptr, nullptr, pre_ws,
+                            nullptr, nullptr, static_cast<__nv_bfloat16*>(d_partial.p));
+
+        std::vector<__nv_bfloat16> h_partial(std::size_t(T) * kH);
+        CUDA_CHECK(cudaMemcpy(h_partial.data(), d_partial.p, h_partial.size() * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        double max_rel = 0.0;
+        for (int t : {0, T / 2, T - 1}) {
+            const float* rrow = h_router.data() + std::size_t(t) * kRld;
+            float rmax        = rrow[0];
+            for (int e = 1; e < kE; ++e) rmax = std::max(rmax, rrow[e]);
+            std::vector<double> probs(kE);
+            double sum_exp = 0.0;
+            for (int e = 0; e < kE; ++e) {
+                probs[e] = std::exp(double(rrow[e] - rmax));
+                sum_exp += probs[e];
+            }
+            for (int e = 0; e < kE; ++e) probs[e] /= sum_exp;
+            std::vector<int> order(kE);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + kTopK, order.end(), [&](int a, int b) {
+                if (rrow[a] != rrow[b]) return rrow[a] > rrow[b];
+                return a < b;
+            });
+            double wsum = 0.0;
+            for (int k = 0; k < kTopK; ++k) wsum += probs[order[k]];
+            std::vector<double> y_acc(kH);
+            for (int h = 0; h < kH; ++h) y_acc[h] = double(h_yshared[std::size_t(t) * kH + h]);
+            for (int k = 0; k < kTopK; ++k) {
+                const int e          = order[k];
+                const double wk      = probs[e] / wsum;
+                const uint8_t* w13_e = h_w13.data() + std::size_t(e) * (2 * inter_dim) * (kH / 2);
+                const uint8_t* s13_e = h_w13_s.data() + std::size_t(e) * (2 * inter_dim) * (kH / 16);
+                std::vector<double> act(inter_dim);
+                for (int i = 0; i < inter_dim; ++i) {
+                    double acc_g = 0.0, acc_u = 0.0;
+                    const uint8_t* rg = w13_e + std::size_t(2 * i) * (kH / 2);
+                    const uint8_t* sg = s13_e + std::size_t(2 * i) * (kH / 16);
+                    const uint8_t* ru = w13_e + std::size_t(2 * i + 1) * (kH / 2);
+                    const uint8_t* su = s13_e + std::size_t(2 * i + 1) * (kH / 16);
+                    for (int blk = 0; blk < kH / 16; ++blk) {
+                        const double sc_g = e4m3_decode(sg[blk]) * double(h_gfac[e]);
+                        const double sc_u = e4m3_decode(su[blk]) * double(h_ufac[e]);
+                        for (int j = 0; j < 8; ++j) {
+                            const uint8_t bg = rg[blk * 8 + j];
+                            const uint8_t bu = ru[blk * 8 + j];
+                            const double x0  = bf16_to_f64(h_x[std::size_t(t) * kH + blk * 16 + 2 * j]);
+                            const double x1  = bf16_to_f64(h_x[std::size_t(t) * kH + blk * 16 + 2 * j + 1]);
+                            acc_g += (e2m1_decode(bg & 0xF) * x0 + e2m1_decode(bg >> 4) * x1) * sc_g;
+                            acc_u += (e2m1_decode(bu & 0xF) * x0 + e2m1_decode(bu >> 4) * x1) * sc_u;
+                        }
+                    }
+                    act[i] = bf16_to_f64(__float2bfloat16(float(silu(acc_g) * acc_u)));
+                }
+                const uint8_t* w2_e = h_w2.data() + std::size_t(e) * kH * (inter_dim / 2);
+                const uint8_t* s2_e = h_w2_s.data() + std::size_t(e) * kH * (inter_dim / 16);
+                for (int h = 0; h < kH; ++h) {
+                    double acc       = 0.0;
+                    const uint8_t* r2 = w2_e + std::size_t(h) * (inter_dim / 2);
+                    const uint8_t* s2 = s2_e + std::size_t(h) * (inter_dim / 16);
+                    for (int blk = 0; blk < inter_dim / 16; ++blk) {
+                        const double sc = e4m3_decode(s2[blk]) * double(h_dfac[e]);
+                        for (int j = 0; j < 8; ++j) {
+                            const uint8_t b = r2[blk * 8 + j];
+                            acc += (e2m1_decode(b & 0xF) * act[blk * 16 + 2 * j] +
+                                    e2m1_decode(b >> 4) * act[blk * 16 + 2 * j + 1]) *
+                                   sc;
+                        }
+                    }
+                    y_acc[h] += wk * acc;
+                }
+            }
+            double err_sq = 0.0, ref_sq = 0.0;
+            for (int h = 0; h < kH; ++h) {
+                const double ref = y_acc[h];
+                const double got = bf16_to_f64(h_partial[std::size_t(t) * kH + h]);
+                err_sq += (got - ref) * (got - ref);
+                ref_sq += ref * ref;
+            }
+            max_rel = std::max(max_rel, std::sqrt(err_sq / ref_sq));
+        }
+        std::cout << "  MoE prefill_tp2_partial I=256 T=" << T << " rel_rmse=" << max_rel << "\n";
+        require(max_rel < tol, "NVFP4 MoE TP=2 partial prefill relative RMSE too large");
+    }
+}
+
+void bench_nvfp4_moe_tp2() {
+    constexpr int inter_dim           = 256;
+    const std::size_t w13_bytes       = std::size_t(kE) * (2 * inter_dim) * (kH / 2);
+    const std::size_t w13_scale_bytes = std::size_t(kE) * (2 * inter_dim) * (kH / 16);
+    const std::size_t w2_bytes        = std::size_t(kE) * kH * (inter_dim / 2);
+    const std::size_t w2_scale_bytes  = std::size_t(kE) * kH * (inter_dim / 16);
+    const double bytes_per_expert     = double(w13_bytes + w13_scale_bytes + w2_bytes + w2_scale_bytes) / double(kE);
+
+    // Allocate 16 distinct layer weight banks (> 3.6 GiB) so benchmark cycles across layers and
+    // defeats the 24 MiB L2 cache just like real 40-layer serving.
+    constexpr int kBanks = 16;
+    std::vector<DeviceBuffer> w13_b, w13s_b, w2_b, w2s_b;
+    for (int b = 0; b < kBanks; ++b) {
+        w13_b.emplace_back(w13_bytes);
+        w13s_b.emplace_back(w13_scale_bytes);
+        w2_b.emplace_back(w2_bytes);
+        w2s_b.emplace_back(w2_scale_bytes);
+        w13_b.back().fill(0x21 + b);
+        w13s_b.back().fill(0x38);
+        w2_b.back().fill(0x32 + b);
+        w2s_b.back().fill(0x38);
+    }
+    DeviceBuffer d_fac(kE * sizeof(float));
+    std::vector<float> h_fac(kE, 0.02f);
+    CUDA_CHECK(cudaMemcpy(d_fac.p, h_fac.data(), kE * sizeof(float), cudaMemcpyHostToDevice));
+
+    constexpr int kMaxT = 128;
+    DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
+    DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
+    DeviceBuffer d_partial(kMaxT * kH * sizeof(__nv_bfloat16));
+    DeviceBuffer d_dec_ws(moe_decode_workspace_bytes(kMoeDecodeMaxTokens));
+    DeviceBuffer d_pre_ws(moe_prefill_workspace_bytes(kMaxT));
+    MoeDecodeWorkspace dec_ws  = make_moe_decode_workspace(d_dec_ws.p, kMoeDecodeMaxTokens);
+    MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT);
+    d_x.fill(0x3c);
+    d_yshared.fill(0);
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+
+    const char* bmode = std::getenv("QWENGINE_MOE_BATCH_MODE");
+    const char* f16   = std::getenv("QWENGINE_MOE_FP16_MMA");
+    std::cout << "[bench_nvfp4_moe_tp2] I=256 mode=" << (bmode ? bmode : "reg128")
+              << " fp16_mma=" << (f16 ? f16 : "default") << "\n";
+    std::cout << std::fixed << std::setprecision(1);
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    for (int M : {8, 12, 16, 24, 32, 48, 64, 96, 128}) {
+        std::vector<float> h_router(std::size_t(M) * kRld, 0.0f);
+        std::array<bool, kE> seen{};
+        for (int t = 0; t < M; ++t) {
+            for (int e = 0; e < kE; ++e) h_router[std::size_t(t) * kRld + e] = udist(rng);
+            std::vector<int> ord(kE);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::partial_sort(ord.begin(), ord.begin() + kTopK, ord.end(), [&](int a, int b) {
+                return h_router[std::size_t(t) * kRld + a] > h_router[std::size_t(t) * kRld + b];
+            });
+            for (int k = 0; k < kTopK; ++k) seen[std::size_t(ord[k])] = true;
+        }
+        int uniq = 0;
+        for (bool s : seen) uniq += s ? 1 : 0;
+        CUDA_CHECK(cudaMemcpy(d_router.p, h_router.data(), h_router.size() * sizeof(float),
+                              cudaMemcpyHostToDevice));
+
+        auto make_exp = [&](int b) {
+            Nvfp4Experts e{};
+            e.w13             = static_cast<const uint8_t*>(w13_b[std::size_t(b)].p);
+            e.w13_scale       = static_cast<const uint8_t*>(w13s_b[std::size_t(b)].p);
+            e.w13_gate_factor = static_cast<const float*>(d_fac.p);
+            e.w13_up_factor   = static_cast<const float*>(d_fac.p);
+            e.w2              = static_cast<const uint8_t*>(w2_b[std::size_t(b)].p);
+            e.w2_scale        = static_cast<const uint8_t*>(w2s_b[std::size_t(b)].p);
+            e.w2_factor       = static_cast<const float*>(d_fac.p);
+            e.inter_dim       = inter_dim;
+            return e;
+        };
+
+        // Benchmark moe_prefill (batched path)
+        for (int w = 0; w < 4; ++w) {
+            moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p),
+                        static_cast<const float*>(d_router.p), kRld, M, make_exp(w % kBanks),
+                        static_cast<const float*>(d_yshared.p), nullptr, nullptr, pre_ws, nullptr,
+                        nullptr, static_cast<__nv_bfloat16*>(d_partial.p));
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        constexpr int kIters = 32;
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < kIters; ++i) {
+            moe_prefill(static_cast<const __nv_bfloat16*>(d_x.p),
+                        static_cast<const float*>(d_router.p), kRld, M, make_exp(i % kBanks),
+                        static_cast<const float*>(d_yshared.p), nullptr, nullptr, pre_ws, nullptr,
+                        nullptr, static_cast<__nv_bfloat16*>(d_partial.p));
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float pre_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&pre_ms, ev0, ev1));
+        const double pre_us  = double(pre_ms) * 1000.0 / double(kIters);
+        const double pre_gbs = (double(uniq) * bytes_per_expert) / (pre_us * 1e3);
+
+        std::cout << "  M=" << std::setw(3) << M << " uniq=" << std::setw(3) << uniq
+                  << "  batched=" << std::setw(6) << pre_us << " us (" << std::setw(5) << pre_gbs
+                  << " GB/s)";
+
+        if (M <= kMoeDecodeMaxTokens) {
+            for (int w = 0; w < 4; ++w) {
+                auto ex = make_exp(w % kBanks);
+                moe_route_decode(static_cast<const float*>(d_router.p), kRld, M, dec_ws.idx,
+                                 dec_ws.wts, nullptr);
+                moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), M, dec_ws.idx, ex,
+                              dec_ws.act, true, nullptr);
+                moe_down_combine_decode_partial(dec_ws.act, M, dec_ws.idx, dec_ws.wts, ex,
+                                                static_cast<const float*>(d_yshared.p),
+                                                static_cast<__nv_bfloat16*>(d_partial.p), false,
+                                                nullptr);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev0));
+            for (int i = 0; i < kIters; ++i) {
+                auto ex = make_exp(i % kBanks);
+                moe_route_decode(static_cast<const float*>(d_router.p), kRld, M, dec_ws.idx,
+                                 dec_ws.wts, nullptr);
+                moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), M, dec_ws.idx, ex,
+                              dec_ws.act, true, nullptr);
+                moe_down_combine_decode_partial(dec_ws.act, M, dec_ws.idx, dec_ws.wts, ex,
+                                                static_cast<const float*>(d_yshared.p),
+                                                static_cast<__nv_bfloat16*>(d_partial.p), false,
+                                                nullptr);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float dec_ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&dec_ms, ev0, ev1));
+            const double dec_us  = double(dec_ms) * 1000.0 / double(kIters);
+            const double dec_gbs = (double(uniq) * bytes_per_expert) / (dec_us * 1e3);
+            std::cout << "  decode=" << std::setw(6) << dec_us << " us (" << std::setw(5) << dec_gbs
+                      << " GB/s)";
+        }
+        std::cout << "\n";
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
 void test_nvfp4_moe_decode_wide_and_tp2() {
@@ -702,9 +1036,18 @@ void test_quantizers() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--bench") bench = true;
+    }
+    if (bench) {
+        bench_nvfp4_moe_tp2();
+        return 0;
+    }
     std::cout << "[test_nvfp4_moe]\n";
     test_nvfp4_moe_decode_and_prefill();
+    test_nvfp4_moe_prefill_tp2_batched();
     test_nvfp4_moe_decode_wide_and_tp2();
     test_quantizers();
     std::cout << "PASS\n";

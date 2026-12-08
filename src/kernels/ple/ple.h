@@ -134,4 +134,31 @@ void ple_checkpoint_restore(const PleCheckpointPool& ckpt_pool, std::int32_t ckp
                             __nv_bfloat16* active_indexer_rings, std::int32_t active_slot,
                             cudaStream_t stream, std::int32_t active_ring_max_slots = 0);
 
+// ---------------------------------------------------------------------------------------------
+// Packed multi-sequence PLE gather + mix (variable Tk per sequence, up to kPleMaxPackedSeqs).
+inline constexpr std::int32_t kPleMaxPackedSeqs = 32;
+
+struct PlePackedSeqDesc {
+    std::int32_t offset      = 0;  // start row in packed buffers
+    std::int32_t length      = 0;  // Tk >= 1
+    std::int32_t active_slot = 0;  // slot in conv_state_pool
+    std::int32_t prev1       = 248046;
+    std::int32_t prev2       = 248046;
+    std::int32_t cold_start  = 0;  // 1 -> conv_state is zero
+};
+
+struct PlePackedSeqTable {
+    PlePackedSeqDesc seqs[kPleMaxPackedSeqs];
+    std::int32_t num_seqs = 0;
+};
+
+void ple_gather_dequant_packed(const PleDeviceTable& table, const std::int32_t* tokens,
+                               const PlePackedSeqTable& seqs, __nv_bfloat16* E,
+                               cudaStream_t stream);
+
+void ple_mix_packed(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                    const PleMixWeights& w, __nv_bfloat16* conv_state_pool,
+                    __nv_bfloat16* c_record, const PlePackedSeqTable& seqs,
+                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
 } // namespace qwengine::kernels
