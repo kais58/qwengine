@@ -122,6 +122,7 @@ struct PackedPrefillRequest {
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
     bool enable_dflash = false;
+    bool cold_start = false;
 };
 
 struct PrefillHooks {
@@ -205,14 +206,19 @@ public:
                              const io::NgramHistory& history, io::NgramHistory* history_out,
                              bool compute_last_logits, const kernels::SamplingConfig* sample_cfg,
                              uint64_t seed, int32_t* first_token_out,
-                             const VisionChunkInput* vision = nullptr);
+                             const VisionChunkInput* vision = nullptr, bool cold_start = false,
+                             const std::function<void(int32_t)>& on_first_token = {},
+                             bool sync_after_dflash = true);
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     // Runs ONE embed + ONE set of dense/MoE GEMMs + ONE set of TP=2 AllReduces across all K seqs,
-    // materializes DFlash2 context KV if loaded, advances device PLE history for every active slot,
-    // and computes last-token logits + sampled first generated token for all K requests in one shot.
-    void prefill_packed_batch(std::span<const PackedPrefillRequest> reqs,
-                              std::span<int32_t> first_tokens_out);
+    // computes last-token logits + sampled first generated token for all K requests in one shot
+    // (invoking `on_first_tokens` as soon as host tokens arrive, before DFlash2 KV materialization),
+    // advances device PLE history for every active slot, and materializes DFlash2 context KV.
+    void prefill_packed_batch(
+        std::span<const PackedPrefillRequest> reqs, std::span<int32_t> first_tokens_out,
+        const std::function<void(std::span<const int32_t>)>& on_first_tokens = {},
+        bool sync_after_dflash = true);
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();

@@ -270,16 +270,9 @@ __global__ void tp2_wait_stripe_kernel(DeviceCommHandle handle,
     const DualRailSplit split = compute_dual_rail_split(
         stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
 
-    const std::uint64_t* trailer_a = &handle.d_rx_trailer_a[trailer_slot].seq;
-    while (ld_acquire_sys_u64(trailer_a) != expected_seq) {
-        __nanosleep(32);
-    }
-
+    wait_for_trailer(&handle.d_rx_trailer_a[trailer_slot].seq, expected_seq);
     if (split.use_dual_rail) {
-        const std::uint64_t* trailer_b = &handle.d_rx_trailer_b[trailer_slot].seq;
-        while (ld_acquire_sys_u64(trailer_b) != expected_seq) {
-            __nanosleep(32);
-        }
+        wait_for_trailer(&handle.d_rx_trailer_b[trailer_slot].seq, expected_seq);
     }
 }
 

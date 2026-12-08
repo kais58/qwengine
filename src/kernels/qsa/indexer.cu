@@ -258,6 +258,68 @@ __global__ __launch_bounds__(256) void indexer_ring_update_batched_kernel(
     ring_update(seq_idx, p0, T_per_seq, seq_ring, static_cast<int>(threadIdx.x), 256);
 }
 
+template <bool SingleCta>
+__global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_packed_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    QsaPackedSeqTable table, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
+    __nv_bfloat16* __restrict__ indexer_rings, __nv_bfloat16* __restrict__ block_keys,
+    __nv_bfloat16* __restrict__ q_idx) {
+    pdl_trigger();
+    pdl_wait();
+    idx           = pdl_coherent(idx);
+    const int seq = static_cast<int>(blockIdx.y);
+    if (seq >= table.num_seqs) return;
+    const QsaPackedSeqDesc desc = table.seqs[seq];
+    if (desc.length <= 0 || desc.active_slot < 0) return;
+    const std::int32_t p0 = positions[desc.offset];
+    if (p0 < 0) return;
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const __nv_bfloat16* seq_idx = idx + static_cast<std::int64_t>(desc.offset) * qsa::kIdxLd;
+    __nv_bfloat16* seq_q_idx =
+        q_idx + static_cast<std::int64_t>(desc.offset) * qsa::kIdxHeads * qsa::kIdxDim;
+    __nv_bfloat16* seq_ring =
+        indexer_rings + static_cast<std::int64_t>(desc.active_slot) * qsa::kRing * qsa::kIdxDim;
+    const std::int32_t* seq_bt = desc.block_table;
+    const int rows =
+        desc.length * qsa::kIdxHeads + (p0 + desc.length) / qsa::kBlock - p0 / qsa::kBlock;
+
+    if constexpr (SingleCta) {
+        for (int row = warp; row < rows; row += kPrepareWarps) {
+            prepare_row(row, seq_idx, p0, desc.length, nullptr, 0, 0, q_norm, k_norm, seq_ring,
+                        block_keys, seq_q_idx, seq_bt, lane);
+        }
+        __syncthreads();
+        ring_update(seq_idx, p0, desc.length, seq_ring, static_cast<int>(threadIdx.x),
+                    kPrepareWarps * 32);
+    } else {
+        const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
+        if (row < rows) {
+            prepare_row(row, seq_idx, p0, desc.length, nullptr, 0, 0, q_norm, k_norm, seq_ring,
+                        block_keys, seq_q_idx, seq_bt, lane);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void indexer_ring_update_packed_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    QsaPackedSeqTable table, __nv_bfloat16* __restrict__ indexer_rings) {
+    pdl_trigger();
+    pdl_wait();
+    const int seq = static_cast<int>(blockIdx.x);
+    if (seq >= table.num_seqs) return;
+    const QsaPackedSeqDesc desc = table.seqs[seq];
+    if (desc.length <= 0 || desc.active_slot < 0) return;
+    const std::int32_t p0 = positions[desc.offset];
+    if (p0 < 0) return;
+    const __nv_bfloat16* seq_idx =
+        pdl_coherent(idx) + static_cast<std::int64_t>(desc.offset) * qsa::kIdxLd;
+    __nv_bfloat16* seq_ring =
+        indexer_rings + static_cast<std::int64_t>(desc.active_slot) * qsa::kRing * qsa::kIdxDim;
+    ring_update(seq_idx, p0, desc.length, seq_ring, static_cast<int>(threadIdx.x), 256);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Score: scores[t][b] = sum_h relu(q[t][h] . k[b]) / sqrt(128), FP32 from bf16 m16n8k16 MMA.
 // One CTA = 4 or 8 warps = 16 or 32 query tokens (warp w: tokens 4w..4w+3, its 16 MMA rows are the 16
@@ -917,6 +979,50 @@ void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
         CUDA_CHECK(pdl_launch(indexer_ring_update_batched_kernel, dim3(static_cast<unsigned>(B)),
                               dim3(256), 0, stream, idx, positions, active_slots, T_per_seq,
                               indexer_rings));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void indexer_prepare_packed(const __nv_bfloat16* idx, const int32_t* positions,
+                            const QsaPackedSeqTable& table, const float* q_norm,
+                            const float* k_norm, __nv_bfloat16* indexer_rings,
+                            __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream) {
+    if (table.num_seqs <= 0) return;
+    if (table.num_seqs > kQsaMaxPackedSeqs) {
+        throw std::invalid_argument("indexer_prepare_packed: num_seqs exceeds kQsaMaxPackedSeqs");
+    }
+    int max_tk   = 0;
+    int max_rows = 0;
+    for (int32_t si = 0; si < table.num_seqs; ++si) {
+        const auto& desc = table.seqs[si];
+        if (desc.length <= 0) continue;
+        max_tk = std::max(max_tk, desc.length);
+        const int blocks_exact =
+            desc.start_pos >= 0
+                ? ((desc.start_pos + desc.length) / qsa::kBlock - desc.start_pos / qsa::kBlock)
+                : 0;
+        const int blocks_bound = desc.length / qsa::kBlock + 1;
+        const int rows_k       = desc.length * qsa::kIdxHeads + std::max(blocks_exact, blocks_bound);
+        max_rows               = std::max(max_rows, rows_k);
+    }
+    if (max_tk <= 0) return;
+    const auto* qn = reinterpret_cast<const float2*>(q_norm);
+    const auto* kn = reinterpret_cast<const float2*>(k_norm);
+    if (max_tk <= kSingleCtaMaxTokens) {
+        CUDA_CHECK(pdl_launch(indexer_prepare_packed_kernel<true>,
+                              dim3(1u, static_cast<unsigned>(table.num_seqs)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, table, qn, kn,
+                              indexer_rings, block_keys, q_idx));
+    } else {
+        const int grid_x = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
+        CUDA_CHECK(pdl_launch(indexer_prepare_packed_kernel<false>,
+                              dim3(static_cast<unsigned>(grid_x),
+                                   static_cast<unsigned>(table.num_seqs)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, table, qn, kn,
+                              indexer_rings, block_keys, q_idx));
+        CUDA_CHECK(pdl_launch(indexer_ring_update_packed_kernel,
+                              dim3(static_cast<unsigned>(table.num_seqs)), dim3(256), 0, stream,
+                              idx, positions, table, indexer_rings));
     }
     CUDA_CHECK(cudaGetLastError());
 }

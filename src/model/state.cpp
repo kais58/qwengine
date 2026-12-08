@@ -361,23 +361,30 @@ void ModelState::restore_dflash_tip(int32_t tip_slot, int32_t active_slot, cudaS
     }
 }
 
-void ModelState::clear_active_slot(int32_t active_slot, cudaStream_t stream) {
+void ModelState::clear_active_slot(int32_t active_slot, cudaStream_t stream, bool skip_gdn,
+                                   bool skip_dflash, bool skip_ple) {
     require_active_slot(active_slot, "clear_active_slot");
-    const std::size_t rec_bytes  = kernels::gdn_state_slot_recurrent_bytes(options_.tp_size);
-    const std::size_t conv_bytes = kernels::gdn_state_slot_conv_bytes(options_.tp_size);
-    for (int32_t p = 0; p < loop_passes_; ++p) {
-        CUDA_CHECK(cudaMemsetAsync(gdn_recurrent(0, p, active_slot), 0, rec_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(gdn_conv(0, p, active_slot), 0, conv_bytes, stream));
+    if (!skip_gdn) {
+        const std::size_t rec_bytes  = kernels::gdn_state_slot_recurrent_bytes(options_.tp_size);
+        const std::size_t conv_bytes = kernels::gdn_state_slot_conv_bytes(options_.tp_size);
+        for (int32_t p = 0; p < loop_passes_; ++p) {
+            CUDA_CHECK(cudaMemsetAsync(gdn_recurrent(0, p, active_slot), 0, rec_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(gdn_conv(0, p, active_slot), 0, conv_bytes, stream));
+        }
     }
-    const std::size_t ple_bytes =
-        std::size_t(dims::kPleConvState) * dims::kStreamHidden * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemsetAsync(ple_conv_state(active_slot), 0, ple_bytes, stream));
-    const std::size_t ring_bytes =
-        std::size_t(dims::kIndexerRawRing) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
-    for (int32_t c = 0; c < num_qsa_caches_; ++c) {
-        CUDA_CHECK(cudaMemsetAsync(indexer_ring_slot(c, active_slot), 0, ring_bytes, stream));
+    if (!skip_ple) {
+        const std::size_t ple_bytes =
+            std::size_t(dims::kPleConvState) * dims::kStreamHidden * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemsetAsync(ple_conv_state(active_slot), 0, ple_bytes, stream));
     }
-    if (options_.has_dflash) {
+    if (!skip_gdn && !skip_dflash && !skip_ple) {
+        const std::size_t ring_bytes =
+            std::size_t(dims::kIndexerRawRing) * dims::kIndexerHeadDim * sizeof(__nv_bfloat16);
+        for (int32_t c = 0; c < num_qsa_caches_; ++c) {
+            CUDA_CHECK(cudaMemsetAsync(indexer_ring_slot(c, active_slot), 0, ring_bytes, stream));
+        }
+    }
+    if (options_.has_dflash && !skip_dflash) {
         const std::size_t df_bytes =
             std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim * sizeof(__nv_bfloat16);
         for (int32_t l = 0; l < kernels::kDflashLayers; ++l) {

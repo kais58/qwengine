@@ -221,4 +221,33 @@ void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const in
                                float* conf_out, float* expected_out, int32_t slots,
                                cudaStream_t s);
 
+// Compact batched step copies sized to active (B, T_per_seq) instead of the full 32x8 struct.
+void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t B,
+                        int32_t T_per_seq, cudaStream_t s);
+void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
+                         int32_t T_per_seq, bool copy_drafts, cudaStream_t s);
+
+// Packed prefill helpers: gather K last-token FP32 rows and scatter K device PLE history pairs
+// in a single kernel launch each (zero H2D staging buffers).
+struct PackedRowGatherTable {
+  int32_t row_indices[kMaxBatchSeqs];
+  int32_t num_rows = 0;
+};
+
+struct PackedPleHistoryItem {
+  int32_t active_slot = 0;
+  int32_t prev1       = 0;
+  int32_t prev2       = 0;
+};
+
+struct PackedPleHistoryTable {
+  PackedPleHistoryItem items[kMaxBatchSeqs];
+  int32_t num_items = 0;
+};
+
+void step_gather_rows_f32(const float* src, const PackedRowGatherTable& table, int32_t cols,
+                          float* dst, cudaStream_t s);
+void step_scatter_ple_history(int32_t* ple_history_pool, const PackedPleHistoryTable& table,
+                              cudaStream_t s);
+
 }  // namespace qwengine::model

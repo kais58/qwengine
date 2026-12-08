@@ -18,30 +18,85 @@ constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
 enum class BatchSpecMode : std::uint8_t {
-    Auto = 0,
+    V2Agg = 0,
     Spec4Hi = 1,
     Nospec24 = 2,
     Spec2_16 = 3,
+    V2T8Mid = 4,
+    V2T8All = 5,
 };
+
+struct SpecScheduleEntry {
+    int max_b = 0;
+    int width = 1;
+};
+
+const std::vector<SpecScheduleEntry>& custom_spec_schedule() noexcept {
+    static const std::vector<SpecScheduleEntry> sched = [] {
+        std::vector<SpecScheduleEntry> out;
+        const char* env = std::getenv("QWENGINE_SPEC_SCHEDULE");
+        if (env == nullptr || env[0] == '\0') return out;
+        std::string_view sv(env);
+        while (!sv.empty()) {
+            const std::size_t comma = sv.find(',');
+            const std::string_view tok =
+                (comma == std::string_view::npos) ? sv : sv.substr(0, comma);
+            const std::size_t colon = tok.find(':');
+            if (colon != std::string_view::npos && colon > 0 && colon + 1 < tok.size()) {
+                const int b = std::atoi(std::string(tok.substr(0, colon)).c_str());
+                const int w = std::atoi(std::string(tok.substr(colon + 1)).c_str());
+                if (b > 0 && w >= 1) {
+                    out.push_back(SpecScheduleEntry{b, w});
+                }
+            }
+            if (comma == std::string_view::npos) break;
+            sv.remove_prefix(comma + 1);
+        }
+        return out;
+    }();
+    return sched;
+}
 
 BatchSpecMode batch_spec_mode() noexcept {
     static const BatchSpecMode mode = [] {
         const char* env = std::getenv("QWENGINE_BATCH_SPEC_MODE");
-        if (env == nullptr || env[0] == '\0') return BatchSpecMode::Auto;
+        if (env == nullptr || env[0] == '\0') return BatchSpecMode::V2Agg;
         const std::string_view sv(env);
+        if (sv == "v2_agg" || sv == "auto") return BatchSpecMode::V2Agg;
+        if (sv == "v2_t8mid") return BatchSpecMode::V2T8Mid;
+        if (sv == "v2_t8all") return BatchSpecMode::V2T8All;
         if (sv == "spec4_hi") return BatchSpecMode::Spec4Hi;
         if (sv == "nospec_24") return BatchSpecMode::Nospec24;
         if (sv == "spec2_16") return BatchSpecMode::Spec2_16;
-        return BatchSpecMode::Auto;
+        return BatchSpecMode::V2Agg;
     }();
     return mode;
 }
 
 int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
     if (default_spec_width <= 1) return 1;
+    const auto& custom = custom_spec_schedule();
+    if (!custom.empty()) {
+        int width = custom.back().width;
+        for (const auto& e : custom) {
+            if (active_dec <= e.max_b) {
+                width = e.width;
+                break;
+            }
+        }
+        return std::clamp(width, 1, default_spec_width);
+    }
     int width = default_spec_width;
     switch (batch_spec_mode()) {
-    case BatchSpecMode::Auto:
+    case BatchSpecMode::V2Agg:
+        width = (active_dec <= 1) ? 8 : 4;
+        break;
+    case BatchSpecMode::V2T8Mid:
+        width = (active_dec <= 4) ? 8 : 4;
+        break;
+    case BatchSpecMode::V2T8All:
+        width = 8;
+        break;
     case BatchSpecMode::Spec4Hi:
         if (active_dec >= 9) width = 4;
         else if (active_dec >= 5) width = 1;
@@ -1181,13 +1236,22 @@ StepPlan Scheduler::build_decode_step() {
             spec_width = 1;
         }
 
-        // BatchStepRunner executes in T_bucket in {1, 2, 4, 8} columns, so ensure KV pages cover the
-        // full bucket span [pos .. pos + bucket_width) to prevent out-of-range block table reads.
+        // BatchStepRunner coalesces mixed spec_widths into the widest active bucket <= batch_spec_width
+        // (whenever context permits), so ensure KV pages cover the full coalesced bucket span.
+        const int batch_bucket_width =
+            (batch_spec_width <= 1) ? 1
+                                    : (batch_spec_width <= 2 ? 2 : (batch_spec_width <= 4 ? 4 : 8));
         const int bucket_width =
             (spec_width <= 1) ? 1 : (spec_width <= 2 ? 2 : (spec_width <= 4 ? 4 : 8));
+        const bool fits_batch_bucket =
+            (batch_spec_width > 1) &&
+            (config_.max_context == 0u ||
+             req.pos + static_cast<std::uint32_t>(batch_bucket_width) <= config_.max_context);
+        const int alloc_bucket_width =
+            fits_batch_bucket ? std::max(bucket_width, batch_bucket_width) : bucket_width;
         const std::size_t current_pages = req.block_table.size();
         const std::size_t max_end_pos =
-            static_cast<std::size_t>(req.pos) + static_cast<std::size_t>(bucket_width);
+            static_cast<std::size_t>(req.pos) + static_cast<std::size_t>(alloc_bucket_width);
         const std::size_t target_pages =
             (max_end_pos + static_cast<std::size_t>(kPageSize) - 1u) /
             static_cast<std::size_t>(kPageSize);

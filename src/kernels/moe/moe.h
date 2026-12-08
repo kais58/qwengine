@@ -116,4 +116,16 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
                  const MoeNextGrNorm* next_gr = nullptr, __nv_bfloat16* y_partial_out = nullptr,
                  cudaEvent_t y_shared_ready = nullptr);
 
+// Split entrypoints for overlapping shared-expert GEMMs on `aux_stream` with routed MoE:
+//   1. `moe_prefill_routed` computes routing + grouped Up/Down into `ws.down` and `ws.wts`.
+//   2. `moe_prefill_combine` combines `ws.down`, `ws.wts`, and `y_shared` into `X` or `y_partial_out`.
+void moe_prefill_routed(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
+                        std::int32_t T, const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
+                        cudaStream_t stream);
+
+void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
+                         const MoePrefillWorkspace& ws, cudaStream_t stream,
+                         const MoeNextGrNorm* next_gr = nullptr,
+                         __nv_bfloat16* y_partial_out = nullptr);
+
 }  // namespace qwengine::kernels

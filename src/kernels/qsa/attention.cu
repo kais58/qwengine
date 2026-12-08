@@ -491,10 +491,10 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     // Programmatic dependent (pdl.cuh): everything it reads comes from earlier kernels.
     pdl_trigger();
     pdl_wait();
-    q        = pdl_coherent(q);
-    qkv      = pdl_coherent(qkv);
-    selected = pdl_coherent(selected);
-    counts   = pdl_coherent(counts);
+    q = pdl_coherent(q);
+    qkv = pdl_coherent(qkv);
+    if (selected != nullptr) selected = pdl_coherent(selected);
+    if (counts != nullptr) counts = pdl_coherent(counts);
     const int thread  = static_cast<int>(threadIdx.x);
     const int warp    = thread >> 5;
     const int lane    = thread & 31;
@@ -529,8 +529,10 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             ? (block_tables + static_cast<std::int64_t>(token / tokens_per_seq) * max_pages_per_seq)
             : block_tables;
 
-    const KeyList list      = make_key_list(pos, counts[token]);
-    const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
+    const KeyList list = make_key_list(pos, counts != nullptr ? counts[token] : 0);
+    const std::int32_t* sel =
+        selected != nullptr ? (selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks)
+                            : nullptr;
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
     const int per_split     = (chunks + splits - 1) / splits;
     const int chunk_begin   = split * per_split;
@@ -875,10 +877,16 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
 
     const std::int32_t p0    = positions[t0];
     const std::int32_t p1    = has_t1 ? positions[t1] : -1;
-    const KeyList list0      = make_key_list(p0, counts[t0]);
-    const KeyList list1      = has_t1 ? make_key_list(p1, counts[t1]) : KeyList{0, 0, 0, true};
-    const std::int32_t* sel0 = selected + static_cast<std::int64_t>(t0) * qsa::kTopBlocks;
-    const std::int32_t* sel1 = has_t1 ? (selected + static_cast<std::int64_t>(t1) * qsa::kTopBlocks) : nullptr;
+    const KeyList list0      = make_key_list(p0, counts != nullptr ? counts[t0] : 0);
+    const KeyList list1 =
+        has_t1 ? make_key_list(p1, counts != nullptr ? counts[t1] : 0) : KeyList{0, 0, 0, true};
+    const std::int32_t* sel0 =
+        selected != nullptr ? (selected + static_cast<std::int64_t>(t0) * qsa::kTopBlocks)
+                            : nullptr;
+    const std::int32_t* sel1 =
+        (has_t1 && selected != nullptr)
+            ? (selected + static_cast<std::int64_t>(t1) * qsa::kTopBlocks)
+            : nullptr;
     const bool both_dense    = list0.dense && list1.dense;
 
     for (int row = warp; row < 16; row += kWarps) {
@@ -1223,6 +1231,417 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     }
 }
 
+template <QsaKvFormat Format, int KvHeads>
+__global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
+    qsa_attention_pair_packed_kernel(KvPlanes cache, const __nv_bfloat16* __restrict__ q,
+                                     const __nv_bfloat16* __restrict__ qkv,
+                                     const std::int32_t* __restrict__ positions,
+                                     const std::int32_t* __restrict__ selected,
+                                     const std::int32_t* __restrict__ counts,
+                                     QsaPackedSeqTable table, __nv_bfloat16* __restrict__ out) {
+    static_assert(kHalfGroup && Format != QsaKvFormat::BF16);
+    using Geometry = qsa::TpGeometry<KvHeads>;
+    using E        = Elem<Format>;
+    using T        = typename E::type;
+    const int seq  = static_cast<int>(blockIdx.z);
+    if (seq >= table.num_seqs) return;
+    const QsaPackedSeqDesc desc = table.seqs[seq];
+    const int local_t0          = static_cast<int>(blockIdx.x) * 2;
+    if (local_t0 >= desc.length) return;
+    const bool has_t1                      = (local_t0 + 1) < desc.length;
+    const int t0                           = desc.offset + local_t0;
+    const int t1                           = t0 + 1;
+    const std::int32_t* const block_table  = desc.block_table;
+
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    T* sq          = reinterpret_cast<T*>(smem + PairSharedLayout::q);
+    T* sk          = reinterpret_cast<T*>(smem + PairSharedLayout::k);
+    T* sv          = reinterpret_cast<T*>(smem + (Format == QsaKvFormat::K8V8
+                                                      ? PairSharedLayout::k
+                                                      : PairSharedLayout::v_k8v4));
+    constexpr int kExtra = Format == QsaKvFormat::K8V8 ? 0 : (kChunkKeys * kStride * 2);
+    float* ss      = reinterpret_cast<float*>(smem + PairSharedLayout::s + kExtra);
+    T* sp          = reinterpret_cast<T*>(smem + PairSharedLayout::p + kExtra);
+    int* spos      = reinterpret_cast<int*>(smem + PairSharedLayout::pos + kExtra);
+    int* smask     = reinterpret_cast<int*>(smem + PairSharedLayout::mask + kExtra);
+    float* salpha  = reinterpret_cast<float*>(smem + PairSharedLayout::alpha + kExtra);
+    float* sl      = reinterpret_cast<float*>(smem + PairSharedLayout::l + kExtra);
+    float* skscale = reinterpret_cast<float*>(smem + PairSharedLayout::kscale + kExtra);
+    float* svscale = reinterpret_cast<float*>(smem + PairSharedLayout::vscale + kExtra);
+    float* su_cur  = reinterpret_cast<float*>(smem + PairSharedLayout::u_cur + kExtra);
+    int* sstate    = reinterpret_cast<int*>(smem + PairSharedLayout::state + kExtra);
+    int* ssel0     = reinterpret_cast<int*>(smem + PairSharedLayout::sel0 + kExtra);
+    int* ssel1     = reinterpret_cast<int*>(smem + PairSharedLayout::sel1 + kExtra);
+    float* sqscale = reinterpret_cast<float*>(smem + PairSharedLayout::qscale + kExtra);
+
+    const int thread  = static_cast<int>(threadIdx.x);
+    const int warp    = thread >> 5;
+    const int lane    = thread & 31;
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int g       = lane >> 2;
+    const int c       = lane & 3;
+
+    const std::int32_t p0    = positions[t0];
+    const std::int32_t p1    = has_t1 ? positions[t1] : -1;
+    const KeyList list0      = make_key_list(p0, counts != nullptr ? counts[t0] : 0);
+    const KeyList list1 =
+        has_t1 ? make_key_list(p1, counts != nullptr ? counts[t1] : 0) : KeyList{0, 0, 0, true};
+    const std::int32_t* sel0 =
+        selected != nullptr ? (selected + static_cast<std::int64_t>(t0) * qsa::kTopBlocks)
+                            : nullptr;
+    const std::int32_t* sel1 =
+        (has_t1 && selected != nullptr)
+            ? (selected + static_cast<std::int64_t>(t1) * qsa::kTopBlocks)
+            : nullptr;
+    const bool both_dense = list0.dense && list1.dense;
+
+    for (int row = warp; row < 16; row += kWarps) {
+        const bool is_t1 = row >= 8;
+        const int hrow   = row & 7;
+        float values[8];
+        if ((!is_t1 || has_t1) && hrow < qsa::kGroup) {
+            const int tok = is_t1 ? t1 : t0;
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(tok) * Geometry::kHeads +
+                     kv_head * qsa::kGroup + hrow) *
+                        kD;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
+            normalized_hadamard_d256_inplace(values, lane);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = 0.0f;
+        }
+        float q_sc = 1.0f;
+        if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
+            float l1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) l1 += fabsf(values[r]);
+            l1   = warp_sum(l1);
+            q_sc = fmaxf(1.0f, l1 * (448.0f / 58000.0f));
+        }
+        const float inv_qsc = 1.0f / q_sc;
+        if (lane == 0) sqscale[row] = q_sc;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            sq[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_qsc);
+        }
+    }
+    if (thread == 0) {
+        sstate[0] = 0;
+        sstate[1] = 0;
+        sstate[2] = 0;
+        sstate[3] = -32;
+        sstate[4] = -32;
+    }
+    __syncthreads();
+
+    float o[8][4]         = {};
+    const int srow        = thread >> 3;
+    const int ssub        = thread & 7;
+    float m_run           = -INFINITY;
+    float l_run           = 0.0f;
+    float u_run           = 1.0f;
+    const int dense_total = both_dense ? (max(p0, p1) + 1) : 0;
+
+    for (int dense_base = 0;; dense_base += kChunkKeys) {
+        __syncthreads();
+        if (both_dense) {
+            if (dense_base >= dense_total) break;
+            if (thread < kChunkKeys) {
+                const int pos = dense_base + thread;
+                if (pos < dense_total) {
+                    spos[thread]  = pos;
+                    smask[thread] = (pos <= p0 ? 1 : 0) | ((has_t1 && pos <= p1) ? 2 : 0);
+                } else {
+                    spos[thread]  = -1;
+                    smask[thread] = 0;
+                }
+            }
+            __syncthreads();
+        } else {
+            {
+                const int cur_b0 = sstate[0] >> 2;
+                const int cur_b1 = sstate[1] >> 2;
+                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys &&
+                                   (cur_b0 - sstate[3] > 24);
+                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys &&
+                                   (cur_b1 - sstate[4] > 24);
+                if (need0 && thread < 32) {
+                    const int bi  = cur_b0 + thread;
+                    ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
+                }
+                if (need1 && thread >= 32 && thread < 64) {
+                    const int lane1 = thread - 32;
+                    const int bi    = cur_b1 + lane1;
+                    ssel1[lane1]    = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
+                }
+                if (need0 || need1) {
+                    __syncthreads();
+                    if (thread == 0) {
+                        if (need0) sstate[3] = cur_b0;
+                        if (need1) sstate[4] = cur_b1;
+                    }
+                }
+            }
+            if (thread == 0) {
+                int i0          = sstate[0];
+                int i1          = sstate[1];
+                const int base0 = sstate[3];
+                const int base1 = sstate[4];
+                auto pos0       = [&](int i) {
+                    if (!list0.dense && i < list0.selected_keys) {
+                        const int bi  = i >> 2;
+                        const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
+                        return blk * qsa::kBlock + (i & 3);
+                    }
+                    return list0.position(sel0, i);
+                };
+                auto pos1 = [&](int i) {
+                    if (!list1.dense && i < list1.selected_keys) {
+                        const int bi  = i >> 2;
+                        const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
+                        return blk * qsa::kBlock + (i & 3);
+                    }
+                    return list1.position(sel1, i);
+                };
+                int n = 0;
+                while (n + qsa::kBlock <= kChunkKeys &&
+                       ((!list0.dense && i0 < list0.selected_keys) ||
+                        (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
+                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+                    const bool blk0 =
+                        !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
+                    const bool blk1 =
+                        has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
+                    if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
+                        i0 += 4;
+                        n += 4;
+                    } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
+                        i1 += 4;
+                        n += 4;
+                    } else if (k0 == k1 && blk0 && blk1) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
+                        i0 += 4;
+                        i1 += 4;
+                        n += 4;
+                    } else {
+                        const int km = k0 < k1 ? k0 : k1;
+                        int mk       = 0;
+                        if (k0 == km) { mk |= 1; ++i0; }
+                        if (k1 == km) { mk |= 2; ++i1; }
+                        spos[n]  = km;
+                        smask[n] = mk;
+                        ++n;
+                    }
+                }
+                while (n < kChunkKeys) {
+                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+                    if (k0 == INT_MAX && k1 == INT_MAX) break;
+                    const int km = k0 < k1 ? k0 : k1;
+                    int mk       = 0;
+                    if (k0 == km) { mk |= 1; ++i0; }
+                    if (k1 == km) { mk |= 2; ++i1; }
+                    spos[n]  = km;
+                    smask[n] = mk;
+                    ++n;
+                }
+                for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
+                sstate[0] = i0;
+                sstate[1] = i1;
+                sstate[2] = n;
+            }
+            __syncthreads();
+            if (sstate[2] == 0) break;
+        }
+        int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            fetch_k8v8_v_scales<KvHeads>(cache, kv_head, spos, block_table, svscale, thread);
+            load_k8v8_half<true, KvHeads>(cache, kv_head, spos, block_table, sk, skscale, thread);
+            fetch_k8v8_v_codes<KvHeads>(cache, kv_head, spos, block_table, v_codes, thread);
+        } else {
+            load_chunk<Format, KvHeads>(cache, kv_head, spos, block_table, sk, sv, skscale, svscale,
+                                        thread);
+        }
+
+        {
+            float acc[4] = {};
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                unsigned d0 = 0u, d1 = 0u;
+#pragma unroll
+                for (int ksub = 0; ksub < kD / 32; ksub += 2) {
+                    const int ks  = half * (kD / 32) + ksub;
+                    const int key = warp * 8 + (lane & 7);
+                    const int col = ks * 16 + (lane >> 3) * 8;
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                    unsigned qa0[4], qa1[4];
+                    const int qrow = lane & 15;
+                    const int qsub = (lane >> 4) * 8;
+                    ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3],
+                                smem_addr(sq + qrow * kStride + ks * 16 + qsub));
+                    ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3],
+                                smem_addr(sq + qrow * kStride + (ks + 1) * 16 + qsub));
+                    if (ksub == 0) {
+                        mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1);
+                    } else {
+                        mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1, d0, d1);
+                    }
+                    mma_f16_f16acc(d0, d1, qa1[0], qa1[1], qa1[2], qa1[3], b2, b3, d0, d1);
+                }
+                const float2 f0 = E::unpack(d0);
+                const float2 f1 = E::unpack(d1);
+                acc[0] += f0.x;
+                acc[1] += f0.y;
+                acc[2] += f1.x;
+                acc[3] += f1.y;
+            }
+            const int key   = warp * 8 + 2 * c;
+            const float sc0 = kScaleLog2 * skscale[key];
+            const float sc1 = kScaleLog2 * skscale[key + 1];
+            const float qs0 = sqscale[g];
+            const float qs1 = sqscale[g + 8];
+            const int m0    = smask[key];
+            const int m1    = smask[key + 1];
+            store_vec(ss + g * kSStride + key,
+                      make_float2((m0 & 1) ? acc[0] * (sc0 * qs0) : -INFINITY,
+                                  (m1 & 1) ? acc[1] * (sc1 * qs0) : -INFINITY));
+            store_vec(ss + (g + 8) * kSStride + key,
+                      make_float2((m0 & 2) ? acc[2] * (sc0 * qs1) : -INFINITY,
+                                  (m1 & 2) ? acc[3] * (sc1 * qs1) : -INFINITY));
+        }
+        __syncthreads();
+
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            unpack_k8v8_codes(v_codes, sv, thread);
+        }
+
+        {
+            const float4 a    = load_vec<float4>(ss + srow * kSStride + ssub * 4);
+            const float s4[4] = {a.x, a.y, a.z, a.w};
+            float m_local     = fmaxf(fmaxf(s4[0], s4[1]), fmaxf(s4[2], s4[3]));
+            m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 1));
+            m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 2));
+            m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 4));
+            const float m_new = fmaxf(m_run, m_local);
+            const float alpha = (m_new == -INFINITY) ? 1.0f : exp2_approx(m_run - m_new);
+            float p[4];
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                p[i] = (s4[i] == -INFINITY) ? 0.0f : exp2_approx(s4[i] - m_new);
+                sum += p[i];
+            }
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 1);
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 2);
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 4);
+            l_run           = l_run * alpha + sum;
+            m_run           = m_new;
+            float alpha_out = alpha;
+            if constexpr (Format == QsaKvFormat::K8V8) {
+                float u = warp_max(svscale[lane]);
+                if (u == 0.0f) u = u_run;
+                const float inv_u = 1.0f / u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
+                alpha_out = alpha * (u_run * inv_u);
+                u_run     = u;
+            }
+            store_vec(sp + srow * kPStride + ssub * 4,
+                      make_uint2(E::pack(p[0], p[1]), E::pack(p[2], p[3])));
+            if (ssub == 0) salpha[srow] = alpha_out;
+            if (thread == 0) *su_cur = u_run;
+        }
+        __syncthreads();
+
+        {
+            const float alpha0 = salpha[g];
+            const float alpha1 = salpha[g + 8];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o[nt][0] *= alpha0;
+                o[nt][1] *= alpha0;
+                o[nt][2] *= alpha1;
+                o[nt][3] *= alpha1;
+            }
+            unsigned pa[2][4];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int offset = (lane & 15) * kPStride + kk * 16 + (lane >> 4) * 8;
+                ldmatrix_x4(pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], smem_addr(sp + offset));
+            }
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                const int dim = warp * 64 + np * 16 + ((lane >> 4) << 3);
+                const int k0  = (lane & 7) + (((lane >> 3) & 1) << 3);
+                unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+                ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + k0 * kStride + dim));
+                ldmatrix_x4_t(b4, b5, b6, b7, smem_addr(sv + (k0 + 16) * kStride + dim));
+                if constexpr (Format == QsaKvFormat::K8V8) {
+                    unsigned d0, d1, d2, d3;
+                    mma_f16_f16acc(d0, d1, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
+                    mma_f16_f16acc(d2, d3, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b2, b3);
+                    mma_f16_f16acc(d0, d1, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b4, b5, d0, d1);
+                    mma_f16_f16acc(d2, d3, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b6, b7, d2, d3);
+                    const float2 f0 = E::unpack(d0), f1 = E::unpack(d1);
+                    const float2 f2 = E::unpack(d2), f3 = E::unpack(d3);
+                    o[2 * np][0] += f0.x;
+                    o[2 * np][1] += f0.y;
+                    o[2 * np][2] += f1.x;
+                    o[2 * np][3] += f1.y;
+                    o[2 * np + 1][0] += f2.x;
+                    o[2 * np + 1][1] += f2.y;
+                    o[2 * np + 1][2] += f3.x;
+                    o[2 * np + 1][3] += f3.y;
+                } else {
+                    E::mma(o[2 * np], pa[0], b0, b1);
+                    E::mma(o[2 * np + 1], pa[0], b2, b3);
+                    E::mma(o[2 * np], pa[1], b4, b5);
+                    E::mma(o[2 * np + 1], pa[1], b6, b7);
+                }
+            }
+        }
+    }
+
+    if (ssub == 0) sl[srow] = l_run;
+    __syncthreads();
+    float* so  = reinterpret_cast<float*>(sk);
+    float inv0 = 1.0f / sl[g];
+    float inv1 = has_t1 ? (1.0f / sl[g + 8]) : 0.0f;
+    if constexpr (Format == QsaKvFormat::K8V8) {
+        const float u_final = *su_cur;
+        inv0                = u_final / sl[g];
+        if (has_t1) inv1    = u_final / sl[g + 8];
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int dim = warp * 64 + nt * 8 + 2 * c;
+        store_vec(so + g * kOStride + dim, make_float2(o[nt][0] * inv0, o[nt][1] * inv0));
+        if (has_t1) {
+            store_vec(so + (g + 8) * kOStride + dim, make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
+        }
+    }
+    __syncthreads();
+    const int out_rows = has_t1 ? 16 : qsa::kGroup;
+    for (int row = warp; row < out_rows; row += kWarps) {
+        const int hrow = row & 7;
+        if (hrow >= qsa::kGroup) continue;
+        float values[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] = so[row * kOStride + lane + 32 * r];
+        store_output_row<Format, KvHeads>(values, (row >= 8) ? t1 : t0,
+                                          kv_head * qsa::kGroup + hrow, qkv, out, lane);
+    }
+}
+
 // Split-K merge: one CTA per (token, query head); thread d owns output dim d. Every split's
 // partial (empty splits wrote zeros) is loaded up front, independent of the split weights that
 // warp 0 forms meanwhile, so the kernel pays about two global-load latencies.
@@ -1352,6 +1771,12 @@ void init_attention_attributes() {
                 CUDA_CHECK(cudaFuncSetAttribute(qsa_attention_pair_kernel<QsaKvFormat::K8V4, 1>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 PairSharedLayout::bytes));
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V4, 2>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, PairSharedLayout::bytes));
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V4, 1>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, PairSharedLayout::bytes));
             }
         }
         for (const void* kernel : kernels) {
@@ -1545,6 +1970,77 @@ void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
         dispatch_format<1>(cache, q, qkv, positions, selected, counts, block_tables,
                            max_pages_per_seq, T_per_seq, false, total_tokens, splits, part_o,
                            part_ml, out, stream);
+    }
+}
+
+void qsa_attention_packed(const QsaKvCache& cache, const __nv_bfloat16* q,
+                          const __nv_bfloat16* qkv, const int32_t* positions,
+                          const int32_t* selected, const int32_t* counts,
+                          const QsaPackedSeqTable& table, void* workspace, size_t workspace_bytes,
+                          __nv_bfloat16* out, cudaStream_t stream) {
+    if (table.num_seqs <= 0) return;
+    if (table.num_seqs > kQsaMaxPackedSeqs) {
+        throw std::invalid_argument("qsa_attention_packed: num_seqs exceeds kQsaMaxPackedSeqs");
+    }
+    if (cache.kv_heads != 1 && cache.kv_heads != 2) {
+        throw std::invalid_argument("qsa_attention_packed: kv_heads must be 1 or 2");
+    }
+    init_attention_attributes();
+    int32_t max_tk = 0;
+    for (int32_t si = 0; si < table.num_seqs; ++si) {
+        max_tk = std::max(max_tk, table.seqs[si].length);
+    }
+    if (max_tk <= 0) return;
+    if constexpr (kHalfGroup) {
+        if (cache.format == QsaKvFormat::K8V8 || cache.format == QsaKvFormat::K8V4) {
+            const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
+            const dim3 pair_grid(static_cast<unsigned>((max_tk + 1) / 2),
+                                 static_cast<unsigned>(cache.kv_heads),
+                                 static_cast<unsigned>(table.num_seqs));
+            const std::size_t smem = (cache.format == QsaKvFormat::K8V8)
+                                         ? PairSharedLayout::bytes_k8v8
+                                         : PairSharedLayout::bytes;
+            if (cache.format == QsaKvFormat::K8V8) {
+                if (cache.kv_heads == 2) {
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V8, 2>
+                        <<<pair_grid, dim3(kThreads), smem, stream>>>(
+                            planes, q, qkv, positions, selected, counts, table, out);
+                } else {
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V8, 1>
+                        <<<pair_grid, dim3(kThreads), smem, stream>>>(
+                            planes, q, qkv, positions, selected, counts, table, out);
+                }
+            } else {
+                if (cache.kv_heads == 2) {
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V4, 2>
+                        <<<pair_grid, dim3(kThreads), smem, stream>>>(
+                            planes, q, qkv, positions, selected, counts, table, out);
+                } else {
+                    qsa_attention_pair_packed_kernel<QsaKvFormat::K8V4, 1>
+                        <<<pair_grid, dim3(kThreads), smem, stream>>>(
+                            planes, q, qkv, positions, selected, counts, table, out);
+                }
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    const int64_t qkv_ld = cache.kv_heads == 2 ? qsa::TpGeometry<2>::kQkvLd
+                                               : qsa::TpGeometry<1>::kQkvLd;
+    const int64_t out_ld = cache.kv_heads == 2 ? qsa::TpGeometry<2>::kOutLd
+                                               : qsa::TpGeometry<1>::kOutLd;
+    const int64_t q_ld   = static_cast<int64_t>(cache.kv_heads * qsa::kGroup) * kD;
+    for (int32_t si = 0; si < table.num_seqs; ++si) {
+        const auto& desc = table.seqs[si];
+        if (desc.length <= 0) continue;
+        const int32_t* seq_sel =
+            selected != nullptr ? (selected + static_cast<int64_t>(desc.offset) * qsa::kTopBlocks)
+                                : nullptr;
+        const int32_t* seq_cnt = counts != nullptr ? (counts + desc.offset) : nullptr;
+        qsa_attention(cache, q + static_cast<int64_t>(desc.offset) * q_ld,
+                      qkv + static_cast<int64_t>(desc.offset) * qkv_ld, positions + desc.offset,
+                      seq_sel, seq_cnt, desc.length, workspace, workspace_bytes,
+                      out + static_cast<int64_t>(desc.offset) * out_ld, stream, desc.block_table);
     }
 }
 

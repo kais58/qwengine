@@ -1025,15 +1025,18 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
     const SamplingConfig* __restrict__ cfg_ptr, std::int32_t slots,
     std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out,
     std::int32_t slot_base) {
-    const int r = static_cast<int>(threadIdx.x);  // 0..255 (full selector rank = 256)
+    static_assert(kDflashSelectorTopK == 16 && kDflashSelectorRank == 256);
+    const int r    = static_cast<int>(threadIdx.x);
+    const int warp = r >> 5;
+    const int lane = r & 31;
 
-    __shared__ float warp_smem[8];
+    __shared__ alignas(16) float s_pg[kDflashSelectorRank];
     __shared__ float scores[kDflashSelectorTopK];
     __shared__ std::int32_t s_pred;
     __shared__ std::int32_t s_cids[kDflashSelectorTopK];
 
-    const SamplingConfig cfg   = *cfg_ptr;
-    const bool greedy          = !(cfg.temperature > 0.0f);
+    const SamplingConfig cfg    = *cfg_ptr;
+    const bool greedy           = !(cfg.temperature > 0.0f);
     const std::int32_t frontier = *frontier_dev;
     const std::uint32_t seq     = seq_dev ? *seq_dev : 0u;
 
@@ -1045,23 +1048,38 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
         if (r < kDflashSelectorTopK) {
             s_cids[r] = topk_ids[i * kDflashSelectorTopK + r];
         }
+        s_pg[r] = __bfloat162float(
+                      pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
+                  g_proj[i * kDflashSelectorRank + r];
         __syncthreads();
 
-        const float p_g = __bfloat162float(
-                              pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
-                          g_proj[i * kDflashSelectorRank + r];
-
-        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+        const float4 pg0 = *reinterpret_cast<const float4*>(s_pg + lane * 8);
+        const float4 pg1 = *reinterpret_cast<const float4*>(s_pg + lane * 8 + 4);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int c            = warp * 2 + k;
             const std::int32_t cid = s_cids[c];
-            const float prod =
-                p_g * __bfloat162float(
-                          succ_cb[static_cast<std::int64_t>(cid) * kDflashSelectorRank + r]);
-            const float dot = block_sum_256(prod, warp_smem);
-            if (r == 0) {
+            const uint4 sv         = *reinterpret_cast<const uint4*>(
+                succ_cb + static_cast<std::int64_t>(cid) * kDflashSelectorRank + lane * 8);
+            const auto* sb  = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const float2 f0 = __bfloat1622float2(sb[0]);
+            const float2 f1 = __bfloat1622float2(sb[1]);
+            const float2 f2 = __bfloat1622float2(sb[2]);
+            const float2 f3 = __bfloat1622float2(sb[3]);
+            float acc       = pg0.x * f0.x;
+            acc             = fmaf(pg0.y, f0.y, acc);
+            acc             = fmaf(pg0.z, f1.x, acc);
+            acc             = fmaf(pg0.w, f1.y, acc);
+            acc             = fmaf(pg1.x, f2.x, acc);
+            acc             = fmaf(pg1.y, f2.y, acc);
+            acc             = fmaf(pg1.z, f3.x, acc);
+            acc             = fmaf(pg1.w, f3.y, acc);
+            const float dot = df_warp_sum(acc);
+            if (lane == 0) {
                 scores[c] = topk_vals[i * kDflashSelectorTopK + c] + dot;
             }
-            __syncthreads();
         }
+        __syncthreads();
 
         if (r == 0) {
             int best = 0;
@@ -1125,6 +1143,59 @@ __global__ void dflash_context_kv_write_batched_kernel(
         static_cast<std::int64_t>(ring_slot) * kDflashKvDim;
     const __nv_bfloat16* row =
         kv_raw + (static_cast<std::int64_t>(seq) * T_per_seq + t) * (2 * kDflashKvDim);
+
+    if (head >= kDflashKvHeads) {
+        const int vh             = head - kDflashKvHeads;
+        const __nv_bfloat16* src = row + kDflashKvDim + vh * kDflashHeadDim;
+        __nv_bfloat16* dst       = v_ring_pool + ring_base + vh * kDflashHeadDim;
+        dst[tid]                 = src[tid];
+        dst[tid + 64]            = src[tid + 64];
+        return;
+    }
+
+    __shared__ float warp_ss[2];
+    const __nv_bfloat16* src = row + head * kDflashHeadDim;
+    const float x0           = __bfloat162float(src[tid]);
+    const float x1           = __bfloat162float(src[tid + 64]);
+    const float ss           = warp_sum(x0 * x0 + x1 * x1);
+    const int lane           = tid & 31;
+    const int warp           = tid >> 5;
+    if (lane == 0) warp_ss[warp] = ss;
+    __syncthreads();
+    const float rstd = rsqrtf((warp_ss[0] + warp_ss[1]) * (1.0f / float(kDflashHeadDim)) + eps);
+
+    const float n0 = x0 * rstd * __bfloat162float(k_norm_w[tid]);
+    const float n1 = x1 * rstd * __bfloat162float(k_norm_w[tid + 64]);
+    float s, c;
+    rope_sincos(pos, tid, s, c);
+
+    __nv_bfloat16* dst = k_ring_pool + ring_base + head * kDflashHeadDim;
+    dst[tid]           = __float2bfloat16(n0 * c - n1 * s);
+    dst[tid + 64]      = __float2bfloat16(n1 * c + n0 * s);
+}
+
+__global__ void dflash_context_kv_write_packed_kernel(
+    const __nv_bfloat16* __restrict__ kv_raw, const __nv_bfloat16* __restrict__ k_norm_w,
+    DflashPackedSeqTable table, std::int32_t ring_cap, std::int32_t ring_mask, float eps,
+    __nv_bfloat16* __restrict__ k_ring_pool, __nv_bfloat16* __restrict__ v_ring_pool) {
+    const int head = static_cast<int>(blockIdx.y);  // 0,1 = K; 2,3 = V
+    const int seq  = static_cast<int>(blockIdx.z);
+    const int tid  = static_cast<int>(threadIdx.x); // 0..63
+    if (seq >= table.num_seqs) return;
+    const DflashPackedSeqDesc desc = table.seqs[seq];
+    if (desc.active_slot < 0 || desc.start_pos < 0 || desc.length <= 0) return;
+
+    const int t_start = desc.length > ring_cap ? (desc.length - ring_cap) : 0;
+    const int t       = t_start + static_cast<int>(blockIdx.x);
+    if (t >= desc.length) return;
+
+    const std::int32_t pos       = desc.start_pos + t;
+    const std::int32_t ring_slot = pos & ring_mask;
+    const std::int64_t ring_base =
+        static_cast<std::int64_t>(desc.active_slot) * ring_cap * kDflashKvDim +
+        static_cast<std::int64_t>(ring_slot) * kDflashKvDim;
+    const __nv_bfloat16* row =
+        kv_raw + static_cast<std::int64_t>(desc.offset + t) * (2 * kDflashKvDim);
 
     if (head >= kDflashKvHeads) {
         const int vh             = head - kDflashKvHeads;
@@ -1243,7 +1314,8 @@ __global__ void dflash_conv_finish_add_rmsnorm_batched_kernel(
     const __nv_bfloat16* __restrict__ sub_out, const __nv_bfloat16* __restrict__ proj_out,
     const __nv_bfloat16* __restrict__ base_kernel, __nv_bfloat16* __restrict__ residual_inout,
     const __nv_bfloat16* __restrict__ norm_w, std::int32_t block_size,
-    std::int32_t norm_start_row, float eps, __nv_bfloat16* __restrict__ norm_out) {
+    std::int32_t norm_start_row, std::int32_t norm_end_row, float eps,
+    __nv_bfloat16* __restrict__ norm_out) {
     const int t            = static_cast<int>(blockIdx.x);
     const int seq          = static_cast<int>(blockIdx.y);
     const int tid          = static_cast<int>(threadIdx.x);
@@ -1287,7 +1359,9 @@ __global__ void dflash_conv_finish_add_rmsnorm_batched_kernel(
     }
     reinterpret_cast<uint4*>(residual_inout + row * kDflashHidden)[tid] = rnewv;
 
-    if (t < norm_start_row) return;
+    if (norm_out == nullptr || norm_w == nullptr || t < norm_start_row || t >= norm_end_row) {
+        return;
+    }
     const float rstd = rsqrtf(block_sum_256(ss, smem) * (1.0f / float(kDflashHidden)) + eps);
     const uint4 wv   = reinterpret_cast<const uint4*>(norm_w)[tid];
     const auto* wb   = reinterpret_cast<const __nv_bfloat16*>(&wv);
@@ -1297,7 +1371,7 @@ __global__ void dflash_conv_finish_add_rmsnorm_batched_kernel(
     for (int i = 0; i < 8; ++i) {
         nob[i] = __float2bfloat16(svals[i] * rstd * __bfloat162float(wb[i]));
     }
-    const std::int64_t norm_rows_per_seq = block_size - norm_start_row;
+    const std::int64_t norm_rows_per_seq = norm_end_row - norm_start_row;
     const std::int64_t out_row =
         static_cast<std::int64_t>(seq) * norm_rows_per_seq + (t - norm_start_row);
     reinterpret_cast<uint4*>(norm_out + out_row * kDflashHidden)[tid] = nov;
@@ -1640,28 +1714,37 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_batched_kernel(
     const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
     const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
     const SamplingConfig* __restrict__ cfg_ptr, bool per_seq_config, std::int32_t slots,
-    std::int32_t* __restrict__ drafts_out_all, DraftDistribution* __restrict__ dists_out_all,
-    std::int32_t slot_base) {
-    const int seq = static_cast<int>(blockIdx.x);
-    const int r   = static_cast<int>(threadIdx.x);
+    std::int32_t out_stride, std::int32_t* __restrict__ drafts_out_all,
+    DraftDistribution* __restrict__ dists_out_all, std::int32_t slot_base) {
+    static_assert(kDflashSelectorTopK == 16 && kDflashSelectorRank == 256);
+    const int seq  = static_cast<int>(blockIdx.x);
+    const int r    = static_cast<int>(threadIdx.x);
+    const int warp = r >> 5;
+    const int lane = r & 31;
 
-    const std::int64_t row_off    = static_cast<std::int64_t>(seq) * slots;
-    const float* topk_vals        = topk_vals_all + row_off * kDflashSelectorTopK;
-    const std::int32_t* topk_ids  = topk_ids_all + row_off * kDflashSelectorTopK;
-    const float* g_proj           = g_proj_all + row_off * kDflashSelectorRank;
-    std::int32_t* drafts_out      = drafts_out_all + row_off;
-    DraftDistribution* dists_out  = dists_out_all ? (dists_out_all + row_off) : nullptr;
+    const std::int64_t row_off   = static_cast<std::int64_t>(seq) * slots;
+    const std::int64_t out_off   = static_cast<std::int64_t>(seq) * out_stride;
+    const float* topk_vals       = topk_vals_all + row_off * kDflashSelectorTopK;
+    const std::int32_t* topk_ids = topk_ids_all + row_off * kDflashSelectorTopK;
+    const float* g_proj          = g_proj_all + row_off * kDflashSelectorRank;
+    std::int32_t* drafts_out     = drafts_out_all + out_off;
+    DraftDistribution* dists_out = dists_out_all ? (dists_out_all + out_off) : nullptr;
 
     const std::int32_t anc      = anchor_dev[seq];
     const std::int32_t frontier = frontier_dev[seq];
     if (anc < 0 || frontier < 0) {
-        if (r == 0 && dists_out != nullptr) {
-            for (int i = 0; i < slots; ++i) dists_out[i].n = 0;
+        if (r == 0) {
+            if (out_stride > slots) {
+                for (int i = slots; i < out_stride; ++i) drafts_out[i] = 0;
+            }
+            if (dists_out != nullptr) {
+                for (int i = 0; i < out_stride; ++i) dists_out[i].n = 0;
+            }
         }
         return;
     }
 
-    __shared__ float warp_smem[8];
+    __shared__ alignas(16) float s_pg[kDflashSelectorRank];
     __shared__ float scores[kDflashSelectorTopK];
     __shared__ std::int32_t s_pred;
     __shared__ std::int32_t s_cids[kDflashSelectorTopK];
@@ -1678,23 +1761,38 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_batched_kernel(
         if (r < kDflashSelectorTopK) {
             s_cids[r] = topk_ids[i * kDflashSelectorTopK + r];
         }
+        s_pg[r] = __bfloat162float(
+                      pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
+                  g_proj[i * kDflashSelectorRank + r];
         __syncthreads();
 
-        const float p_g = __bfloat162float(
-                              pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
-                          g_proj[i * kDflashSelectorRank + r];
-
-        for (int c = 0; c < kDflashSelectorTopK; ++c) {
+        const float4 pg0 = *reinterpret_cast<const float4*>(s_pg + lane * 8);
+        const float4 pg1 = *reinterpret_cast<const float4*>(s_pg + lane * 8 + 4);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int c            = warp * 2 + k;
             const std::int32_t cid = s_cids[c];
-            const float prod =
-                p_g * __bfloat162float(
-                          succ_cb[static_cast<std::int64_t>(cid) * kDflashSelectorRank + r]);
-            const float dot = block_sum_256(prod, warp_smem);
-            if (r == 0) {
+            const uint4 sv         = *reinterpret_cast<const uint4*>(
+                succ_cb + static_cast<std::int64_t>(cid) * kDflashSelectorRank + lane * 8);
+            const auto* sb  = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const float2 f0 = __bfloat1622float2(sb[0]);
+            const float2 f1 = __bfloat1622float2(sb[1]);
+            const float2 f2 = __bfloat1622float2(sb[2]);
+            const float2 f3 = __bfloat1622float2(sb[3]);
+            float acc       = pg0.x * f0.x;
+            acc             = fmaf(pg0.y, f0.y, acc);
+            acc             = fmaf(pg0.z, f1.x, acc);
+            acc             = fmaf(pg0.w, f1.y, acc);
+            acc             = fmaf(pg1.x, f2.x, acc);
+            acc             = fmaf(pg1.y, f2.y, acc);
+            acc             = fmaf(pg1.z, f3.x, acc);
+            acc             = fmaf(pg1.w, f3.y, acc);
+            const float dot = df_warp_sum(acc);
+            if (lane == 0) {
                 scores[c] = topk_vals[i * kDflashSelectorTopK + c] + dot;
             }
-            __syncthreads();
         }
+        __syncthreads();
 
         if (r == 0) {
             int best = 0;
@@ -1728,6 +1826,13 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_batched_kernel(
             s_pred                    = chosen;
         }
         __syncthreads();
+    }
+
+    if (r == 0 && out_stride > slots) {
+        for (int i = slots; i < out_stride; ++i) {
+            drafts_out[i] = 0;
+            if (dists_out != nullptr) dists_out[i].n = 0;
+        }
     }
 }
 
@@ -1922,12 +2027,14 @@ void dflash_conv_finish_add_rmsnorm_batched(
     const __nv_bfloat16* sub_out, const __nv_bfloat16* proj_out,
     const __nv_bfloat16* base_kernel, __nv_bfloat16* residual_inout, const __nv_bfloat16* norm_w,
     std::int32_t num_seqs, std::int32_t block_size, std::int32_t norm_start_row, float eps,
-    __nv_bfloat16* norm_out, cudaStream_t stream) {
+    __nv_bfloat16* norm_out, cudaStream_t stream, std::int32_t norm_end_row) {
     if (num_seqs <= 0 || block_size <= 0) return;
+    const std::int32_t end_row =
+        (norm_end_row > 0 && norm_end_row <= block_size) ? norm_end_row : block_size;
     dflash_conv_finish_add_rmsnorm_batched_kernel<<<dim3(unsigned(block_size), unsigned(num_seqs)),
                                                     256, 0, stream>>>(
-        sub_out, proj_out, base_kernel, residual_inout, norm_w, block_size, norm_start_row, eps,
-        norm_out);
+        sub_out, proj_out, base_kernel, residual_inout, norm_w, block_size, norm_start_row, end_row,
+        eps, norm_out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1970,11 +2077,37 @@ void dflash_select_candidates_batched(
     const std::int32_t* frontier_dev, const std::uint32_t* seq_dev, const SamplingConfig* configs,
     std::int32_t num_seqs, std::int32_t slots, std::int32_t* drafts_out,
     DraftDistribution* dists_out, cudaStream_t stream, std::int32_t slot_base,
-    bool per_seq_config) {
+    bool per_seq_config, std::int32_t out_stride) {
     if (num_seqs <= 0 || slots <= 0) return;
+    const std::int32_t eff_out_stride = out_stride >= slots ? out_stride : slots;
     dflash_select_candidates_batched_kernel<<<dim3(unsigned(num_seqs)), 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, configs,
-        per_seq_config, slots, drafts_out, dists_out, slot_base);
+        per_seq_config, slots, eff_out_stride, drafts_out, dists_out, slot_base);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_context_kv_write_packed(
+    const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+    const DflashPackedSeqTable& table, std::int32_t ring_cap, float eps,
+    __nv_bfloat16* k_ring_pool, __nv_bfloat16* v_ring_pool, cudaStream_t stream) {
+    if (table.num_seqs <= 0) return;
+    if (table.num_seqs > kDflashMaxPackedSeqs) {
+        throw std::invalid_argument(
+            "dflash_context_kv_write_packed: num_seqs exceeds kDflashMaxPackedSeqs");
+    }
+    if (ring_cap <= 0 || (ring_cap & (ring_cap - 1)) != 0) {
+        throw std::invalid_argument("dflash_context_kv_write_packed: ring_cap must be power of 2");
+    }
+    std::int32_t max_write = 0;
+    for (std::int32_t si = 0; si < table.num_seqs; ++si) {
+        const std::int32_t len = table.seqs[si].length;
+        const std::int32_t w   = len > ring_cap ? ring_cap : len;
+        if (w > max_write) max_write = w;
+    }
+    if (max_write <= 0) return;
+    dflash_context_kv_write_packed_kernel<<<
+        dim3(unsigned(max_write), 2 * kDflashKvHeads, unsigned(table.num_seqs)), 64, 0, stream>>>(
+        kv_raw, k_norm_w, table, ring_cap, ring_cap - 1, eps, k_ring_pool, v_ring_pool);
     CUDA_CHECK(cudaGetLastError());
 }
 

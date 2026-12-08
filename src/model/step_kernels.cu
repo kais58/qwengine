@@ -715,8 +715,10 @@ __global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t
 
   if (tid == 0) {
     kernels::SamplingConfig cfg = in->cfgs[b];
+    const bool use_penalties =
+        (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
     cfg.token_counts =
-        (slot >= 0 && slot_token_counts != nullptr)
+        (slot >= 0 && use_penalties && slot_token_counts != nullptr)
             ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
             : nullptr;
     seq_cfgs_out[b] = cfg;
@@ -960,6 +962,81 @@ __global__ void draft_confidence_raw_kernel(const kernels::DraftDistribution* di
   expected_out[j] = expected;
 }
 
+__global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
+                                     const BatchStepInDev* __restrict__ src, int32_t B,
+                                     int32_t T_per_seq) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int M   = B * T_per_seq;
+  for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
+    dst->tokens[i]    = src->tokens[i];
+    dst->positions[i] = src->positions[i];
+    dst->drafts[i]    = src->drafts[i];
+  }
+  if (tid < B) {
+    dst->active_slots[tid]  = src->active_slots[tid];
+    dst->pos0[tid]          = src->pos0[tid];
+    dst->forced_tokens[tid] = src->forced_tokens[tid];
+    dst->draft_counts[tid]  = src->draft_counts[tid];
+    dst->draft_kind[tid]    = src->draft_kind[tid];
+    dst->enable_dflash[tid] = src->enable_dflash[tid];
+    dst->seq_steps[tid]     = src->seq_steps[tid];
+    dst->rope_deltas[tid]   = src->rope_deltas[tid];
+  }
+  static_assert(sizeof(kernels::SamplingConfig) % 8 == 0, "SamplingConfig must be 8B aligned");
+  const int cfg_words = B * static_cast<int>(sizeof(kernels::SamplingConfig) / 8);
+  const auto* s_cfg   = reinterpret_cast<const uint64_t*>(src->cfgs);
+  auto* d_cfg         = reinterpret_cast<uint64_t*>(dst->cfgs);
+  for (int i = tid; i < cfg_words; i += static_cast<int>(blockDim.x)) {
+    d_cfg[i] = s_cfg[i];
+  }
+}
+
+__global__ void copy_batch_out_kernel(BatchStepOutDev* __restrict__ dst,
+                                      const BatchStepOutDev* __restrict__ src, int32_t B,
+                                      int32_t T_per_seq, int32_t copy_drafts) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int M   = B * T_per_seq;
+  for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
+    dst->licensed[i] = src->licensed[i];
+  }
+  if (tid < B) {
+    dst->licensed_count[tid] = src->licensed_count[tid];
+    dst->accepted[tid]       = src->accepted[tid];
+    dst->anchor[tid]         = src->anchor[tid];
+  }
+  if (copy_drafts != 0) {
+    const int nd = B * kernels::kDflashDraftSlots;
+    for (int i = tid; i < nd; i += static_cast<int>(blockDim.x)) {
+      dst->next_drafts[i]         = src->next_drafts[i];
+      dst->draft_conf[i]          = src->draft_conf[i];
+      dst->draft_conf_expected[i] = src->draft_conf_expected[i];
+    }
+  }
+}
+
+__global__ void gather_rows_f32_kernel(const float* __restrict__ src, PackedRowGatherTable table,
+                                       int32_t cols, float* __restrict__ dst) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= table.num_rows) return;
+  const int src_row = table.row_indices[r];
+  const int vecs    = cols >> 2;
+  const auto* s =
+      reinterpret_cast<const float4*>(src + static_cast<std::size_t>(src_row) * cols);
+  auto* d = reinterpret_cast<float4*>(dst + static_cast<std::size_t>(r) * cols);
+  for (int i = static_cast<int>(threadIdx.x); i < vecs; i += static_cast<int>(blockDim.x)) {
+    d[i] = s[i];
+  }
+}
+
+__global__ void scatter_ple_history_kernel(int32_t* __restrict__ ple_history_pool,
+                                           PackedPleHistoryTable table) {
+  const int i = static_cast<int>(threadIdx.x);
+  if (i >= table.num_items) return;
+  const auto& item                           = table.items[i];
+  ple_history_pool[item.active_slot * 2]     = item.prev1;
+  ple_history_pool[item.active_slot * 2 + 1] = item.prev2;
+}
+
 }  // namespace
 
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
@@ -1145,6 +1222,35 @@ void step_draft_confidence_raw(const kernels::DraftDistribution* dists, const in
                                cudaStream_t s) {
   if (slots <= 0) return;
   draft_confidence_raw_kernel<<<1, 32, 0, s>>>(dists, drafts, conf_out, expected_out, slots);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t B,
+                        int32_t T_per_seq, cudaStream_t s) {
+  if (B <= 0 || T_per_seq <= 0) return;
+  copy_batch_in_kernel<<<1, 256, 0, s>>>(dst, src, B, T_per_seq);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
+                         int32_t T_per_seq, bool copy_drafts, cudaStream_t s) {
+  if (B <= 0 || T_per_seq <= 0) return;
+  copy_batch_out_kernel<<<1, 128, 0, s>>>(dst, src, B, T_per_seq, copy_drafts ? 1 : 0);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_gather_rows_f32(const float* src, const PackedRowGatherTable& table, int32_t cols,
+                          float* dst, cudaStream_t s) {
+  if (table.num_rows <= 0 || cols <= 0) return;
+  if ((cols & 3) != 0) throw std::invalid_argument("step_gather_rows_f32: cols must be multiple of 4");
+  gather_rows_f32_kernel<<<static_cast<unsigned>(table.num_rows), 256, 0, s>>>(src, table, cols, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_scatter_ple_history(int32_t* ple_history_pool, const PackedPleHistoryTable& table,
+                              cudaStream_t s) {
+  if (table.num_items <= 0) return;
+  scatter_ple_history_kernel<<<1, 32, 0, s>>>(ple_history_pool, table);
   CUDA_CHECK(cudaGetLastError());
 }
 

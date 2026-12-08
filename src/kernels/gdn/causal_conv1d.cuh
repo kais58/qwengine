@@ -239,10 +239,12 @@ __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
     if (t >= T || p >= kPairs) { return; }
 
     const auto tap = [&](std::int32_t pos) {
-        return pos < 0
-                   ? load_vec<__nv_bfloat162>(state_in + (pos + 3) * G::kConvC + 2 * p)
-                   : load_vec<__nv_bfloat162>(x + static_cast<std::int64_t>(pos) * G::kQkvzLd +
-                                              2 * p);
+        if (pos < 0) {
+            return state_in != nullptr
+                       ? load_vec<__nv_bfloat162>(state_in + (pos + 3) * G::kConvC + 2 * p)
+                       : __floats2bfloat162_rn(0.0f, 0.0f);
+        }
+        return load_vec<__nv_bfloat162>(x + static_cast<std::int64_t>(pos) * G::kQkvzLd + 2 * p);
     };
     const __nv_bfloat162 x0 = tap(t - 3);
     const __nv_bfloat162 x1 = tap(t - 2);
@@ -275,10 +277,11 @@ __global__ void __launch_bounds__(256)
     const float4 w2 = conv_weight(weight, c0 + 2);
     const float4 w3 = conv_weight(weight, c0 + 3);
     auto load4 = [&](std::int32_t pos) {
-        const __nv_bfloat16* src = pos < 0
-            ? (state_in + (pos + 3) * G::kConvC + c0)
-            : (x + static_cast<std::int64_t>(pos) * G::kQkvzLd + c0);
-        return load_vec<uint2>(src);
+        if (pos < 0) {
+            return state_in != nullptr ? load_vec<uint2>(state_in + (pos + 3) * G::kConvC + c0)
+                                       : make_uint2(0u, 0u);
+        }
+        return load_vec<uint2>(x + static_cast<std::int64_t>(pos) * G::kQkvzLd + c0);
     };
     auto lo_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u)); };
     auto hi_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u >> 16)); };
@@ -309,12 +312,150 @@ __global__ void conv_prefill_state_kernel(const __nv_bfloat16* x, const __nv_bfl
     using G = TpGeometry<TpSize>;
     const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     if (c >= G::kConvC) { return; }
-    const __nv_bfloat16 old[3] = {state_in[c], state_in[G::kConvC + c],
-                                  state_in[2 * G::kConvC + c]};
+    const __nv_bfloat16 zero = __ushort_as_bfloat16(0);
+    const __nv_bfloat16 old[3] = {
+        state_in != nullptr ? state_in[c] : zero,
+        state_in != nullptr ? state_in[G::kConvC + c] : zero,
+        state_in != nullptr ? state_in[2 * G::kConvC + c] : zero,
+    };
     for (std::int32_t s = 0; s < 3; ++s) {
         const std::int32_t pos = T - 3 + s;
         state_out[s * G::kConvC + c] =
             pos < 0 ? old[pos + 3] : x[static_cast<std::int64_t>(pos) * G::kQkvzLd + c];
+    }
+}
+
+// Packed multi-sequence prefill (unaligned fallback): blockIdx.z = sequence index.
+template <int TpSize = 1>
+__global__ void conv_prefill_packed_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ weight,
+                                           const __nv_bfloat16* __restrict__ conv_states,
+                                           std::int32_t layer, GdnPackedSeqTable table,
+                                           __nv_bfloat16* __restrict__ out) {
+    using G = TpGeometry<TpSize>;
+    const std::int32_t si = static_cast<std::int32_t>(blockIdx.z);
+    if (si >= table.num_seqs) { return; }
+    const GdnPackedSeqDesc seq     = table.seqs[si];
+    constexpr std::int64_t kPairs  = G::kConvC / 2;
+    const std::int64_t pair_blocks = div_up(kPairs, static_cast<std::int64_t>(blockDim.x));
+    const std::int64_t block       = blockIdx.x;
+    const std::int32_t t           = static_cast<std::int32_t>(block / pair_blocks);
+    const std::int64_t p =
+        (block - static_cast<std::int64_t>(t) * pair_blocks) * blockDim.x + threadIdx.x;
+    if (t >= seq.length || p >= kPairs) { return; }
+
+    const __nv_bfloat16* const seq_x = x + static_cast<std::int64_t>(seq.offset) * G::kQkvzLd;
+    __nv_bfloat16* const seq_out     = out + static_cast<std::int64_t>(seq.offset) * G::kConvC;
+    const __nv_bfloat16* const state_in =
+        seq.cold_start != 0 ? nullptr
+                            : (conv_states + conv_history_offset<TpSize>(seq.active_slot, layer));
+
+    const auto tap = [&](std::int32_t pos) {
+        if (pos < 0) {
+            return state_in != nullptr
+                       ? load_vec<__nv_bfloat162>(state_in + (pos + 3) * G::kConvC + 2 * p)
+                       : __floats2bfloat162_rn(0.0f, 0.0f);
+        }
+        return load_vec<__nv_bfloat162>(seq_x + static_cast<std::int64_t>(pos) * G::kQkvzLd +
+                                        2 * p);
+    };
+    const __nv_bfloat162 x0 = tap(t - 3);
+    const __nv_bfloat162 x1 = tap(t - 2);
+    const __nv_bfloat162 x2 = tap(t - 1);
+    const __nv_bfloat162 x3 = tap(t);
+    const float lo = conv4_silu(conv_weight(weight, 2 * p), __low2bfloat16(x0), __low2bfloat16(x1),
+                                __low2bfloat16(x2), __low2bfloat16(x3));
+    const float hi =
+        conv4_silu(conv_weight(weight, 2 * p + 1), __high2bfloat16(x0), __high2bfloat16(x1),
+                   __high2bfloat16(x2), __high2bfloat16(x3));
+    store_vec(seq_out + static_cast<std::int64_t>(t) * G::kConvC + 2 * p,
+              __floats2bfloat162_rn(lo, hi));
+}
+
+// Packed multi-sequence vectorized shift-register prefill: blockIdx.z = sequence index.
+template <int TpSize, int TokTile>
+__global__ void __launch_bounds__(256)
+    conv_prefill_vec4_packed_kernel(const __nv_bfloat16* __restrict__ x,
+                                    const float* __restrict__ weight,
+                                    const __nv_bfloat16* __restrict__ conv_states,
+                                    std::int32_t layer, GdnPackedSeqTable table,
+                                    __nv_bfloat16* __restrict__ out) {
+    using G = TpGeometry<TpSize>;
+    const std::int32_t si = static_cast<std::int32_t>(blockIdx.z);
+    if (si >= table.num_seqs) { return; }
+    const GdnPackedSeqDesc seq = table.seqs[si];
+    const std::int64_t c0 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    const std::int32_t t0 = static_cast<std::int32_t>(blockIdx.y) * TokTile;
+    if (c0 >= G::kConvC || t0 >= seq.length) { return; }
+    const std::int32_t t_end = t0 + TokTile < seq.length ? t0 + TokTile : seq.length;
+
+    const __nv_bfloat16* const seq_x = x + static_cast<std::int64_t>(seq.offset) * G::kQkvzLd;
+    __nv_bfloat16* const seq_out     = out + static_cast<std::int64_t>(seq.offset) * G::kConvC;
+    const __nv_bfloat16* const state_in =
+        seq.cold_start != 0 ? nullptr
+                            : (conv_states + conv_history_offset<TpSize>(seq.active_slot, layer));
+
+    const float4 w0 = conv_weight(weight, c0 + 0);
+    const float4 w1 = conv_weight(weight, c0 + 1);
+    const float4 w2 = conv_weight(weight, c0 + 2);
+    const float4 w3 = conv_weight(weight, c0 + 3);
+    auto load4 = [&](std::int32_t pos) {
+        if (pos < 0) {
+            return state_in != nullptr ? load_vec<uint2>(state_in + (pos + 3) * G::kConvC + c0)
+                                       : make_uint2(0u, 0u);
+        }
+        return load_vec<uint2>(seq_x + static_cast<std::int64_t>(pos) * G::kQkvzLd + c0);
+    };
+    auto lo_bf = [](std::uint32_t u) {
+        return __ushort_as_bfloat16(static_cast<std::uint16_t>(u));
+    };
+    auto hi_bf = [](std::uint32_t u) {
+        return __ushort_as_bfloat16(static_cast<std::uint16_t>(u >> 16));
+    };
+    uint2 s0 = load4(t0 - 3);
+    uint2 s1 = load4(t0 - 2);
+    uint2 s2 = load4(t0 - 1);
+    for (std::int32_t t = t0; t < t_end; ++t) {
+        const uint2 x3 = load_vec<uint2>(seq_x + static_cast<std::int64_t>(t) * G::kQkvzLd + c0);
+        const float r0 = conv4_silu(w0, lo_bf(s0.x), lo_bf(s1.x), lo_bf(s2.x), lo_bf(x3.x));
+        const float r1 = conv4_silu(w1, hi_bf(s0.x), hi_bf(s1.x), hi_bf(s2.x), hi_bf(x3.x));
+        const float r2 = conv4_silu(w2, lo_bf(s0.y), lo_bf(s1.y), lo_bf(s2.y), lo_bf(x3.y));
+        const float r3 = conv4_silu(w3, hi_bf(s0.y), hi_bf(s1.y), hi_bf(s2.y), hi_bf(x3.y));
+        uint2 packed;
+        const __nv_bfloat162 p01 = __floats2bfloat162_rn(r0, r1);
+        const __nv_bfloat162 p23 = __floats2bfloat162_rn(r2, r3);
+        packed.x = *reinterpret_cast<const std::uint32_t*>(&p01);
+        packed.y = *reinterpret_cast<const std::uint32_t*>(&p23);
+        store_vec(seq_out + static_cast<std::int64_t>(t) * G::kConvC + c0, packed);
+        s0 = s1;
+        s1 = s2;
+        s2 = x3;
+    }
+}
+
+// Trailing history update for packed multi-sequence prefill: blockIdx.y = sequence index.
+template <int TpSize = 1>
+__global__ void conv_prefill_state_packed_kernel(const __nv_bfloat16* x,
+                                                 __nv_bfloat16* conv_states, std::int32_t layer,
+                                                 GdnPackedSeqTable table) {
+    using G = TpGeometry<TpSize>;
+    const std::int32_t si = static_cast<std::int32_t>(blockIdx.y);
+    const std::int64_t c  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (si >= table.num_seqs || c >= G::kConvC) { return; }
+    const GdnPackedSeqDesc seq       = table.seqs[si];
+    const __nv_bfloat16* const seq_x = x + static_cast<std::int64_t>(seq.offset) * G::kQkvzLd;
+    __nv_bfloat16* const state_out =
+        conv_states + conv_history_offset<TpSize>(seq.active_slot, layer);
+    const __nv_bfloat16 zero = __ushort_as_bfloat16(0);
+    const __nv_bfloat16 old[3] = {
+        seq.cold_start != 0 ? zero : state_out[c],
+        seq.cold_start != 0 ? zero : state_out[G::kConvC + c],
+        seq.cold_start != 0 ? zero : state_out[2 * G::kConvC + c],
+    };
+    for (std::int32_t s = 0; s < 3; ++s) {
+        const std::int32_t pos = seq.length - 3 + s;
+        state_out[s * G::kConvC + c] =
+            pos < 0 ? old[pos + 3] : seq_x[static_cast<std::int64_t>(pos) * G::kQkvzLd + c];
     }
 }
 

@@ -180,6 +180,64 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_batche
         *reinterpret_cast<const uint4*>(out);
 }
 
+// Packed multi-sequence n-gram hash + gather + BF16 dequant: grid = (max_Tk, num_seqs), block = 256.
+__launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_packed_kernel(
+    PleDeviceTable table, const std::int32_t* __restrict__ tokens, PlePackedSeqTable seqs,
+    __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens = pdl_coherent(tokens);
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int si  = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (si >= seqs.num_seqs) { return; }
+    const PlePackedSeqDesc desc = seqs.seqs[si];
+    if (t >= desc.length) { return; }
+
+    const int head             = tid >> 4;
+    const int sub              = tid & 15;
+    const std::int64_t out_row = static_cast<std::int64_t>(desc.offset) + t;
+
+    const std::int32_t* seq_tokens = tokens + desc.offset;
+    const std::int32_t p1          = desc.prev1;
+    const std::int32_t p2          = desc.prev2;
+
+    const std::int32_t x0     = seq_tokens[t];
+    const std::int32_t h1     = (t == 0) ? p1 : seq_tokens[t - 1];
+    const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : seq_tokens[t - 2]);
+    const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
+
+    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
+                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
+    const std::int64_t mixed =
+        (head < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
+    const std::uint64_t row =
+        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+
+    const std::uint8_t* src =
+        table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;
+    const uint2 q = *reinterpret_cast<const uint2*>(src);
+
+    const float scale            = table.weight_scale;
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        __nv_fp8x2_e4m3 lo, hi;
+        lo.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
+        hi.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
+        const float2 a  = static_cast<float2>(lo);
+        const float2 b2 = static_cast<float2>(hi);
+        out[4 * i + 0]  = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1]  = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2]  = __float2bfloat16_rn(b2.x * scale);
+        out[4 * i + 3]  = __float2bfloat16_rn(b2.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + out_row * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
 // ---------------------------------------------------------------- ple_mix
 
 inline constexpr int kMixThreads   = 256;
@@ -395,6 +453,79 @@ __launch_bounds__(kConvThreads) __global__
     }
 }
 
+// Packed multi-sequence Phase 2: blockIdx.y = sequence index, reading per-slot conv_state (or zero
+// on cold_start != 0).
+__launch_bounds__(kConvThreads) __global__
+    void ple_conv_packed_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
+                                const __nv_bfloat16* conv_state_pool,
+                                const __nv_bfloat16* c_record, const float* gate_sig,
+                                PlePackedSeqTable seqs) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
+    const int si = static_cast<int>(blockIdx.y);
+    if (si >= seqs.num_seqs) { return; }
+    const PlePackedSeqDesc desc = seqs.seqs[si];
+    if (desc.active_slot < 0) { return; }
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(desc.length) * kChunksPerToken) { return; }
+    const int t     = static_cast<int>(idx / kChunksPerToken);
+    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(t) * kChunksPerToken);
+    const int gt    = desc.offset + t;
+    const int ch0   = chunk * 8;
+    const int s     = ch0 / kHidden;
+    const int d0    = ch0 - s * kHidden;
+
+    const float sig = gate_sig[gt * dims::kStreams + s];
+    float v[8];
+    bf16x8_to_float(
+        *reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(gt) * kHidden + d0), v);
+
+    const __nv_bfloat16* seq_conv_state =
+        desc.cold_start != 0
+            ? nullptr
+            : (conv_state_pool +
+               static_cast<std::int64_t>(desc.active_slot) * kPleConvState * kStreamHidden);
+    const __nv_bfloat16* seq_c_record =
+        c_record + static_cast<std::int64_t>(desc.offset) * kStreamHidden;
+
+    float taps[dims::kPleConvTaps][8];
+#pragma unroll
+    for (int j = 0; j < dims::kPleConvTaps; ++j) {
+        const int p = t - kPleConvState + j * dims::kPleConvDilation;
+        if (p >= 0) {
+            bf16x8_to_float(*reinterpret_cast<const uint4*>(
+                                seq_c_record + static_cast<std::int64_t>(p) * kStreamHidden + ch0),
+                            taps[j]);
+        } else if (seq_conv_state != nullptr) {
+            bf16x8_to_float(
+                *reinterpret_cast<const uint4*>(seq_conv_state + (kPleConvState + p) * kStreamHidden +
+                                                ch0),
+                taps[j]);
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { taps[j][e] = 0.0f; }
+        }
+    }
+
+    float* x         = X + static_cast<std::int64_t>(gt) * kStreamHidden + ch0;
+    const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float4 wt = wv[e];
+        float acc       = 0.0f;
+        acc             = fmaf(wt.x, taps[0][e], acc);
+        acc             = fmaf(wt.y, taps[1][e], acc);
+        acc             = fmaf(wt.z, taps[2][e], acc);
+        acc             = fmaf(wt.w, taps[3][e], acc);
+        const float gv  = round_bf16(sig * v[e]);
+        const float act = acc / (1.0f + expf(-acc));
+        x[e] += gv + act;
+    }
+}
+
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
@@ -456,6 +587,43 @@ __global__ void ple_fold_batched_kernel(__nv_bfloat16* conv_state_pool,
                                     seq_c_record + static_cast<std::int64_t>(j - kPleConvState) *
                                                        kStreamHidden +
                                     ch0);
+        *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = val;
+    }
+}
+
+// Packed multi-sequence Phase 3: commit trailing 9 conv_state rows per sequence (respecting
+// cold_start != 0 when length < 9).
+__global__ void ple_fold_packed_kernel(__nv_bfloat16* conv_state_pool,
+                                       const __nv_bfloat16* c_record, PlePackedSeqTable seqs) {
+    pdl_wait();
+    pdl_trigger();
+    c_record        = pdl_coherent(c_record);
+    const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (chunk >= kChunksPerToken) { return; }
+    const int si = static_cast<int>(blockIdx.y);
+    if (si >= seqs.num_seqs) { return; }
+    const PlePackedSeqDesc desc = seqs.seqs[si];
+    if (desc.active_slot < 0 || desc.length <= 0) { return; }
+
+    __nv_bfloat16* conv_state =
+        conv_state_pool +
+        static_cast<std::int64_t>(desc.active_slot) * kPleConvState * kStreamHidden;
+    const __nv_bfloat16* seq_c_record =
+        c_record + static_cast<std::int64_t>(desc.offset) * kStreamHidden;
+    const int ch0 = chunk * 8;
+    const int n   = desc.length;
+#pragma unroll
+    for (int i = 0; i < kPleConvState; ++i) {
+        const int j = n + i;
+        uint4 val;
+        if (j < kPleConvState) {
+            val = desc.cold_start != 0
+                      ? make_uint4(0u, 0u, 0u, 0u)
+                      : *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0);
+        } else {
+            val = *reinterpret_cast<const uint4*>(
+                seq_c_record + static_cast<std::int64_t>(j - kPleConvState) * kStreamHidden + ch0);
+        }
         *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = val;
     }
 }
@@ -762,6 +930,84 @@ void ple_checkpoint_restore(const PleCheckpointPool& ckpt_pool, std::int32_t ckp
     ple_checkpoint_copy_kernel<false><<<grid, 256, 0, stream>>>(
         active_conv, active_indexer_rings, ckpt_conv, ckpt_rings, active_slot,
         ckpt_pool.qsa_layers, active_ring_max_slots);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_gather_dequant_packed(const PleDeviceTable& table, const std::int32_t* tokens,
+                               const PlePackedSeqTable& seqs, __nv_bfloat16* E,
+                               cudaStream_t stream) {
+    if (seqs.num_seqs <= 0) { return; }
+    if (seqs.num_seqs > kPleMaxPackedSeqs) {
+        throw std::invalid_argument(
+            "ple_gather_dequant_packed: num_seqs exceeds kPleMaxPackedSeqs");
+    }
+    if (table.data == nullptr || tokens == nullptr || E == nullptr) {
+        throw std::invalid_argument("ple_gather_dequant_packed: null table, tokens, or E");
+    }
+    if (reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument(
+            "ple_gather_dequant_packed: table.data and E must be 16-byte aligned");
+    }
+    std::int32_t max_tk = 0;
+    for (std::int32_t si = 0; si < seqs.num_seqs; ++si) {
+        if (seqs.seqs[si].offset < 0 || seqs.seqs[si].length < 0) {
+            throw std::invalid_argument("ple_gather_dequant_packed: invalid sequence range");
+        }
+        if (seqs.seqs[si].length > max_tk) { max_tk = seqs.seqs[si].length; }
+    }
+    if (max_tk <= 0) { return; }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_fp8_packed_kernel,
+                          dim3(static_cast<unsigned int>(max_tk),
+                               static_cast<unsigned int>(seqs.num_seqs)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, seqs, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_mix_packed(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                    const PleMixWeights& w, __nv_bfloat16* conv_state_pool,
+                    __nv_bfloat16* c_record, const PlePackedSeqTable& seqs, void* workspace,
+                    std::size_t workspace_bytes, cudaStream_t stream) {
+    if (seqs.num_seqs <= 0) { return; }
+    if (seqs.num_seqs > kPleMaxPackedSeqs) {
+        throw std::invalid_argument("ple_mix_packed: num_seqs exceeds kPleMaxPackedSeqs");
+    }
+    std::int32_t total_T = 0;
+    std::int32_t max_tk  = 0;
+    for (std::int32_t si = 0; si < seqs.num_seqs; ++si) {
+        const PlePackedSeqDesc& desc = seqs.seqs[si];
+        if (desc.offset < 0 || desc.length < 0) {
+            throw std::invalid_argument("ple_mix_packed: invalid sequence range");
+        }
+        if (desc.offset + desc.length > total_T) { total_T = desc.offset + desc.length; }
+        if (desc.length > max_tk) { max_tk = desc.length; }
+    }
+    if (total_T == 0 || max_tk == 0) { return; }
+    if (total_T > 65535) {
+        throw std::invalid_argument("ple_mix_packed: total tokens must be <= 65535");
+    }
+    if (workspace_bytes < ple_mix_workspace_bytes(total_T)) {
+        throw std::invalid_argument("ple_mix_packed: workspace too small");
+    }
+    auto* gate_sig = static_cast<float*>(workspace);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(total_T)),
+                          dim3(kMixThreads), 0, stream, static_cast<const float*>(X), K, V, w,
+                          c_record, gate_sig));
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t items = static_cast<std::int64_t>(max_tk) * kChunksPerToken;
+    CUDA_CHECK(pdl_launch(
+        ple_conv_packed_kernel,
+        dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads)),
+             static_cast<unsigned int>(seqs.num_seqs)),
+        dim3(kConvThreads), 0, stream, X, V, w.conv_weight,
+        static_cast<const __nv_bfloat16*>(conv_state_pool),
+        static_cast<const __nv_bfloat16*>(c_record), static_cast<const float*>(gate_sig), seqs));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(ple_fold_packed_kernel,
+                          dim3(static_cast<unsigned int>(div_up(kChunksPerToken, kFoldThreads)),
+                               static_cast<unsigned int>(seqs.num_seqs)),
+                          dim3(kFoldThreads), 0, stream, conv_state_pool,
+                          static_cast<const __nv_bfloat16*>(c_record), seqs));
     CUDA_CHECK(cudaGetLastError());
 }
 

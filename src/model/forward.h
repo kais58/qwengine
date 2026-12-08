@@ -67,6 +67,7 @@ struct StepIo {
     const __nv_bfloat16* vision_embeds  = nullptr;  // device [vision_count][2048]
     const int32_t* vision_chunk_pos     = nullptr;  // device [vision_count]
     int32_t vision_count                = 0;
+    bool cold_start                     = false;    // Prefill at pos 0: skip reading zero GDN state
 };
 
 struct BatchStepIo {
@@ -92,6 +93,7 @@ struct PackedPrefillSeq {
     int32_t ple_prev1          = dims::kEosToken;
     int32_t ple_prev2          = dims::kEosToken;
     const int32_t* block_table = nullptr;  // device [max_pages_per_seq]
+    bool cold_start            = false;    // start_pos == 0 cold start: skip GDN/PLE state read
 };
 
 struct PackedPrefillIo {
@@ -183,12 +185,13 @@ public:
                                             const int32_t* active_slots, const int32_t* pos0_dev,
                                             const int32_t* valid_count_dev, cudaStream_t s);
 
-    // Batched DFlash2 5-layer block-diffusion draft + selector across B sequences (7 drafts/seq).
+    // Batched DFlash2 5-layer block-diffusion draft + selector across B sequences (`draft_slots` <= 7).
     void batched_dflash_draft(int32_t B, const int32_t* active_slots, const int32_t* anchor_dev,
                               const int32_t* pos0_dev, const int32_t* add_count_dev,
                               const uint32_t* seq_dev, const kernels::SamplingConfig* configs_dev,
                               int32_t* drafts_out, kernels::DraftDistribution* dists_out,
-                              bool use_draft_head, cudaStream_t s);
+                              bool use_draft_head, cudaStream_t s,
+                              int32_t draft_slots = kernels::kDflashDraftSlots);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP/DFlash2 drafts).
     cudaStream_t fork_background(cudaStream_t s);

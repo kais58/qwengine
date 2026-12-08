@@ -28,6 +28,7 @@ struct SchedulerConfig {
     int high_batch_spec_width = 4;
     int high_batch_threshold = 2;
     int min_prompt_split_tokens = 512;
+    std::uint32_t max_context = 0;  // 0 = unbounded in unit tests
 };
 
 // Rank 0 -> Rank 1 broadcastable execution plan for a single engine step.
