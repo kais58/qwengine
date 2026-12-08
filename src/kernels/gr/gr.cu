@@ -674,9 +674,8 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
 
 namespace {
 
-constexpr float kGrInvFp8Max    = 1.0F / 448.0F;
-constexpr float kGrHolderFactor = 448.0F / 60000.0F;
-constexpr int kGrDownSplitK     = 3;
+constexpr float kGrInvFp8Max = 1.0F / 448.0F;
+constexpr int kGrDownSplitK  = 3;
 
 __device__ __forceinline__ float4 ld_cs_f4_gr(const float4* ptr) {
     float4 v;
@@ -686,24 +685,15 @@ __device__ __forceinline__ float4 ld_cs_f4_gr(const float4* ptr) {
     return v;
 }
 
-__device__ __forceinline__ void mma_fp8_e4m3_f16acc_zero_gr(unsigned& d0, unsigned& d1,
-                                                            unsigned a0, unsigned a1,
+__device__ __forceinline__ void mma_fp8_e4m3_f32acc_zero_gr(float& d0, float& d1, float& d2,
+                                                            float& d3, unsigned a0, unsigned a1,
                                                             unsigned a2, unsigned a3,
                                                             unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0U));
-}
-
-__device__ __forceinline__ void mma_fp8_e4m3_f16acc_gr(unsigned& d0, unsigned& d1,
-                                                       unsigned a0, unsigned a1,
-                                                       unsigned a2, unsigned a3,
-                                                       unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d0), "+r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    const float zero = 0.0F;
+    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(zero));
 }
 
 template <int BK>
@@ -728,14 +718,12 @@ __device__ __forceinline__ uint2 quantize_block64_8elems(const float (&v)[8], in
     const float a6 = fabsf(v[6]), a7 = fabsf(v[7]);
     float maximum = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)),
                           fmaxf(fmaxf(a4, a5), fmaxf(a6, a7)));
-    float l1      = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
     const unsigned qmask = 0xffu << (static_cast<unsigned>(tid) & 24u);
 #pragma unroll
     for (int off = 4; off >= 1; off >>= 1) {
         maximum = fmaxf(maximum, __shfl_xor_sync(qmask, maximum, off, 8));
-        l1 += __shfl_xor_sync(qmask, l1, off, 8);
     }
-    const float scale   = maximum > 0.0F ? fmaxf(maximum * kGrInvFp8Max, l1 * kGrHolderFactor) : 0.0F;
+    const float scale   = maximum > 0.0F ? maximum * kGrInvFp8Max : 0.0F;
     const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
     scale_out           = scale;
     const std::uint16_t p0 =
@@ -989,7 +977,7 @@ __global__ __launch_bounds__(256, 2) void gr_down_a8_bn256_kernel(
         const float s0 = (FullTokens || tok0_global < tokens) ? __ldg(sc_row + tok0_global) : 0.0F;
         const float s1 = (FullTokens || tok1_global < tokens) ? __ldg(sc_row + tok1_global) : 0.0F;
 
-        unsigned tile_acc[4][2];
+        float tile_acc[4][4];
         // k_step = 0 (2x ldmatrix_x4 for B instead of 4x ldmatrix_x2)
         {
             unsigned a0, a1, a2, a3;
@@ -1003,9 +991,11 @@ __global__ __launch_bounds__(256, 2) void gr_down_a8_bn256_kernel(
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_addr(wgt_smem + stage * BN * BK + br * BK +
                                       gr_mma_swizzle_byte<BK>(br, b_col_base)));
-                mma_fp8_e4m3_f16acc_zero_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1], a0, a1, a2,
+                mma_fp8_e4m3_f32acc_zero_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1],
+                                            tile_acc[2 * mp][2], tile_acc[2 * mp][3], a0, a1, a2,
                                             a3, b0, b1);
-                mma_fp8_e4m3_f16acc_zero_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1], a0,
+                mma_fp8_e4m3_f32acc_zero_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1],
+                                            tile_acc[2 * mp + 1][2], tile_acc[2 * mp + 1][3], a0,
                                             a1, a2, a3, b2, b3);
             }
         }
@@ -1022,20 +1012,19 @@ __global__ __launch_bounds__(256, 2) void gr_down_a8_bn256_kernel(
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_addr(wgt_smem + stage * BN * BK + br * BK +
                                       gr_mma_swizzle_byte<BK>(br, 32 + b_col_base)));
-                mma_fp8_e4m3_f16acc_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1], a0, a1, a2, a3, b0,
-                                       b1);
-                mma_fp8_e4m3_f16acc_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1], a0, a1, a2,
-                                       a3, b2, b3);
+                mma_fp8_e4m3(tile_acc[2 * mp][0], tile_acc[2 * mp][1], tile_acc[2 * mp][2],
+                             tile_acc[2 * mp][3], a0, a1, a2, a3, b0, b1);
+                mma_fp8_e4m3(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1],
+                             tile_acc[2 * mp + 1][2], tile_acc[2 * mp + 1][3], a0, a1, a2, a3, b2,
+                             b3);
             }
         }
 #pragma unroll
         for (int mr = 0; mr < 4; ++mr) {
-            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&tile_acc[mr][0]));
-            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&tile_acc[mr][1]));
-            acc[mr][0]      = fmaf(f0.x, s0, acc[mr][0]);
-            acc[mr][1]      = fmaf(f0.y, s0, acc[mr][1]);
-            acc[mr][2]      = fmaf(f1.x, s1, acc[mr][2]);
-            acc[mr][3]      = fmaf(f1.y, s1, acc[mr][3]);
+            acc[mr][0] = fmaf(tile_acc[mr][0], s0, acc[mr][0]);
+            acc[mr][1] = fmaf(tile_acc[mr][1], s0, acc[mr][1]);
+            acc[mr][2] = fmaf(tile_acc[mr][2], s1, acc[mr][2]);
+            acc[mr][3] = fmaf(tile_acc[mr][3], s1, acc[mr][3]);
         }
 
         __syncthreads();
@@ -1270,7 +1259,7 @@ __global__ __launch_bounds__(256, 2) void gr_up_mix_a8_kernel(
         const float s0 = (FullTokens || tok0_global < tokens) ? __ldg(sc_row + tok0_global) : 0.0F;
         const float s1 = (FullTokens || tok1_global < tokens) ? __ldg(sc_row + tok1_global) : 0.0F;
 
-        unsigned tile_acc[8][2];
+        float tile_acc[8][4];
         // k_step = 0 (4x ldmatrix_x4 for B instead of 8x ldmatrix_x2)
         {
             unsigned a0, a1, a2, a3;
@@ -1284,9 +1273,11 @@ __global__ __launch_bounds__(256, 2) void gr_up_mix_a8_kernel(
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_addr(wgt_smem + stage * BN * BK + br * BK +
                                       gr_mma_swizzle_byte<BK>(br, b_col_base)));
-                mma_fp8_e4m3_f16acc_zero_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1], a0, a1, a2,
+                mma_fp8_e4m3_f32acc_zero_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1],
+                                            tile_acc[2 * mp][2], tile_acc[2 * mp][3], a0, a1, a2,
                                             a3, b0, b1);
-                mma_fp8_e4m3_f16acc_zero_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1], a0,
+                mma_fp8_e4m3_f32acc_zero_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1],
+                                            tile_acc[2 * mp + 1][2], tile_acc[2 * mp + 1][3], a0,
                                             a1, a2, a3, b2, b3);
             }
         }
@@ -1303,20 +1294,19 @@ __global__ __launch_bounds__(256, 2) void gr_up_mix_a8_kernel(
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_addr(wgt_smem + stage * BN * BK + br * BK +
                                       gr_mma_swizzle_byte<BK>(br, 32 + b_col_base)));
-                mma_fp8_e4m3_f16acc_gr(tile_acc[2 * mp][0], tile_acc[2 * mp][1], a0, a1, a2, a3, b0,
-                                       b1);
-                mma_fp8_e4m3_f16acc_gr(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1], a0, a1, a2,
-                                       a3, b2, b3);
+                mma_fp8_e4m3(tile_acc[2 * mp][0], tile_acc[2 * mp][1], tile_acc[2 * mp][2],
+                             tile_acc[2 * mp][3], a0, a1, a2, a3, b0, b1);
+                mma_fp8_e4m3(tile_acc[2 * mp + 1][0], tile_acc[2 * mp + 1][1],
+                             tile_acc[2 * mp + 1][2], tile_acc[2 * mp + 1][3], a0, a1, a2, a3, b2,
+                             b3);
             }
         }
 #pragma unroll
         for (int mr = 0; mr < 8; ++mr) {
-            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&tile_acc[mr][0]));
-            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&tile_acc[mr][1]));
-            acc[mr][0]      = fmaf(f0.x, s0, acc[mr][0]);
-            acc[mr][1]      = fmaf(f0.y, s0, acc[mr][1]);
-            acc[mr][2]      = fmaf(f1.x, s1, acc[mr][2]);
-            acc[mr][3]      = fmaf(f1.y, s1, acc[mr][3]);
+            acc[mr][0] = fmaf(tile_acc[mr][0], s0, acc[mr][0]);
+            acc[mr][1] = fmaf(tile_acc[mr][1], s0, acc[mr][1]);
+            acc[mr][2] = fmaf(tile_acc[mr][2], s1, acc[mr][2]);
+            acc[mr][3] = fmaf(tile_acc[mr][3], s1, acc[mr][3]);
         }
 
         __syncthreads();

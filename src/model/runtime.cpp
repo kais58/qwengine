@@ -745,9 +745,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     }
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
-        if (use_async) io.ple_done = stage_done_[slot];
-    } else if (use_async) {
-        CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
+        io.ple_done = stage_done_[slot];
     }
 
     if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
@@ -791,6 +789,9 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
             io.vision_chunk_pos = w.vision_chunk_pos;
             io.vision_count     = vision->vision_count;
         }
+    }
+    if (ple_in_vram()) {
+        CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
     }
 
     forward_->embed(io, stream_);
@@ -849,6 +850,8 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
                                                  active_slot);
             if (sync_after_dflash) {
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
+            } else {
+                async_tail_pending_ = true;
             }
         }
     } else {
@@ -901,11 +904,13 @@ void ModelRuntime::prefill_packed_batch(
         throw std::invalid_argument("prefill_packed_batch: M_total exceeds prefill_chunk");
     }
 
-    sync_stage_slot(0);
-    auto* stage            = static_cast<int32_t*>(input_staging_[0]->data());
+    const int32_t slot = stage_slot_;
+    stage_slot_ ^= 1;
+    sync_stage_slot(slot);
+    auto* stage            = static_cast<int32_t*>(input_staging_[slot]->data());
     int32_t* tok_stage     = stage;
     int32_t* pos_stage     = tok_stage + M_total;
-    uint8_t* ple_stage     = ple_in_vram() ? nullptr : static_cast<uint8_t*>(ple_buf_[0].data());
+    uint8_t* ple_stage     = ple_in_vram() ? nullptr : static_cast<uint8_t*>(ple_buf_[slot].data());
     const std::size_t ple_row_bytes = std::size_t(dims::kPleHeads) * dims::kPleRowBytes;
 
     const int32_t eos =
@@ -975,7 +980,12 @@ void ModelRuntime::prefill_packed_batch(
     pio.M_total           = M_total;
     pio.tokens            = w.tokens;
     pio.positions         = w.positions;
-    pio.ple_rows          = ple_in_vram() ? nullptr : static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
+    if (!ple_in_vram()) {
+        pio.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
+        pio.ple_done = stage_done_[slot];
+    } else {
+        CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
+    }
     pio.seqs              = seqs.data();
     pio.num_seqs          = K;
     pio.capture_dflash    = do_dflash;
@@ -1063,6 +1073,8 @@ void ModelRuntime::prefill_packed_batch(
         forward_->packed_dflash_context_materialize(pio, stream_);
         if (sync_after_dflash) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            async_tail_pending_ = true;
         }
     }
 }

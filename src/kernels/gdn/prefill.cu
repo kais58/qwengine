@@ -1525,8 +1525,7 @@ namespace {
 
 namespace cg = cooperative_groups;
 
-constexpr float kGdnInvFp8Max    = 1.0F / 448.0F;
-constexpr float kGdnHolderFactor = 448.0F / 60000.0F;
+constexpr float kGdnInvFp8Max = 1.0F / 448.0F;
 
 __device__ __forceinline__ int swz64_c8(int row, int c8) { return c8 ^ (row & 7); }
 
@@ -1856,10 +1855,9 @@ struct ScanFusedSmem {
     static constexpr int kOffCtaSs     = kOffSsLocal + 2 * kBT * sizeof(float);    // 44032 (1024 B)
     static constexpr int kOffInvRms    = kOffCtaSs + 4 * kBT * sizeof(float);      // 45056 (256 B)
     static constexpr int kOffCtaQMax   = kOffInvRms + kBT * sizeof(float);         // 45312 (512 B)
-    static constexpr int kOffCtaQL1    = kOffCtaQMax + 2 * kBT * sizeof(float);    // 45824 (512 B)
-    static constexpr int kTotalBytes   = kOffCtaQL1 + 2 * kBT * sizeof(float);     // 46336 B (<= 48 KiB!)
+    static constexpr int kTotalBytes   = kOffCtaQMax + 2 * kBT * sizeof(float);    // 45824 B (<= 48 KiB!)
 };
-static_assert(ScanFusedSmem::kTotalBytes == 46336);
+static_assert(ScanFusedSmem::kTotalBytes == 45824);
 static_assert(ScanFusedSmem::kTotalBytes <= 48 * 1024);
 
 template <int TpSize, bool WriteBf16, bool WriteQuant>
@@ -1889,7 +1887,6 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
     auto* const s_cta_ss   = reinterpret_cast<float*>(smem_raw + ScanFusedSmem::kOffCtaSs);
     auto* const s_inv_rms  = reinterpret_cast<float*>(smem_raw + ScanFusedSmem::kOffInvRms);
     auto* const s_cta_qmax = reinterpret_cast<float*>(smem_raw + ScanFusedSmem::kOffCtaQMax);
-    auto* const s_cta_ql1  = reinterpret_cast<float*>(smem_raw + ScanFusedSmem::kOffCtaQL1);
 
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
@@ -2176,19 +2173,14 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
                 const float a3x = fabsf(o3.x), a3y = fabsf(o3.y);
                 float mx32 = fmaxf(fmaxf(fmaxf(a0x, a0y), fmaxf(a1x, a1y)),
                                    fmaxf(fmaxf(a2x, a2y), fmaxf(a3x, a3y)));
-                float l132 = ((a0x + a0y) + (a1x + a1y)) + ((a2x + a2y) + (a3x + a3y));
                 mx32       = fmaxf(mx32, __shfl_xor_sync(0xffffffffu, mx32, 2, 4));
                 mx32       = fmaxf(mx32, __shfl_xor_sync(0xffffffffu, mx32, 1, 4));
-                l132 += __shfl_xor_sync(0xffffffffu, l132, 2, 4);
-                l132 += __shfl_xor_sync(0xffffffffu, l132, 1, 4);
 
                 const int partner = vtile ^ 1;
                 const int half_id = vtile & 1;
                 if (ep_g8 == 0) {
                     s_cta_qmax[half_id * kBT + ep_t] = mx32;
-                    s_cta_ql1[half_id * kBT + ep_t]  = l132;
                     *cluster.map_shared_rank(s_cta_qmax + half_id * kBT + ep_t, partner) = mx32;
-                    *cluster.map_shared_rank(s_cta_ql1 + half_id * kBT + ep_t, partner)  = l132;
                 }
                 cluster.sync();
                 if (half_id == 0 && ep_g8 == 0 &&
@@ -2198,8 +2190,7 @@ __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(kThreads, 2)
                 }
 
                 const float mx64 = fmaxf(s_cta_qmax[ep_t], s_cta_qmax[kBT + ep_t]);
-                const float l164 = s_cta_ql1[ep_t] + s_cta_ql1[kBT + ep_t];
-                const float sc   = mx64 > 0.0F ? fmaxf(mx64 * kGdnInvFp8Max, l164 * kGdnHolderFactor) : 0.0F;
+                const float sc   = mx64 > 0.0F ? mx64 * kGdnInvFp8Max : 0.0F;
                 const float invs = sc > 0.0F ? 1.0F / sc : 0.0F;
                 const std::uint16_t q0 = __nv_cvt_float2_to_fp8x2(
                     make_float2(o0.x * invs, o0.y * invs), __NV_SATFINITE, __NV_E4M3);

@@ -113,27 +113,17 @@ fp8_mma_tile_coordinates(std::int32_t linear, std::int32_t row_tiles, std::int32
     }
 }
 
-// Full-rate SM120 FP8 MMA with FP16 accumulation (2x throughput vs FP32 acc on GeForce Blackwell).
-// Safe inside each 64-element activation sub-block because fp8_a8_quantize_block64_kernel enforces
-// the Holder L1 bound sum(|x_q|) * 448 <= 63778 < 65504 before folding into FP32 accumulators.
-__device__ __forceinline__ void mma_fp8_e4m3_f16acc_zero(unsigned& d0, unsigned& d1,
+// SM120 FP8 MMA with exact FP32 accumulation (zero-initialized C for the first k32 step of each
+// 64-element activation sub-block; paired with full-dynamic-range max/448 E4M3 quantization).
+__device__ __forceinline__ void mma_fp8_e4m3_f32acc_zero(float& d0, float& d1, float& d2, float& d3,
                                                          unsigned a0, unsigned a1,
                                                          unsigned a2, unsigned a3,
                                                          unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0U));
-}
-
-__device__ __forceinline__ void mma_fp8_e4m3_f16acc(unsigned& d0, unsigned& d1,
-                                                    unsigned a0, unsigned a1,
-                                                    unsigned a2, unsigned a3,
-                                                    unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d0), "+r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    const float zero = 0.0F;
+    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(zero));
 }
 
 template <class Geometry, class Schedule, bool FullTokens, class Output,
@@ -249,8 +239,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
         __syncthreads();
 
-        auto load_fragments = [&](int k_step, unsigned(&a_fragments)[Schedule::kMmaTokens][4],
-                                  unsigned(&b_fragments)[Schedule::kMmaRows][2]) {
+        auto load_a_fragments = [&](int k_step, unsigned (&a_fragments)[Schedule::kMmaTokens][4]) {
 #pragma unroll
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
                 const int row = warp_token * Schedule::kWarpTokens + mma_token * 16 + a_row_offset;
@@ -261,99 +250,86 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                     a_fragments[mma_token][3],
                     smem_addr(activation_shared + stage * BM * BK + row * BK + physical_byte));
             }
-#pragma unroll
-            for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                const int row = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
-                const int logical_byte  = k_step * 32 + b_column_byte;
-                const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
-                ldmatrix_x2(b_fragments[mma_row][0], b_fragments[mma_row][1],
-                            smem_addr(weight_shared + stage * BN * BK + row * BK + physical_byte));
-            }
+        };
+        auto load_b_fragment = [&](int k_step, int mma_row, unsigned (&b_frag)[2]) {
+            const int row           = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
+            const int logical_byte  = k_step * 32 + b_column_byte;
+            const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            ldmatrix_x2(b_frag[0], b_frag[1],
+                        smem_addr(weight_shared + stage * BN * BK + row * BK + physical_byte));
         };
 
         static_assert((BK % 64) == 0, "fp8_mma_kernel requires BK divisible by 64");
         constexpr int kSubBlocks = BK / 64;
-        unsigned tile_acc[Schedule::kMmaTokens][Schedule::kMmaRows][2];
-        // Preload sub-block activation scales ahead of the MMA instructions to hide __ldg latency.
-        float sub_s0[Schedule::kMmaTokens];
-        float sub_s1[Schedule::kMmaTokens];
-        const int acc_tok = lane >> 2;
-        auto preload_scales = [&](int sub) {
+        const int acc_tok        = lane >> 2;
+#pragma unroll 1
+        for (int sub = 0; sub < kSubBlocks; ++sub) {
             const int kb        = k_tile * kSubBlocks + sub;
             const float* sc_row = activation_scales + static_cast<std::int64_t>(kb) * tokens;
+            float sub_s0[Schedule::kMmaTokens];
+            float sub_s1[Schedule::kMmaTokens];
 #pragma unroll
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-                const int tok0 = token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + acc_tok;
-                const int tok1 = tok0 + 8;
+                const int tok0 =
+                    token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + acc_tok;
+                const int tok1    = tok0 + 8;
                 sub_s0[mma_token] = (FullTokens || tok0 < tokens) ? __ldg(sc_row + tok0) : 0.0F;
                 sub_s1[mma_token] = (FullTokens || tok1 < tokens) ? __ldg(sc_row + tok1) : 0.0F;
             }
-        };
-        auto flush_subblock = [&]() {
+
+            float tile_acc[Schedule::kMmaTokens][Schedule::kMmaRows][4];
+            // k_step = 2 * sub (zero-init FP32 sub-block accumulator)
+            {
+                unsigned af[Schedule::kMmaTokens][4];
+                load_a_fragments(sub * 2, af);
+#pragma unroll
+                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                    unsigned bf[2];
+                    load_b_fragment(sub * 2, mma_row, bf);
+#pragma unroll
+                    for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                        mma_fp8_e4m3_f32acc_zero(
+                            tile_acc[mma_token][mma_row][0], tile_acc[mma_token][mma_row][1],
+                            tile_acc[mma_token][mma_row][2], tile_acc[mma_token][mma_row][3],
+                            af[mma_token][0], af[mma_token][1], af[mma_token][2], af[mma_token][3],
+                            bf[0], bf[1]);
+                    }
+                }
+            }
+            // k_step = 2 * sub + 1 (accumulate second k32 half into FP32 sub-block accumulator)
+            {
+                unsigned af[Schedule::kMmaTokens][4];
+                load_a_fragments(sub * 2 + 1, af);
+#pragma unroll
+                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                    unsigned bf[2];
+                    load_b_fragment(sub * 2 + 1, mma_row, bf);
+#pragma unroll
+                    for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                        mma_fp8_e4m3(
+                            tile_acc[mma_token][mma_row][0], tile_acc[mma_token][mma_row][1],
+                            tile_acc[mma_token][mma_row][2], tile_acc[mma_token][mma_row][3],
+                            af[mma_token][0], af[mma_token][1], af[mma_token][2], af[mma_token][3],
+                            bf[0], bf[1]);
+                    }
+                }
+            }
+            // Fold FP32 sub-block accumulator with block-64 activation scales
 #pragma unroll
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
                 const float s0 = sub_s0[mma_token];
                 const float s1 = sub_s1[mma_token];
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    const float2 f0 = __half22float2(
-                        *reinterpret_cast<const __half2*>(&tile_acc[mma_token][mma_row][0]));
-                    const float2 f1 = __half22float2(
-                        *reinterpret_cast<const __half2*>(&tile_acc[mma_token][mma_row][1]));
                     accumulators[mma_token][mma_row][0] =
-                        fmaf(f0.x, s0, accumulators[mma_token][mma_row][0]);
+                        fmaf(tile_acc[mma_token][mma_row][0], s0, accumulators[mma_token][mma_row][0]);
                     accumulators[mma_token][mma_row][1] =
-                        fmaf(f0.y, s0, accumulators[mma_token][mma_row][1]);
+                        fmaf(tile_acc[mma_token][mma_row][1], s0, accumulators[mma_token][mma_row][1]);
                     accumulators[mma_token][mma_row][2] =
-                        fmaf(f1.x, s1, accumulators[mma_token][mma_row][2]);
+                        fmaf(tile_acc[mma_token][mma_row][2], s1, accumulators[mma_token][mma_row][2]);
                     accumulators[mma_token][mma_row][3] =
-                        fmaf(f1.y, s1, accumulators[mma_token][mma_row][3]);
+                        fmaf(tile_acc[mma_token][mma_row][3], s1, accumulators[mma_token][mma_row][3]);
                 }
-            }
-        };
-
-        auto run_k_step = [&](int k_step, const unsigned (&af)[Schedule::kMmaTokens][4],
-                              const unsigned (&bf)[Schedule::kMmaRows][2]) {
-            if ((k_step & 1) == 0) preload_scales(k_step >> 1);
-#pragma unroll
-            for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-#pragma unroll
-                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    if ((k_step & 1) == 0) {
-                        mma_fp8_e4m3_f16acc_zero(
-                            tile_acc[mma_token][mma_row][0], tile_acc[mma_token][mma_row][1],
-                            af[mma_token][0], af[mma_token][1], af[mma_token][2], af[mma_token][3],
-                            bf[mma_row][0], bf[mma_row][1]);
-                    } else {
-                        mma_fp8_e4m3_f16acc(
-                            tile_acc[mma_token][mma_row][0], tile_acc[mma_token][mma_row][1],
-                            af[mma_token][0], af[mma_token][1], af[mma_token][2], af[mma_token][3],
-                            bf[mma_row][0], bf[mma_row][1]);
-                    }
-                }
-            }
-            if ((k_step & 1) == 1) flush_subblock();
-        };
-
-        if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
-            unsigned a_fragments[2][Schedule::kMmaTokens][4];
-            unsigned b_fragments[2][Schedule::kMmaRows][2];
-            load_fragments(0, a_fragments[0], b_fragments[0]);
-#pragma unroll
-            for (int k_step = 0; k_step < Schedule::kMmaK; ++k_step) {
-                const int slot = k_step & 1;
-                if (k_step + 1 < Schedule::kMmaK) {
-                    load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
-                }
-                run_k_step(k_step, a_fragments[slot], b_fragments[slot]);
-            }
-        } else {
-            unsigned a_fragments[Schedule::kMmaTokens][4];
-            unsigned b_fragments[Schedule::kMmaRows][2];
-#pragma unroll
-            for (int k_step = 0; k_step < Schedule::kMmaK; ++k_step) {
-                load_fragments(k_step, a_fragments, b_fragments);
-                run_k_step(k_step, a_fragments, b_fragments);
             }
         }
 

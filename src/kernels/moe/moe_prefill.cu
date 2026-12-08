@@ -123,15 +123,15 @@ bool moe_prefill_use_fp16_mma() {
     return enabled;
 }
 
-int moe_tile_rows(int T) {
-    if (T > 256) return 64;
+int moe_tile_rows(int T, bool has_fp4_buf) {
+    if (T > 256) return has_fp4_buf ? 64 : 32;
     return (moe_batch_mode() == MoeBatchMode::Legacy32) ? 32 : 16;
 }
 
 int moe_max_tiles_for(int T, int tr) { return kExperts + (T * kTopK) / tr; }
 
 int moe_tiles_capacity(int max_T) {
-    return std::max(moe_max_tiles_for(std::min(max_T, 256), 16), moe_max_tiles_for(max_T, 64));
+    return std::max(moe_max_tiles_for(std::min(max_T, 256), 16), moe_max_tiles_for(max_T, 32));
 }
 
 // ------------------------------------------------------------------------------------- router
@@ -1699,6 +1699,9 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
                               cudaStream_t stream) {
     static_assert(INTER == 512 || INTER == 256);
     const MoeBatchMode mode = moe_batch_mode();
+    if (tm == 64 && ws.fp4_buf == nullptr) {
+        throw std::invalid_argument("moe_prefill: TM=64 requires ws.fp4_buf != nullptr");
+    }
     const bool use_fp4_tm64 = (tm == 64 && ws.fp4_buf != nullptr);
     const bool use_fp4_tm16 = (tm == 16 && mode == MoeBatchMode::Fp4Tm16 && ws.fp4_buf != nullptr);
     const bool use_reg_tm16 = (tm == 16 && !use_fp4_tm16);
@@ -1861,7 +1864,7 @@ void moe_prefill_routed(const __nv_bfloat16* x, const float* router_logits, std:
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
                                                          ws.wts, ws.counts);
     CUDA_CHECK(cudaGetLastError());
-    const int tm        = moe_tile_rows(T);
+    const int tm        = moe_tile_rows(T, ws.fp4_buf != nullptr);
     const int max_tiles = moe_max_tiles_for(T, tm);
     prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
     CUDA_CHECK(cudaGetLastError());

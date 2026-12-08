@@ -26,7 +26,7 @@ namespace qwengine::kernels {
 // E[t][i] = bf16(e4m3(rows[t*2048 + i]) * weight_scale) from raw FP8 E4M3 rows [T][16][128].
 // `rows` may live in host-mapped pinned memory or device memory and must be 16-byte aligned.
 // E is BF16 [T][2048]. When e_q_codes/e_q_scales are non-null, also writes block-64 dynamic E4M3
-// activation quantization of E (Holder L1 bound) for A8Prequantized ple.key and ple.value.
+// activation quantization of E (full-range max/448 scale) for A8Prequantized ple.key and ple.value.
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
                  cudaStream_t stream, std::uint8_t* e_q_codes = nullptr,
                  float* e_q_scales = nullptr);

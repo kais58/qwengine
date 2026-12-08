@@ -49,13 +49,16 @@ struct ErrStats {
     double max_abs = 0.0;
     double rms     = 0.0;
     double rel_rms = 0.0;
+    double cos     = 1.0;
 };
 
 ErrStats compare_bf16(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
     require(a.size() == b.size(), "compare_bf16 size mismatch");
     double max_abs = 0.0;
     double sq_err  = 0.0;
+    double sq_a    = 0.0;
     double sq_ref  = 0.0;
+    double dot     = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         const double va = __bfloat162float(a[i]);
         const double vb = __bfloat162float(b[i]);
@@ -63,11 +66,14 @@ ErrStats compare_bf16(const std::vector<__nv_bfloat16>& a, const std::vector<__n
         const double d = std::fabs(va - vb);
         max_abs        = std::max(max_abs, d);
         sq_err += d * d;
+        sq_a += va * va;
         sq_ref += vb * vb;
+        dot += va * vb;
     }
     const double rms = std::sqrt(sq_err / std::max<std::size_t>(1, a.size()));
     const double rel = sq_ref > 0.0 ? std::sqrt(sq_err / sq_ref) : rms;
-    return {max_abs, rms, rel};
+    const double cos = (sq_a > 0.0 && sq_ref > 0.0) ? (dot / std::sqrt(sq_a * sq_ref)) : 1.0;
+    return {max_abs, rms, rel, cos};
 }
 
 ErrStats compare_f32(const std::vector<float>& a, const std::vector<float>& b) {
@@ -305,6 +311,178 @@ void test_gr_read_fused_case(int32_t T) {
         require(err.rms < 1e-3, "gr_read_a8_prequantized rms mismatch");
     }
     std::cout << "  GR fused T=" << T << " ok\n";
+}
+
+void test_a8_vs_a16_precision_regression() {
+    constexpr int32_t T = 525;
+    std::mt19937 rng(777);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+    // 1. fp8_a8 (N=2048, K=2048 StoreBf16) vs A16 BF16/FP32 reference at T=525.
+    //    Includes block-64 channel outliers + small channels (where Holder L1 scaling inflated
+    //    scales by 3.35x-68x and caused ~2.5-5% relL2) AND a full-scale product guard that would
+    //    overflow FP16 accumulation (>65504) if f16acc were ever reintroduced.
+    {
+        constexpr int32_t N = dims::kHidden;
+        constexpr int32_t K = dims::kHidden;
+        std::vector<__nv_bfloat16> h_x(std::size_t(T) * K);
+        for (int32_t t = 0; t < T; ++t) {
+            for (int32_t k = 0; k < K; ++k) {
+                const float v = ((k & 63) == 0) ? ((t & 1) ? 10.0f : -10.0f)
+                                                : (0.05f * gauss(rng));
+                h_x[std::size_t(t) * K + k] = __float2bfloat16_rn(v);
+            }
+        }
+        const auto h_wc = rand_e4m3(std::size_t(N) * K, rng);
+        const auto h_ws = rand_bf16(N, rng, 1e-4f, 5e-4f);
+
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_wc(h_wc.size());
+        DeviceBuffer d_ws(h_ws.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_y_a16(std::size_t(T) * N * sizeof(__nv_bfloat16));
+        DeviceBuffer d_y_a8(std::size_t(T) * N * sizeof(__nv_bfloat16));
+        DeviceBuffer d_lin_ws(std::max<std::size_t>(
+            detail::fp8_a8_workspace_bytes(T, K), linear_fp8_workspace_bytes(N, K, T)));
+        d_x.copy_from_host(h_x.data(), d_x.bytes);
+        d_wc.copy_from_host(h_wc.data(), d_wc.bytes);
+        d_ws.copy_from_host(h_ws.data(), d_ws.bytes);
+
+        const Fp8RowWeight w{static_cast<const uint8_t*>(d_wc.p),
+                             static_cast<const __nv_bfloat16*>(d_ws.p), N, K};
+
+        // Verify quantizer uses full dynamic range (scale == max/448, no Holder L1 inflation).
+        auto qws = detail::fp8_a8_workspace(d_lin_ws.p, d_lin_ws.bytes, T, K);
+        detail::launch_fp8_a8_quantize(static_cast<const __nv_bfloat16*>(d_x.p), T, K, qws, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_scales(std::size_t(T) * (K / 64));
+        CUDA_CHECK(cudaMemcpy(h_scales.data(), qws.scales, h_scales.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        const float expected_scale = 10.0f * (1.0f / 448.0f);
+        for (float sc : h_scales) {
+            require(std::fabs(sc - expected_scale) <= 1e-6f,
+                    "fp8_a8_quantize scale deviated from full-range max/448");
+        }
+
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(d_y_a16.p)), d_lin_ws.p,
+                   d_lin_ws.bytes, nullptr, Fp8LinearPath::A16);
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(d_y_a8.p)), d_lin_ws.p,
+                   d_lin_ws.bytes, nullptr, Fp8LinearPath::A8);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> y_a16(std::size_t(T) * N), y_a8(std::size_t(T) * N);
+        d_y_a16.copy_to_host(y_a16.data(), d_y_a16.bytes);
+        d_y_a8.copy_to_host(y_a8.data(), d_y_a8.bytes);
+        const auto err = compare_bf16(y_a8, y_a16);
+        if (!(err.cos > 0.999 && err.rel_rms < 0.015)) {
+            std::cerr << "fp8_a8 vs A16 precision regression T=" << T
+                      << " cos=" << err.cos << " relL2=" << err.rel_rms << "\n";
+            std::exit(1);
+        }
+
+        // Full-scale non-overflow check (64 * 448 * 448 = 12.8M >> 65504 FP16 max).
+        std::vector<__nv_bfloat16> h_ones(std::size_t(T) * K, __float2bfloat16_rn(1.0f));
+        std::vector<uint8_t> h_wmax(std::size_t(N) * K, uint8_t(0x7e));  // +448.0 in E4M3FN
+        std::vector<__nv_bfloat16> h_wsc(N, __float2bfloat16_rn(1e-4f));
+        d_x.copy_from_host(h_ones.data(), d_x.bytes);
+        d_wc.copy_from_host(h_wmax.data(), d_wc.bytes);
+        d_ws.copy_from_host(h_wsc.data(), d_ws.bytes);
+
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(d_y_a16.p)), d_lin_ws.p,
+                   d_lin_ws.bytes, nullptr, Fp8LinearPath::A16);
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(d_y_a8.p)), d_lin_ws.p,
+                   d_lin_ws.bytes, nullptr, Fp8LinearPath::A8);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        d_y_a16.copy_to_host(y_a16.data(), d_y_a16.bytes);
+        d_y_a8.copy_to_host(y_a8.data(), d_y_a8.bytes);
+        const auto ovf_err = compare_bf16(y_a8, y_a16);
+        if (!(ovf_err.cos > 0.9999 && ovf_err.rel_rms < 0.005)) {
+            std::cerr << "fp8_a8 f32acc overflow regression T=" << T
+                      << " cos=" << ovf_err.cos << " relL2=" << ovf_err.rel_rms << "\n";
+            std::exit(1);
+        }
+        std::cout << "  fp8_a8 vs A16 precision T=" << T << " cos=" << err.cos
+                  << " relL2=" << err.rel_rms << " (f32acc-fullscale relL2=" << ovf_err.rel_rms
+                  << ") ok\n";
+    }
+
+    // 2. gr_read_a8_prequantized vs A16 FP32-accumulating reference at T=525.
+    {
+        std::vector<__nv_bfloat16> h_Xn(std::size_t(T) * dims::kStreamHidden);
+        for (int32_t t = 0; t < T; ++t) {
+            for (int32_t k = 0; k < dims::kStreamHidden; ++k) {
+                const float v = ((k & 63) == 0) ? (8.0f * gauss(rng)) : gauss(rng);
+                h_Xn[std::size_t(t) * dims::kStreamHidden + k] = __float2bfloat16_rn(v);
+            }
+        }
+        const auto h_dw_c = rand_e4m3(std::size_t(dims::kGrLowRank) * dims::kStreamHidden, rng);
+        const auto h_dw_s = rand_bf16(dims::kGrLowRank, rng, 1e-4f, 5e-4f);
+        const auto h_uw_c = rand_e4m3(std::size_t(dims::kStreamHidden) * dims::kGrLowRank, rng);
+        const auto h_uw_s = rand_bf16(dims::kStreamHidden, rng, 1e-4f, 5e-4f);
+
+        DeviceBuffer d_Xn(h_Xn.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_dw_c(h_dw_c.size()), d_dw_s(h_dw_s.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_uw_c(h_uw_c.size()), d_uw_s(h_uw_s.size() * sizeof(__nv_bfloat16));
+        d_Xn.copy_from_host(h_Xn.data(), d_Xn.bytes);
+        d_dw_c.copy_from_host(h_dw_c.data(), d_dw_c.bytes);
+        d_dw_s.copy_from_host(h_dw_s.data(), d_dw_s.bytes);
+        d_uw_c.copy_from_host(h_uw_c.data(), d_uw_c.bytes);
+        d_uw_s.copy_from_host(h_uw_s.data(), d_uw_s.bytes);
+
+        const Fp8RowWeight w_down{static_cast<const uint8_t*>(d_dw_c.p),
+                                  static_cast<const __nv_bfloat16*>(d_dw_s.p), dims::kGrLowRank,
+                                  dims::kStreamHidden};
+        const Fp8RowWeight w_up{static_cast<const uint8_t*>(d_uw_c.p),
+                                static_cast<const __nv_bfloat16*>(d_uw_s.p), dims::kStreamHidden,
+                                dims::kGrLowRank};
+
+        const std::size_t q_bytes = detail::fp8_a8_workspace_bytes(T, dims::kStreamHidden);
+        const std::size_t r_bytes = std::size_t(T) * dims::kGrLowRank * sizeof(__nv_bfloat16);
+        const std::size_t m_bytes = std::size_t(T) * dims::kHidden * sizeof(__nv_bfloat16);
+        DeviceBuffer d_lin_ws(std::max<std::size_t>(
+            q_bytes, linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, T)));
+        DeviceBuffer d_r_ref(r_bytes);
+        DeviceBuffer d_mix_a16(m_bytes);
+        DeviceBuffer d_mix_a8(m_bytes);
+        DeviceBuffer d_xq(q_bytes);
+        DeviceBuffer d_scratch(gr_read_a8_scratch_bytes(T));
+
+        // BF16 / A16 FP32-accumulating reference
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn.p), T, w_down,
+                   linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r_ref.p)), d_lin_ws.p,
+                   d_lin_ws.bytes, nullptr, Fp8LinearPath::A16);
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_r_ref.p), T, w_up,
+                   linear_gr_mix(static_cast<__nv_bfloat16*>(d_mix_a16.p),
+                                 static_cast<const __nv_bfloat16*>(d_Xn.p)),
+                   d_lin_ws.p, d_lin_ws.bytes, nullptr, Fp8LinearPath::A16);
+
+        // Fused A8 prequantized GR read
+        auto xq = detail::fp8_a8_workspace(d_xq.p, q_bytes, T, dims::kStreamHidden);
+        detail::launch_fp8_a8_quantize(static_cast<const __nv_bfloat16*>(d_Xn.p), T,
+                                       dims::kStreamHidden, xq, nullptr);
+        gr_read_a8_prequantized(xq.codes, xq.scales, static_cast<const __nv_bfloat16*>(d_Xn.p), T,
+                                w_down.codes, w_down.scales, w_up.codes, w_up.scales,
+                                static_cast<__nv_bfloat16*>(d_mix_a8.p), d_scratch.p,
+                                d_scratch.bytes, nullptr, /*discard_xn_q=*/false,
+                                /*discard_xn=*/false);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> mix_a16(std::size_t(T) * dims::kHidden);
+        std::vector<__nv_bfloat16> mix_a8(mix_a16.size());
+        d_mix_a16.copy_to_host(mix_a16.data(), m_bytes);
+        d_mix_a8.copy_to_host(mix_a8.data(), m_bytes);
+        const auto err = compare_bf16(mix_a8, mix_a16);
+        if (!(err.cos > 0.999 && err.rel_rms < 0.015)) {
+            std::cerr << "gr_read_a8_prequantized vs A16 precision regression T=" << T
+                      << " cos=" << err.cos << " relL2=" << err.rel_rms << "\n";
+            std::exit(1);
+        }
+        std::cout << "  gr_read_a8_prequantized vs A16 precision T=" << T << " cos=" << err.cos
+                  << " relL2=" << err.rel_rms << " ok\n";
+    }
 }
 
 // =================================================================================================
@@ -1101,6 +1279,8 @@ int main(int argc, char** argv) {
     test_gr_read_fused_case(301);
     test_gr_read_fused_case(512);
     test_gr_read_fused_case(2048);
+
+    test_a8_vs_a16_precision_regression();
 
     test_gdn_prefill_fused_case(17, 2, false, false);
     test_gdn_prefill_fused_case(137, 2, false, false);

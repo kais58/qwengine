@@ -38,7 +38,7 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   __nv_bfloat16* r, cudaStream_t stream);
 
 // Prefill fused GR norm + inject GEMV + block-64 dynamic E4M3 activation quantization of Xn
-// (Holder L1 bound, bit-identical to gr_norm + fp8_a8_quantize_block64). Uses streaming loads
+// (full-range max/448 scale, bit-identical to gr_norm + fp8_a8_quantize_block64). Uses streaming loads
 // on FP32 X so the 64 MiB residual does not evict hot L2 state.
 // xn_q_codes: E4M3FN [T][8192] (16B aligned); xn_q_scales: FP32 [128][T] (4B aligned).
 void gr_norm_quant(const float* X, std::int32_t tokens, const float* hc_norm,

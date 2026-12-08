@@ -934,24 +934,19 @@ __global__ __launch_bounds__(kBulkThreads, 4) void tp2_sum_gr_write_norm_kernel(
             make_uint4(packed[0], packed[1], packed[2], packed[3]);
 
         if constexpr (QuantA8) {
-            constexpr float kInvFp8Max    = 1.0F / 448.0F;
-            constexpr float kHolderFactor = 448.0F / 60000.0F;
+            constexpr float kInvFp8Max = 1.0F / 448.0F;
             const float a0 = fabsf(rounded[0]), a1 = fabsf(rounded[1]);
             const float a2 = fabsf(rounded[2]), a3 = fabsf(rounded[3]);
             const float a4 = fabsf(rounded[4]), a5 = fabsf(rounded[5]);
             const float a6 = fabsf(rounded[6]), a7 = fabsf(rounded[7]);
             float maximum = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)),
                                   fmaxf(fmaxf(a4, a5), fmaxf(a6, a7)));
-            float l1      = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
             const unsigned qmask = 0xffu << (static_cast<unsigned>(tid) & 24u);
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) {
                 maximum = fmaxf(maximum, __shfl_xor_sync(qmask, maximum, off, 8));
-                l1 += __shfl_xor_sync(qmask, l1, off, 8);
             }
-            const float scale   = maximum > 0.0F
-                                      ? fmaxf(maximum * kInvFp8Max, l1 * kHolderFactor)
-                                      : 0.0F;
+            const float scale   = maximum > 0.0F ? maximum * kInvFp8Max : 0.0F;
             const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
             const std::uint16_t p0 = __nv_cvt_float2_to_fp8x2(
                 make_float2(rounded[0] * inverse, rounded[1] * inverse), __NV_SATFINITE, __NV_E4M3);

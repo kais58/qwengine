@@ -126,6 +126,7 @@ struct PackedPrefillIo {
     const int32_t* tokens        = nullptr;  // device [M_total]
     const int32_t* positions     = nullptr;  // device [M_total]
     const uint8_t* ple_rows      = nullptr;  // host-mapped [M_total][2048] if PLE not in VRAM
+    cudaEvent_t ple_done         = nullptr;  // optional event recorded once ple_dequant finishes reading ple_rows
     const PackedPrefillSeq* seqs = nullptr;
     int32_t num_seqs             = 0;        // K (1..32)
     bool capture_dflash          = false;    // capture 5 target taps when M_total <= dflash_max_ctx_rows

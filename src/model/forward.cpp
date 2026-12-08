@@ -1318,6 +1318,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             } else {
                 const uint8_t* rows = pio.ple_rows ? pio.ple_rows : ctx_.ple_rows;
                 k::ple_dequant(rows, M, ctx_.ple_weight_scale, ws.E, s);
+                if (pio.ple_done) check(cudaEventRecord(pio.ple_done, s), "packed ple_done record");
             }
             dense(ws.E, M, pw.key, k::linear_store_bf16(ws.K), s);
             dense(ws.E, M, pw.value, k::linear_store_bf16(ws.V), s);
