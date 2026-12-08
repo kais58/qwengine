@@ -82,6 +82,21 @@ __device__ __forceinline__ std::uint32_t add_scale_bf16x2_bits(std::uint32_t a,
     return *reinterpret_cast<const std::uint32_t*>(&vr);
 }
 
+__device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer, std::uint64_t seq) {
+    if (ld_acquire_sys_u64(trailer) == seq) return;
+    unsigned long long start;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    for (unsigned polls = 1; ld_acquire_sys_u64(trailer) != seq; ++polls) {
+        if ((polls & 255u) == 0) {
+            unsigned long long now;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            // No later kernel may consume this slot after an incomplete collective.
+            if (now - start >= 60'000'000'000ULL) asm volatile("trap;");
+        }
+        __nanosleep(32);
+    }
+}
+
 __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
                                                        std::uint32_t slot,
                                                        std::uint32_t bytes) {
@@ -99,17 +114,8 @@ __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& h
     __threadfence_system();
     st_release_sys_u64(&cmd->seq, seq);
 
-    const std::uint64_t* trailer_a = &handle.d_rx_trailer_a[slot].seq;
-    while (ld_acquire_sys_u64(trailer_a) != seq) {
-        __nanosleep(32);
-    }
-
-    if (split.use_dual_rail) {
-        const std::uint64_t* trailer_b = &handle.d_rx_trailer_b[slot].seq;
-        while (ld_acquire_sys_u64(trailer_b) != seq) {
-            __nanosleep(32);
-        }
-    }
+    wait_for_trailer(&handle.d_rx_trailer_a[slot].seq, seq);
+    if (split.use_dual_rail) wait_for_trailer(&handle.d_rx_trailer_b[slot].seq, seq);
 }
 
 __device__ __forceinline__ bool is_16b_aligned(const void* ptr) {
@@ -778,7 +784,7 @@ void launch_tp2_allreduce_bf16(cudaStream_t stream,
     if (handle.world_size <= 1) {
         if (partial_in != reduced_out) {
             const cudaError_t err = cudaMemcpyAsync(reduced_out, partial_in,
-                                                    num_elems * sizeof(__nv_bfloat16),
+                                                    collective_bytes(num_elems, sizeof(__nv_bfloat16)),
                                                     cudaMemcpyDeviceToDevice, stream);
             if (err != cudaSuccess) {
                 throw std::runtime_error(std::string("cudaMemcpyAsync failed: ") +
@@ -788,7 +794,7 @@ void launch_tp2_allreduce_bf16(cudaStream_t stream,
         return;
     }
 
-    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    const std::size_t bytes = collective_bytes(num_elems, sizeof(__nv_bfloat16));
     validate_launch(handle, slot, bytes, reduced_out);
 
     const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
@@ -828,7 +834,7 @@ void launch_tp2_allreduce_bf16_add_scale(cudaStream_t stream,
         return;
     }
 
-    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    const std::size_t bytes = collective_bytes(num_elems, sizeof(__nv_bfloat16));
     validate_launch(handle, slot, bytes, reduced_out);
 
     const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
@@ -862,7 +868,7 @@ void launch_tp2_exchange_topk(cudaStream_t stream,
     if (T <= 0 || K <= 0 || handle.world_size <= 1) { return; }
 
     const std::size_t count = static_cast<std::size_t>(T) * static_cast<std::size_t>(K);
-    const std::size_t bytes = count * sizeof(TopKPair);
+    const std::size_t bytes = collective_bytes(count, sizeof(TopKPair));
     validate_launch(handle, slot, bytes, peer_topk);
 
     const bool direct_tx = (static_cast<const void*>(local_topk) == handle.tx_buf(slot));
@@ -904,7 +910,7 @@ void launch_tp2_allreduce_gr_write(cudaStream_t stream,
         return;
     }
 
-    const std::size_t bytes = num_elems * sizeof(__nv_bfloat16);
+    const std::size_t bytes = collective_bytes(num_elems, sizeof(__nv_bfloat16));
     validate_launch(handle, slot, bytes, X);
 
     const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));

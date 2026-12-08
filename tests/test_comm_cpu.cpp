@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 #include <stdexcept>
 #include <vector>
 
@@ -293,8 +294,10 @@ void test_world_size_1_lifecycle() {
     require_throws([&] { transport.recv_control(&dummy, sizeof(dummy)); },
                    "ws1 recv_control(4B) throws");
 
-    // Idempotent shutdown.
+    // A shutdown notification can race the owner's explicit teardown.
+    std::jthread wake([&] { for (int i = 0; i < 128; ++i) transport.abort_control(); });
     transport.shutdown();
+    wake.join();
     transport.shutdown();
 
     // Invalid config throws from constructor.
@@ -316,6 +319,9 @@ int main() {
     test_tp_config_defaults_and_validation();
     test_ring_slot_and_slab_math();
     test_dual_rail_split_alignment();
+    require(collective_bytes(7, 2) == 14, "partial BF16 payload");
+    require_throws([] { (void)collective_bytes(std::numeric_limits<std::size_t>::max(), 2); },
+                   "collective byte range");
     test_topk_merge_oracle();
     test_world_size_1_lifecycle();
     std::cout << "PASS\n";

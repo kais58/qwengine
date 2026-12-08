@@ -26,6 +26,7 @@ struct BatchDecodeEntry {
     int32_t active_slot = -1;       // [0, state.max_running())
     int32_t position    = 0;        // current token position (anchor's pos)
     int32_t anchor      = 0;        // last committed token (fed at col 0)
+    int32_t forced_token = -1;
     int32_t spec_width  = 1;        // requested verify width (1, 4, or 8)
     bool enable_dflash  = false;    // draft next 7-token block with DFlash2
     kernels::SamplingConfig sampling{};  // per-seq sampling params (token_counts managed per-slot)
@@ -58,6 +59,11 @@ public:
     // when a slot is assigned to a new or restored request.
     void reset_slot(int32_t active_slot, const io::NgramHistory& history,
                     cudaStream_t s = nullptr);
+
+    io::NgramHistory& slot_history(int32_t slot) { return slot_ple_history_.at(slot); }
+
+    // Restores output-token counts before re-sampling a preempted sequence.
+    int32_t* restore_penalties(int32_t slot, std::span<const int32_t> history, cudaStream_t stream);
 
     // Notes `first_token` in the slot's penalty table and (when DFlash2 is loaded) immediately
     // drafts the initial 7-token DFlash2 block so the very first decode step verifies at full width.

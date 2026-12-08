@@ -17,6 +17,7 @@
 #include "core/model_dims.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
+#include "kernels/vision/vision_dims.h"
 #include "model/batch_step_runner.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
@@ -155,10 +156,9 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp)
 // Per-page 64-bit vision span hashes for RadixTree prefix-cache disambiguation.
 std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& prompt) {
     if (!prompt.has_vision()) return {};
-    const std::size_t full_pages =
-        prompt.token_ids.size() / static_cast<std::size_t>(cache::kPageSize);
-    std::vector<std::uint64_t> hashes(full_pages, 0ULL);
-    for (std::size_t p = 0; p < full_pages; ++p) {
+    const std::size_t pages = (prompt.token_ids.size() + cache::kPageSize - 1) / cache::kPageSize;
+    std::vector<std::uint64_t> hashes(pages, 0ULL);
+    for (std::size_t p = 0; p < pages; ++p) {
         const std::int32_t page_lo = static_cast<std::int32_t>(p * cache::kPageSize);
         const std::int32_t page_hi = page_lo + cache::kPageSize;
         bool intersects            = false;
@@ -172,6 +172,7 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
         std::array<std::pair<TokenId, std::uint64_t>, cache::kPageSize> pairs{};
         for (int i = 0; i < cache::kPageSize; ++i) {
             const std::int32_t pos = page_lo + i;
+            if (static_cast<std::size_t>(pos) >= prompt.token_ids.size()) break;
             std::uint64_t img_hash = 0ULL;
             for (const auto& img : prompt.images) {
                 if (pos >= img.token_offset && pos < img.token_offset + img.token_count) {
@@ -276,7 +277,8 @@ std::vector<std::uint8_t> serialize_vision_sideband(const VisionChunkSideband& s
     return buf;
 }
 
-VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> bytes) {
+VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> bytes,
+                                                std::size_t chunk_tokens) {
     std::size_t off = 0;
     auto read_raw   = [&](void* dst, std::size_t n) {
         if (n > bytes.size() - off) {
@@ -299,6 +301,9 @@ VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> by
     VisionChunkSideband sb;
     sb.rope_delta            = read_i32();
     const std::uint32_t mlen = read_u32();
+    if (mlen != chunk_tokens + 1 || mlen > (bytes.size() - off) / (3 * sizeof(std::int32_t))) {
+        throw std::runtime_error("invalid vision position count");
+    }
     sb.mrope_t.resize(mlen);
     sb.mrope_h.resize(mlen);
     sb.mrope_w.resize(mlen);
@@ -308,6 +313,9 @@ VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> by
         read_raw(sb.mrope_w.data(), sizeof(std::int32_t) * mlen);
     }
     const std::uint32_t nimg = read_u32();
+    if (nimg > chunk_tokens || nimg > (bytes.size() - off) / (5 * sizeof(std::uint32_t))) {
+        throw std::runtime_error("invalid vision image count");
+    }
     sb.images.reserve(nimg);
     for (std::uint32_t i = 0; i < nimg; ++i) {
         VisionSidebandImage img;
@@ -316,6 +324,14 @@ VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> by
         img.token_offset         = read_i32();
         img.token_count          = read_i32();
         const std::uint32_t plen = read_u32();
+        const std::int64_t patches = std::int64_t(img.grid_h) * img.grid_w;
+        if (img.grid_h <= 0 || img.grid_w <= 0 || img.grid_h % 2 || img.grid_w % 2 ||
+            img.token_offset < 0 || img.token_count <= 0 ||
+            patches != std::int64_t(img.token_count) * vision_dims::kVisionMergeUnit ||
+            patches != plen / vision_dims::kVisionPatchDim || plen % vision_dims::kVisionPatchDim ||
+            plen > (bytes.size() - off) / sizeof(std::uint16_t)) {
+            throw std::runtime_error("invalid vision patch dimensions");
+        }
         img.patches.resize(plen);
         if (plen > 0) {
             read_raw(img.patches.data(), sizeof(std::uint16_t) * plen);
@@ -328,8 +344,11 @@ VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> by
     return sb;
 }
 
+constexpr std::size_t kMaxControlFrameBytes = 256ULL << 20;
+
 void send_control_frame(comm::RdmaTransport* comm, std::span<const std::uint8_t> bytes) {
     const std::uint64_t len = static_cast<std::uint64_t>(bytes.size());
+    if (len > kMaxControlFrameBytes) throw std::length_error("control frame exceeds size limit");
     comm->send_control(&len, sizeof(len));
     if (len > 0) {
         comm->send_control(bytes.data(), bytes.size());
@@ -339,6 +358,7 @@ void send_control_frame(comm::RdmaTransport* comm, std::span<const std::uint8_t>
 std::vector<std::uint8_t> recv_control_frame(comm::RdmaTransport* comm) {
     std::uint64_t len = 0;
     comm->recv_control(&len, sizeof(len));
+    if (len > kMaxControlFrameBytes) throw std::length_error("control frame exceeds size limit");
     std::vector<std::uint8_t> buf(static_cast<std::size_t>(len));
     if (len > 0) {
         comm->recv_control(buf.data(), buf.size());
@@ -545,13 +565,9 @@ Engine::Impl::~Impl() {
         std::lock_guard lock(mu);
         stopping = true;
         if (current) current->cancelled.store(true);
+        if (options.tp_rank > 0 && rt_ && rt_->comm()) rt_->comm()->abort_control();
     }
     cv.notify_all();
-    // On Rank > 0, the worker thread may be blocked inside recv_control() waiting for the next
-    // StepPlan from Rank 0. Shutdown the OOB socket so direct SIGTERM on Rank 1 exits cleanly.
-    if (options.tp_size > 1 && options.tp_rank > 0 && rt_ != nullptr && rt_->comm() != nullptr) {
-        rt_->comm()->abort_control();
-    }
     if (worker_.joinable()) worker_.join();
 }
 
@@ -842,14 +858,16 @@ double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
             vci_ptr = &vci;
         }
 
-        const kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
+        kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
+        sc.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.penalty_history, s);
         std::int32_t sampled_first       = 0;
         rt_->prefill_paged_chunk(pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos),
-                                 {}, hist, nullptr, pf.is_final_chunk, &sc, sc.seed,
+                                 {}, hist, &batch_runner_->slot_history(pf.active_slot), pf.is_final_chunk, &sc, sc.seed,
                                  pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr);
 
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
+            if (pf.forced_token >= 0) sampled_first = pf.forced_token;
             batch_runner_->draft_after_prefill(
                 pf.active_slot, sampled_first,
                 static_cast<std::int32_t>(pf.start_pos + pf.tokens.size()), sc, s);
@@ -887,7 +905,9 @@ double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
             pr.tokens        = pf.tokens;
             pr.start_pos     = static_cast<std::int32_t>(pf.start_pos);
             pr.history       = io::NgramHistory{pf.history_prev1, pf.history_prev2};
+            pr.history_out   = &batch_runner_->slot_history(pf.active_slot);
             pr.sampling      = to_sampling_config(pf.sampling);
+            pr.sampling.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.penalty_history, s);
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
             preqs.push_back(pr);
@@ -904,6 +924,7 @@ double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
         const bool run_initial_draft = (plan.prefill_batch.size() <= 8u);
         for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
             const auto& pf = plan.prefill_batch[i];
+            if (pf.forced_token >= 0) sampled_first[i] = pf.forced_token;
             const bool needs_penalty =
                 (pf.sampling.presence_penalty != 0.0f || pf.sampling.frequency_penalty != 0.0f);
             if (pf.is_final_chunk && (run_initial_draft || needs_penalty || !rt_->has_dflash())) {
@@ -932,6 +953,7 @@ double Engine::Impl::execute_step_plan(const cache::StepPlan& plan,
             bde.active_slot   = e.active_slot;
             bde.position      = static_cast<std::int32_t>(e.pos);
             bde.anchor        = e.last_token;
+            bde.forced_token  = e.forced_token;
             bde.spec_width    = e.spec_width;
             bde.enable_dflash = e.enable_dflash;
             bde.sampling      = to_sampling_config(e.sampling);
@@ -982,6 +1004,7 @@ void Engine::Impl::publish_batched_stats(const cache::RadixTree& radix,
     local_.kv_cache_memory_gb   = static_cast<double>(rt_->state().bytes()) / double(1ULL << 30);
     local_.cache_hit_rate       = rm.cache_hit_rate();
     local_.preemptions_total    = sm.preemptions_total;
+    local_.cancelled_requests   = sm.cancelled_requests;
     local_.total_prompt_tokens  = rm.prompt_tokens_total;
 
     std::lock_guard lock(mu);
@@ -1085,24 +1108,110 @@ void Engine::Impl::run_batched_rank0() {
         return cap;
     };
 
+    auto consume_control = [&](BatchedRequestContext& ctx, std::uint32_t pos_after, auto& result) {
+        ++ctx.control_cursor;
+        if (ctx.control_cursor >= ctx.control_tokens_full.size()) {
+            const std::uint32_t rem =
+                ctx.effective_max_tokens > ctx.generated.size()
+                    ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
+                                                 ctx.generated.size())
+                    : 0u;
+            const text::OutputDecision dec =
+                ctx.session.preview_control(ctx.control_tokens_full, rem);
+            publish_ctx_output(ctx, ctx.session.commit_preview());
+            ctx.generated.insert(ctx.generated.end(),
+                                 ctx.control_tokens_full.begin(),
+                                 ctx.control_tokens_full.end());
+            push_ctx_timing(ctx);
+            ctx.control_tokens_full.clear();
+            ctx.control_cursor = 0;
+
+            result.finished      = dec.finished();
+            result.finish_reason = dec.finish_reason;
+            if (dec.finished()) {
+                ctx.decision_finished = true;
+                ctx.final_reason      = dec.finish_reason;
+            } else if (pos_after + 1u > static_cast<std::uint32_t>(capacity)) {
+                const auto term =
+                    ctx.session.preview_terminal(FinishReason::ContextCapacity);
+                publish_ctx_output(ctx, ctx.session.commit_preview());
+                result.finished          = true;
+                result.finish_reason     = term.finish_reason;
+                ctx.decision_finished = true;
+                ctx.final_reason      = term.finish_reason;
+            } else {
+                result.next_max_spec_width = compute_next_spec_cap(ctx, pos_after);
+            }
+        } else {
+            result.next_max_spec_width = 1;
+        }
+    };
+
+    auto consume_first_token = [&](BatchedRequestContext& ctx, TokenId first_token,
+                                   std::uint32_t end_pos, Clock::time_point sampled_at,
+                                   cache::PrefillChunkResult& pcr) {
+        if (!ctx.first_token_sent) {
+            ctx.t_first                            = sampled_at;
+            ctx.first_token_sent                   = true;
+            ctx.result.timings.prefill_seconds     = ctx.prefill_accum_s;
+            ctx.result.timings.prompt_wall_seconds = seconds_between(ctx.t_begin, ctx.t_first);
+            ctx.result.timings.first_token_seconds =
+                ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, ctx.t_first);
+        }
+
+        if (!ctx.control_tokens_full.empty()) {
+            pcr.first_generated_token = first_token;
+            consume_control(ctx, end_pos, pcr);
+        } else {
+            const std::uint32_t remaining =
+                ctx.effective_max_tokens > ctx.generated.size()
+                    ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
+                    : 0u;
+            const TokenId tok_arr[1] = {first_token};
+            const text::OutputDecision dec =
+                ctx.session.preview_model(tok_arr, remaining, ctx.limit_reason);
+            publish_ctx_output(ctx, ctx.session.commit_preview());
+            if (dec.accepted_tokens > 0) {
+                ctx.generated.push_back(first_token);
+            }
+            push_ctx_timing(ctx);
+
+            if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
+                const auto ctrl = ctx.session.pending_control_tokens();
+                ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
+                ctx.control_cursor = 0;
+            }
+            pcr.first_generated_token = first_token;
+            pcr.finished              = dec.finished();
+            pcr.finish_reason         = dec.finish_reason;
+            if (dec.finished()) {
+                ctx.decision_finished = true;
+                ctx.final_reason      = dec.finish_reason;
+            } else {
+                pcr.next_max_spec_width = compute_next_spec_cap(ctx, end_pos);
+            }
+        }
+    };
+
     auto drain_completed = [&] {
         const auto completed = scheduler.take_completed();
         for (const auto& info : completed) {
             auto it = active_requests.find(info.request_id);
             if (it == active_requests.end()) continue;
-            BatchedRequestContext ctx = std::move(it->second);
-            active_requests.erase(it);
+            BatchedRequestContext& ctx = it->second;
 
             if (ctx.timed_out) {
                 ctx.rq->fail(std::make_exception_ptr(
                     RequestError(RequestErrorKind::QueueTimeout,
                                  "inference request expired while waiting in the queue")));
+                active_requests.erase(it);
                 continue;
             }
             if (info.finish_reason == FinishReason::ContextCapacity && !ctx.first_token_sent) {
                 ctx.rq->fail(std::make_exception_ptr(
                     RequestError(RequestErrorKind::ContextLengthExceeded,
                                  "request exceeded KV cache pool capacity")));
+                active_requests.erase(it);
                 continue;
             }
             if (!ctx.decision_finished) {
@@ -1128,6 +1237,7 @@ void Engine::Impl::run_batched_rank0() {
             ctx.result.timings.total_seconds =
                 ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, t_end);
             ctx.rq->finish(std::move(ctx.result));
+            active_requests.erase(it);
         }
     };
 
@@ -1139,131 +1249,144 @@ void Engine::Impl::run_batched_rank0() {
         }
         const auto now = Clock::now();
         for (auto& rq : incoming) {
-            if (rq->cancelled.load()) {
-                GenerationResult res;
-                res.prompt                     = rq->summary;
-                res.thinking.configured_budget = rq->options.execution.thinking.budget;
-                res.speculative.backend        = options.speculative.backend;
-                res.timings.prepare_seconds    = rq->preparation.seconds;
-                res.timings.total_seconds =
-                    rq->preparation.seconds + seconds_between(rq->submitted, now);
-                res.finish_reason = FinishReason::Cancelled;
-                rq->finish(std::move(res));
-                continue;
-            }
-            if (now > rq->deadline) {
-                rq->fail(std::make_exception_ptr(
-                    RequestError(RequestErrorKind::QueueTimeout,
-                                 "inference request expired while waiting in the queue")));
-                continue;
-            }
-            const auto n = static_cast<std::int32_t>(rq->prompt.token_ids.size());
-            if (n == 0) {
-                rq->fail(std::make_exception_ptr(
-                    RequestError(RequestErrorKind::InvalidRequest, "prompt is empty")));
-                continue;
-            }
-            if (n >= capacity) {
-                rq->fail(std::make_exception_ptr(RequestError(
-                    RequestErrorKind::ContextLengthExceeded,
-                    "prompt of " + std::to_string(n) + " tokens leaves no room in context " +
-                        std::to_string(capacity))));
-                continue;
-            }
-            if (rq->prompt.has_vision() && !rt_->has_vision()) {
-                rq->fail(std::make_exception_ptr(RequestError(
-                    RequestErrorKind::InvalidRequest,
-                    "vision encoder is not loaded for multimodal prompt")));
-                continue;
-            }
-
-            const std::uint32_t requested = rq->options.execution.requested_output_tokens;
-            const auto room               = static_cast<std::uint32_t>(capacity - n);
-            const std::uint32_t effective = std::min(requested, room);
-            const FinishReason limit_reason =
-                requested <= room ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
-
-            text::OutputSession session = frontend.make_output_session(
-                rq->prompt, rq->options.stop, rq->options.output, rq->options.execution.thinking);
-            try {
-                session.validate_generation_capacity(effective);
-            } catch (const std::invalid_argument& error) {
-                rq->fail(std::make_exception_ptr(RequestError(
-                    RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what())));
-                continue;
-            }
-
-            cache::RequestSpec spec;
-            spec.prompt_tokens      = rq->prompt.token_ids;
-            spec.page_vision_hashes = compute_page_vision_hashes(rq->prompt);
-            spec.max_new_tokens     = effective;
-            spec.sampling           = rq->sampling;
-            spec.stop_tokens.clear();  // OutputSession is authoritative for all stop semantics.
-            spec.allow_prefix_reuse =
-                rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
-            spec.enable_dflash = enable_spec;
-            spec.rope_delta    = rq->prompt.mrope_delta;
-            spec.has_vision    = rq->prompt.has_vision();
-
             std::uint64_t req_id = 0;
             try {
+                if (rq->cancelled.load()) {
+                    GenerationResult res;
+                    res.prompt                     = rq->summary;
+                    res.thinking.configured_budget = rq->options.execution.thinking.budget;
+                    res.speculative.backend        = options.speculative.backend;
+                    res.timings.prepare_seconds    = rq->preparation.seconds;
+                    res.timings.total_seconds =
+                        rq->preparation.seconds + seconds_between(rq->submitted, now);
+                    res.finish_reason = FinishReason::Cancelled;
+                    rq->finish(std::move(res));
+                    continue;
+                }
+                if (now > rq->deadline) {
+                    rq->fail(std::make_exception_ptr(
+                        RequestError(RequestErrorKind::QueueTimeout,
+                                     "inference request expired while waiting in the queue")));
+                    continue;
+                }
+                const auto n = static_cast<std::int32_t>(rq->prompt.token_ids.size());
+                if (n == 0) {
+                    rq->fail(std::make_exception_ptr(
+                        RequestError(RequestErrorKind::InvalidRequest, "prompt is empty")));
+                    continue;
+                }
+                if (n >= capacity) {
+                    rq->fail(std::make_exception_ptr(RequestError(
+                        RequestErrorKind::ContextLengthExceeded,
+                        "prompt of " + std::to_string(n) + " tokens leaves no room in context " +
+                            std::to_string(capacity))));
+                    continue;
+                }
+                if (rq->prompt.has_vision() && !rt_->has_vision()) {
+                    rq->fail(std::make_exception_ptr(RequestError(
+                        RequestErrorKind::InvalidRequest,
+                        "vision encoder is not loaded for multimodal prompt")));
+                    continue;
+                }
+
+                const std::uint32_t requested = rq->options.execution.requested_output_tokens;
+                const auto room               = static_cast<std::uint32_t>(capacity - n);
+                const std::uint32_t effective = std::min(requested, room);
+                const FinishReason limit_reason =
+                    requested <= room ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
+
+                text::OutputSession session = frontend.make_output_session(
+                    rq->prompt, rq->options.stop, rq->options.output, rq->options.execution.thinking);
+                try {
+                    session.validate_generation_capacity(effective);
+                } catch (const std::invalid_argument& error) {
+                    rq->fail(std::make_exception_ptr(RequestError(
+                        RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what())));
+                    continue;
+                }
+
+                cache::RequestSpec spec;
+                spec.prompt_tokens      = rq->prompt.token_ids;
+                spec.page_vision_hashes = compute_page_vision_hashes(rq->prompt);
+                spec.max_new_tokens     = effective;
+                spec.sampling           = rq->sampling;
+                spec.stop_tokens.clear();  // OutputSession is authoritative for all stop semantics.
+                spec.allow_prefix_reuse =
+                    rq->prompt.allow_prefix_reuse && rq->options.execution.allow_prefix_reuse;
+                spec.enable_dflash = enable_spec;
+                spec.rope_delta    = rq->prompt.mrope_delta;
+                spec.has_vision    = rq->prompt.has_vision();
+
+                BatchedRequestContext ctx;
+                ctx.rq                                 = rq;
+                ctx.session                            = std::move(session);
+                ctx.effective_max_tokens               = effective;
+                ctx.limit_reason                       = limit_reason;
+                ctx.t_begin                            = now;
+                ctx.result.prompt                      = ctx.rq->summary;
+                ctx.result.thinking.configured_budget  = ctx.rq->options.execution.thinking.budget;
+                ctx.result.speculative.backend         = options.speculative.backend;
+                ctx.result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
+                ctx.result.timings.prepare_seconds     = ctx.rq->preparation.seconds;
                 req_id = scheduler.submit_request(std::move(spec));
+                ctx.req_id = req_id;
+                active_requests.emplace(req_id, std::move(ctx));
             } catch (...) {
                 rq->fail(std::current_exception());
-                continue;
+                if (req_id) (void)scheduler.cancel_request(req_id);
             }
-
-            BatchedRequestContext ctx;
-            ctx.req_id                             = req_id;
-            ctx.rq                                 = std::move(rq);
-            ctx.session                            = std::move(session);
-            ctx.effective_max_tokens               = effective;
-            ctx.limit_reason                       = limit_reason;
-            ctx.t_begin                            = now;
-            ctx.result.prompt                      = ctx.rq->summary;
-            ctx.result.thinking.configured_budget  = ctx.rq->options.execution.thinking.budget;
-            ctx.result.speculative.backend         = options.speculative.backend;
-            ctx.result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
-            ctx.result.timings.prepare_seconds     = ctx.rq->preparation.seconds;
-            active_requests.emplace(req_id, std::move(ctx));
         }
     };
 
     std::uint64_t step_counter = 0;
     for (;;) {
-        drain_inbox();
-
-        // Propagate cancellations and waiting queue timeouts into Scheduler.
-        const auto now = Clock::now();
-        for (auto& [req_id, ctx] : active_requests) {
-            if (ctx.rq->cancelled.load()) {
-                (void)scheduler.cancel_request(req_id);
-            } else if (!ctx.started_prefill && now > ctx.rq->deadline) {
-                ctx.timed_out = true;
-                (void)scheduler.cancel_request(req_id);
-            }
-        }
-        drain_completed();
-
-        if (scheduler.empty()) {
-            publish_batched_stats(radix_tree, scheduler);
-            std::unique_lock lock(mu);
-            cv.wait(lock, [this] { return stopping || !queue.empty(); });
-            if (stopping) break;
-            continue;
-        }
-        {
-            std::lock_guard lock(mu);
-            if (stopping) break;
-        }
-
-        cache::StepPlan plan = scheduler.next_step();
-        drain_completed();
-        if (plan.kind == cache::StepPlan::Kind::Idle) {
-            continue;
-        }
-
         try {
+            drain_inbox();
+
+            // Propagate cancellations and waiting queue timeouts into Scheduler.
+            const auto now = Clock::now();
+            for (auto& [req_id, ctx] : active_requests) {
+                if (ctx.rq->cancelled.load()) {
+                    (void)scheduler.cancel_request(req_id);
+                } else if (!ctx.started_prefill && now > ctx.rq->deadline) {
+                    ctx.timed_out = true;
+                    (void)scheduler.cancel_request(req_id);
+                }
+            }
+            drain_completed();
+
+            if (scheduler.empty()) {
+                publish_batched_stats(radix_tree, scheduler);
+                std::unique_lock lock(mu);
+                cv.wait(lock, [this] { return stopping || !queue.empty(); });
+                if (stopping) break;
+                continue;
+            }
+            {
+                std::lock_guard lock(mu);
+                if (stopping) break;
+            }
+
+            cache::StepPlan plan = scheduler.next_step();
+            drain_completed();
+            if (plan.kind == cache::StepPlan::Kind::Idle) {
+                continue;
+            }
+
+            auto forced_token = [&](std::uint64_t id) -> TokenId {
+                const auto& ctx = active_requests.at(id);
+                return ctx.control_tokens_full.empty() ? -1 : ctx.control_tokens_full.at(ctx.control_cursor);
+            };
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk) {
+                plan.prefill.forced_token = forced_token(plan.prefill.request_id);
+            }
+            for (auto& pf : plan.prefill_batch) {
+                if (pf.is_final_chunk) pf.forced_token = forced_token(pf.request_id);
+            }
+            for (auto& entry : plan.decode_entries) {
+                entry.forced_token = forced_token(entry.request_id);
+                if (entry.forced_token >= 0) entry.spec_width = 1;
+            }
             if (comm != nullptr) {
                 send_control_frame(comm, plan.serialize());
             }
@@ -1321,42 +1444,7 @@ void Engine::Impl::run_batched_rank0() {
                 cache::PrefillChunkResult pcr;
                 pcr.request_id = plan.prefill.request_id;
                 if (plan.prefill.is_final_chunk) {
-                    if (!ctx.first_token_sent) {
-                        ctx.t_first                            = Clock::now();
-                        ctx.first_token_sent                   = true;
-                        ctx.result.timings.prefill_seconds     = ctx.prefill_accum_s;
-                        ctx.result.timings.prompt_wall_seconds = seconds_between(ctx.t_begin, ctx.t_first);
-                        ctx.result.timings.first_token_seconds =
-                            ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, ctx.t_first);
-                    }
-
-                    const std::uint32_t remaining =
-                        ctx.effective_max_tokens > ctx.generated.size()
-                            ? static_cast<std::uint32_t>(ctx.effective_max_tokens - ctx.generated.size())
-                            : 0u;
-                    const TokenId tok_arr[1] = {first_token};
-                    const text::OutputDecision dec =
-                        ctx.session.preview_model(tok_arr, remaining, ctx.limit_reason);
-                    publish_ctx_output(ctx, ctx.session.commit_preview());
-                    if (dec.accepted_tokens > 0) {
-                        ctx.generated.push_back(first_token);
-                    }
-                    push_ctx_timing(ctx);
-
-                    if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
-                        const auto ctrl = ctx.session.pending_control_tokens();
-                        ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
-                        ctx.control_cursor = 0;
-                    }
-                    pcr.first_generated_token = first_token;
-                    pcr.finished              = dec.finished();
-                    pcr.finish_reason         = dec.finish_reason;
-                    if (dec.finished()) {
-                        ctx.decision_finished = true;
-                        ctx.final_reason      = dec.finish_reason;
-                    } else {
-                        pcr.next_max_spec_width = compute_next_spec_cap(ctx, end_pos);
-                    }
+                    consume_first_token(ctx, first_token, end_pos, Clock::now(), pcr);
                 }
                 scheduler.finish_prefill_chunk(pcr);
                 drain_completed();
@@ -1409,46 +1497,7 @@ void Engine::Impl::run_batched_rank0() {
                     cache::PrefillChunkResult pcr;
                     pcr.request_id = pf.request_id;
                     if (pf.is_final_chunk) {
-                        const std::int32_t first_token = batch_first_tokens[i];
-                        if (!ctx.first_token_sent) {
-                            ctx.t_first                            = t_first_now;
-                            ctx.first_token_sent                   = true;
-                            ctx.result.timings.prefill_seconds     = ctx.prefill_accum_s;
-                            ctx.result.timings.prompt_wall_seconds =
-                                seconds_between(ctx.t_begin, ctx.t_first);
-                            ctx.result.timings.first_token_seconds =
-                                ctx.rq->preparation.seconds +
-                                seconds_between(ctx.rq->submitted, ctx.t_first);
-                        }
-
-                        const std::uint32_t remaining =
-                            ctx.effective_max_tokens > ctx.generated.size()
-                                ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
-                                                             ctx.generated.size())
-                                : 0u;
-                        const TokenId tok_arr[1] = {first_token};
-                        const text::OutputDecision dec =
-                            ctx.session.preview_model(tok_arr, remaining, ctx.limit_reason);
-                        publish_ctx_output(ctx, ctx.session.commit_preview());
-                        if (dec.accepted_tokens > 0) {
-                            ctx.generated.push_back(first_token);
-                        }
-                        push_ctx_timing(ctx);
-
-                        if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
-                            const auto ctrl = ctx.session.pending_control_tokens();
-                            ctx.control_tokens_full.assign(ctrl.begin(), ctrl.end());
-                            ctx.control_cursor = 0;
-                        }
-                        pcr.first_generated_token = first_token;
-                        pcr.finished              = dec.finished();
-                        pcr.finish_reason         = dec.finish_reason;
-                        if (dec.finished()) {
-                            ctx.decision_finished = true;
-                            ctx.final_reason      = dec.finish_reason;
-                        } else {
-                            pcr.next_max_spec_width = compute_next_spec_cap(ctx, end_pos);
-                        }
+                        consume_first_token(ctx, batch_first_tokens[i], end_pos, t_first_now, pcr);
                     }
                     pcrs.push_back(std::move(pcr));
                 }
@@ -1498,44 +1547,8 @@ void Engine::Impl::run_batched_rank0() {
                         entry.pos + static_cast<std::uint32_t>(out.accepted_count);
 
                     if (!ctx.control_tokens_full.empty()) {
-                        // Thinking-budget forced close: inject control token 1-by-1.
-                        const TokenId ctok = ctx.control_tokens_full[ctx.control_cursor++];
-                        dsr.accepted_tokens = {ctok};
-                        if (ctx.control_cursor >= ctx.control_tokens_full.size()) {
-                            const std::uint32_t rem =
-                                ctx.effective_max_tokens > ctx.generated.size()
-                                    ? static_cast<std::uint32_t>(ctx.effective_max_tokens -
-                                                                 ctx.generated.size())
-                                    : 0u;
-                            const text::OutputDecision dec =
-                                ctx.session.preview_control(ctx.control_tokens_full, rem);
-                            publish_ctx_output(ctx, ctx.session.commit_preview());
-                            ctx.generated.insert(ctx.generated.end(),
-                                                 ctx.control_tokens_full.begin(),
-                                                 ctx.control_tokens_full.end());
-                            push_ctx_timing(ctx);
-                            ctx.control_tokens_full.clear();
-                            ctx.control_cursor = 0;
-
-                            dsr.finished      = dec.finished();
-                            dsr.finish_reason = dec.finish_reason;
-                            if (dec.finished()) {
-                                ctx.decision_finished = true;
-                                ctx.final_reason      = dec.finish_reason;
-                            } else if (pos_after + 1u > static_cast<std::uint32_t>(capacity)) {
-                                const auto term =
-                                    ctx.session.preview_terminal(FinishReason::ContextCapacity);
-                                publish_ctx_output(ctx, ctx.session.commit_preview());
-                                dsr.finished          = true;
-                                dsr.finish_reason     = term.finish_reason;
-                                ctx.decision_finished = true;
-                                ctx.final_reason      = term.finish_reason;
-                            } else {
-                                dsr.next_max_spec_width = compute_next_spec_cap(ctx, pos_after);
-                            }
-                        } else {
-                            dsr.next_max_spec_width = 1;
-                        }
+                        dsr.accepted_tokens = {out.accepted_tokens[0]};
+                        consume_control(ctx, pos_after, dsr);
                     } else {
                         const std::uint32_t rem =
                             ctx.effective_max_tokens > ctx.generated.size()
@@ -1602,6 +1615,7 @@ void Engine::Impl::run_batched_rank0() {
             }
         } catch (const std::exception& error) {
             spdlog::error("batched engine step failed: {}", error.what());
+            if (comm) comm->abort_control();
             auto ex = std::current_exception();
             for (auto& [id, ctx] : active_requests) {
                 ctx.rq->fail(ex);
@@ -1665,23 +1679,21 @@ void Engine::Impl::run_batched_rank1() {
             break;
         }
 
-        cache::StepPlan plan = cache::StepPlan::deserialize(frame);
-        if (plan.kind == cache::StepPlan::Kind::Shutdown) {
-            spdlog::info("rank 1 received shutdown plan");
-            break;
-        }
-        if (plan.kind == cache::StepPlan::Kind::Idle) {
-            continue;
-        }
-
         try {
+            const auto plan = cache::StepPlan::deserialize(frame);
+            if (plan.kind == cache::StepPlan::Kind::Shutdown) {
+                spdlog::info("rank 1 received shutdown plan");
+                break;
+            }
+            if (plan.kind == cache::StepPlan::Kind::Idle) continue;
+
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
                 std::uint8_t has_vis = 0u;
                 comm->recv_control(&has_vis, sizeof(has_vis));
                 std::optional<VisionChunkSideband> vision_sb;
                 if (has_vis != 0u) {
                     const auto sb_bytes = recv_control_frame(comm);
-                    vision_sb           = deserialize_vision_sideband(sb_bytes);
+                    vision_sb           = deserialize_vision_sideband(sb_bytes, plan.prefill.tokens.size());
                 }
                 (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, nullptr, nullptr);
             } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
@@ -1696,6 +1708,7 @@ void Engine::Impl::run_batched_rank1() {
             }
         } catch (const std::exception& error) {
             spdlog::error("rank 1 step execution failed: {}", error.what());
+            comm->abort_control();
             break;
         }
     }
@@ -1762,7 +1775,11 @@ void Engine::Impl::run(std::promise<void>* ready) {
 
     batch_runner_.reset();
     runner_.reset();
-    rt_.reset();
+    std::unique_ptr<model::ModelRuntime> retiring;
+    {
+        std::lock_guard lock(mu);
+        retiring = std::move(rt_);
+    }
 }
 
 void Engine::Impl::publish_stats() {
@@ -2186,9 +2203,16 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
     }
     impl_->consumed = true;
     try {
+        auto next_poll = Clock::now();
         std::unique_lock lock(st.mu);
         for (;;) {
-            while (!st.events.empty()) {
+            if (!st.done && Clock::now() >= next_poll) {
+                lock.unlock();
+                if (cancellation.requested()) st.cancelled.store(true);
+                next_poll = Clock::now() + std::chrono::milliseconds(20);
+                lock.lock();
+            }
+            if (!st.events.empty()) {
                 Event event = std::move(st.events.front());
                 st.events.pop_front();
                 lock.unlock();
@@ -2207,14 +2231,10 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
                     break;
                 }
                 lock.lock();
+                continue;
             }
             if (st.done) break;
-            st.cv.wait_for(lock, std::chrono::milliseconds(20));
-            if (!st.done && st.events.empty()) {
-                lock.unlock();
-                if (cancellation.requested()) st.cancelled.store(true);
-                lock.lock();
-            }
+            st.cv.wait_until(lock, next_poll, [&] { return st.done || !st.events.empty(); });
         }
         if (st.error) std::rethrow_exception(st.error);
         return std::move(st.result);

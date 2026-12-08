@@ -118,6 +118,7 @@ struct PackedPrefillRequest {
     std::span<const int32_t> tokens;
     int32_t start_pos = 0;
     io::NgramHistory history{};
+    io::NgramHistory* history_out = nullptr;
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
     bool enable_dflash = false;

@@ -928,11 +928,14 @@ void test_6_cancellation_and_preemption_leak_check() {
         for (int i = 0; i < 3; ++i) {
             RequestSpec r;
             r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(700 + i), 256);
+            r.sampling.presence_penalty = 1.5F;
+            r.page_vision_hashes.assign(4, i + 1);
             r.max_new_tokens = 320;
             sched.submit_request(std::move(r));
         }
 
         std::uint32_t tok_gen = 1;
+        bool saw_penalty_history = false;
         int guard = 0;
         while (!sched.empty()) {
             require(++guard < 5000, "preemption loop must terminate cleanly");
@@ -941,6 +944,12 @@ void test_6_cancellation_and_preemption_leak_check() {
                 break;
             }
             if (plan.kind == StepPlan::Kind::PrefillChunk) {
+                if (!plan.prefill.penalty_history.empty()) {
+                    require(plan.prefill.is_final_chunk, "penalty counts restored at final prefill");
+                    require(plan.prefill.penalty_history.size() == plan.prefill.start_pos +
+                            plan.prefill.tokens.size() - 256, "complete generated history on resume");
+                    saw_penalty_history = true;
+                }
                 sched.finish_prefill_chunk(PrefillChunkResult{
                     plan.prefill.request_id,
                     plan.prefill.is_final_chunk
@@ -961,6 +970,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         }
 
         const SchedulerMetrics sm = sched.metrics();
+        require(saw_penalty_history, "preemption must exercise penalty restoration");
         require(sm.preemptions_total >= 1,
                 "tiny KV pool must trigger >= 1 preemption, got " +
                     std::to_string(sm.preemptions_total));
@@ -1143,6 +1153,7 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.request_id = 987654321ULL;
         p.prefill.start_pos = 12288;
         p.prefill.tokens = {101, 202, 303, 248044, -1, 0, 99999};
+        p.prefill.penalty_history = {202, 202, 303};
         p.prefill.kv_pages_for_chunk = {10, 11, 12, 13};
         p.prefill.block_table_offset = 192;
         p.prefill.block_table_delta = {12, 13};
@@ -1151,6 +1162,7 @@ void test_7_step_plan_serialization_round_trip() {
         p.prefill.history_prev1 = 12345;
         p.prefill.history_prev2 = 67890;
         p.prefill.rope_delta = -48;
+        p.prefill.forced_token = 42;
         p.prefill.enable_dflash = true;
         p.prefill.sampling = ResolvedSamplingParameters{0.85F, 40, 0.92F, 0.05F, 1.25F, 0.33F,
                                                         0xDEADBEEFCAFEBABEULL};
@@ -1185,6 +1197,7 @@ void test_7_step_plan_serialization_round_trip() {
             e.enable_dflash = (i != 3);
             e.seq_step = static_cast<std::uint32_t>(100 + i);
             e.rope_delta = (i == 1) ? -32 : 0;
+            e.forced_token = (i == 1) ? 92 : -1;
             d.decode_entries.push_back(std::move(e));
         }
         verify_round_trip(d, "DecodeBatch");
@@ -1410,6 +1423,44 @@ void test_8_packed_short_prefill_batch() {
                  "bit-exact round-trip, vision/long fallback, 0 leaks)\n";
 }
 
+void test_tip_lookup_at_restore() {
+    KvBlockAllocator kv(16);
+    ActiveSlotPool active(2);
+    GdnCheckpointPool gdn(4);
+    DFlashTipCache tips(1);
+    RadixTree tree(kv, gdn, &tips, 64);
+    SchedulerConfig cfg;
+    cfg.max_running = 2;
+    cfg.checkpoint_interval = 64;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+    auto cache_page = [&](const std::vector<TokenId>& tokens) {
+        const auto page = kv.alloc_one();
+        const auto id = tree.insert_or_attach(tree.root_id(), tokens, std::span(&page, 1), gdn.alloc());
+        kv.decref(page);
+        return id;
+    };
+    RequestSpec spec;
+    spec.prompt_tokens = make_tokens(42, 64);
+    const auto first_leaf = cache_page(spec.prompt_tokens);
+    const auto other_leaf = cache_page(make_tokens(43, 64));
+    const auto tip = tips.allocate_or_replace(first_leaf);
+    spec.prompt_tokens.push_back(90);
+    spec.max_new_tokens = 1;
+    spec.has_vision = true; // exercise independent prefill chunks for the two admitted requests
+    sched.submit_request(spec);
+    sched.submit_request(spec);
+    auto first = sched.next_step();
+    require(first.pre_ops.size() == 1 && first.pre_ops[0].dflash_tip_slot == tip, "warm tip restore");
+    sched.finish_prefill_chunk({first.prefill.request_id, 91});
+    require(tips.allocate_or_replace(other_leaf) == tip, "tip slot reassigned");
+    auto second = sched.next_step();
+    require(second.pre_ops.size() == 1 && second.pre_ops[0].dflash_tip_slot == -1, "cold tip restore after eviction");
+    sched.finish_prefill_chunk({second.prefill.request_id, 92});
+    require(sched.empty() && active.used_slots() == 0, "both active slots released");
+    sched.validate_invariants();
+}
+
 }  // namespace
 
 int main() {
@@ -1423,6 +1474,7 @@ int main() {
     test_6_cancellation_and_preemption_leak_check();
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
+    test_tip_lookup_at_restore();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

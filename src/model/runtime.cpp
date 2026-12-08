@@ -726,7 +726,6 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
 
         PrefillSampleScratch h_sc{};
         if (sample_cfg != nullptr) h_sc.cfg = *sample_cfg;
-        h_sc.cfg.token_counts = nullptr;
         if (seed != 0) h_sc.cfg.seed = seed;
         h_sc.step_counter = static_cast<uint64_t>(start_pos + T - 1);
         h_sc.token_out    = 0;
@@ -816,6 +815,7 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
                                       ple_stage + std::size_t(offset) * ple_row_bytes);
         }
         const io::NgramHistory next_hist = r.history.advanced(r.tokens.data(), Tk, eos);
+        if (r.history_out) *r.history_out = next_hist;
         hist_stage[2 * i + 0]            = next_hist.prev1;
         hist_stage[2 * i + 1]            = next_hist.prev2;
 
@@ -881,7 +881,6 @@ void ModelRuntime::prefill_packed_batch(std::span<const PackedPrefillRequest> re
         const auto& r             = reqs[std::size_t(i)];
         const auto& s             = seqs[std::size_t(i)];
         h_bs.cfgs[i]              = r.sampling;
-        h_bs.cfgs[i].token_counts = nullptr;
         if (r.seed != 0) h_bs.cfgs[i].seed = r.seed;
         h_bs.seeds[i]          = h_bs.cfgs[i].seed;
         h_bs.step_counters[i]  = static_cast<uint64_t>(s.start_pos + s.length - 1);

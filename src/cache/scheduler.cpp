@@ -13,7 +13,7 @@ namespace qwengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 1u;
+constexpr std::uint32_t kStepPlanVersion = 2u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
@@ -131,6 +131,7 @@ public:
         write_u64(pf.request_id);
         write_u32(pf.start_pos);
         write_i32_vec(pf.tokens);
+        write_i32_vec(pf.penalty_history);
         write_i32_vec(pf.kv_pages_for_chunk);
         write_u32(pf.block_table_offset);
         write_i32_vec(pf.block_table_delta);
@@ -141,6 +142,7 @@ public:
         write_i32(pf.rope_delta);
         write_bool(pf.enable_dflash);
         write_sampling(pf.sampling);
+        write_i32(pf.forced_token);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -237,6 +239,7 @@ public:
         pf.request_id = read_u64();
         pf.start_pos = read_u32();
         pf.tokens = read_i32_vec();
+        pf.penalty_history = read_i32_vec();
         pf.kv_pages_for_chunk = read_i32_vec();
         pf.block_table_offset = read_u32();
         pf.block_table_delta = read_i32_vec();
@@ -247,6 +250,7 @@ public:
         pf.rope_delta = read_i32();
         pf.enable_dflash = read_bool();
         pf.sampling = read_sampling();
+        pf.forced_token = read_i32();
         return pf;
     }
 
@@ -274,6 +278,7 @@ private:
 bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const noexcept {
     return active_slot == other.active_slot && request_id == other.request_id &&
            start_pos == other.start_pos && tokens == other.tokens &&
+           penalty_history == other.penalty_history &&
            kv_pages_for_chunk == other.kv_pages_for_chunk &&
            block_table_offset == other.block_table_offset &&
            block_table_delta == other.block_table_delta &&
@@ -281,7 +286,7 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            reset_active_slot == other.reset_active_slot &&
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
-           sampling_equal(sampling, other.sampling);
+           forced_token == other.forced_token && sampling_equal(sampling, other.sampling);
 }
 
 bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept {
@@ -290,7 +295,7 @@ bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept 
            spec_width == other.spec_width && block_table_offset == other.block_table_offset &&
            kv_pages_delta == other.kv_pages_delta && sampling_equal(sampling, other.sampling) &&
            enable_dflash == other.enable_dflash && seq_step == other.seq_step &&
-           rope_delta == other.rope_delta;
+           rope_delta == other.rope_delta && forced_token == other.forced_token;
 }
 
 bool StepPlan::operator==(const StepPlan& other) const noexcept {
@@ -329,6 +334,7 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
             w.write_bool(e.enable_dflash);
             w.write_u32(e.seq_step);
             w.write_i32(e.rope_delta);
+            w.write_i32(e.forced_token);
         }
     }
 
@@ -360,12 +366,14 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
         plan.prefill = r.read_prefill_chunk();
     } else if (plan.kind == Kind::PrefillBatch) {
         const std::uint32_t n = r.read_u32();
+        if (n > kPackedShortPrefillMaxReqs) throw std::runtime_error("oversized prefill batch");
         plan.prefill_batch.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) {
             plan.prefill_batch.push_back(r.read_prefill_chunk());
         }
     } else if (plan.kind == Kind::DecodeBatch) {
         const std::uint32_t n = r.read_u32();
+        if (n > 32u) throw std::runtime_error("oversized decode batch");
         plan.decode_entries.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) {
             DecodeEntry e;
@@ -380,6 +388,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
             e.enable_dflash = r.read_bool();
             e.seq_step = r.read_u32();
             e.rope_delta = r.read_i32();
+            e.forced_token = r.read_i32();
             plan.decode_entries.push_back(std::move(e));
         }
     }
@@ -647,7 +656,6 @@ void Scheduler::admit_waiting() {
         req.last_ckpt_pos = match.matched_tokens;
         req.block_table = std::move(match.matched_kv_pages);
         req.pending_restore_ckpt = match.gdn_ckpt_slot;
-        req.pending_restore_dflash_tip = match.tip_dflash_slot;
         req.needs_full_block_table_sync = true;
         req.admit_seq = ++admit_clock_;
 
@@ -665,20 +673,20 @@ std::int32_t Scheduler::alloc_ckpt_slot_with_eviction() {
     return gdn_pool_.alloc();
 }
 
-void Scheduler::commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
+bool Scheduler::commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                         std::int32_t ckpt_slot, bool attach_dflash_tip,
                                         std::int32_t* out_tip_slot) {
     if (out_tip_slot != nullptr) {
         *out_tip_slot = -1;
     }
     if (ckpt_slot < 0) {
-        return;
+        return false;
     }
     if (end_pos < req.committed_tokens ||
         (end_pos % static_cast<std::uint32_t>(kPageSize)) != 0 ||
         end_pos > req.all_tokens.size()) {
         gdn_pool_.free(ckpt_slot);
-        return;
+        return false;
     }
 
     const std::size_t start_page = req.committed_tokens / static_cast<std::size_t>(kPageSize);
@@ -716,7 +724,8 @@ void Scheduler::commit_segment_to_radix(RunningRequest& req, std::uint32_t end_p
     req.committed_tokens = end_pos;
     req.last_ckpt_pos = end_pos;
 
-    if (attach_dflash_tip && req.enable_dflash) {
+    const bool retained = gdn_pool_.is_allocated(ckpt_slot);
+    if (attach_dflash_tip && req.enable_dflash && retained) {
         const RadixNode* node = radix_.find_node(new_node);
         if (node != nullptr && node->is_leaf()) {
             const std::int32_t tip = dflash_tips_.allocate_or_replace(new_node);
@@ -725,6 +734,7 @@ void Scheduler::commit_segment_to_radix(RunningRequest& req, std::uint32_t end_p
             }
         }
     }
+    return retained;
 }
 
 void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode_plan) {
@@ -778,6 +788,9 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.request_id = req.request_id;
     resumed.prompt_tokens = std::move(req.all_tokens);
     resumed.page_vision_hashes = std::move(req.page_vision_hashes);
+    if (!resumed.page_vision_hashes.empty()) {
+        resumed.page_vision_hashes.resize((resumed.prompt_tokens.size() + kPageSize - 1) / kPageSize, 0);
+    }
     resumed.original_prompt_tokens = req.original_prompt_tokens;
     resumed.max_new_tokens = req.max_new_tokens;
     resumed.sampling = req.sampling;
@@ -926,10 +939,9 @@ StepPlan Scheduler::build_prefill_step() {
                 StepPlan::CheckpointOp::Restore,
                 req.active_slot,
                 req.pending_restore_ckpt,
-                req.pending_restore_dflash_tip,
+                dflash_tips_.lookup(req.locked_node_id),
             });
             req.pending_restore_ckpt = -1;
-            req.pending_restore_dflash_tip = -1;
         } else if (b.start_pos == 0 && !req.has_run_any_step) {
             cp.reset_active_slot = true;
         }
@@ -975,6 +987,9 @@ StepPlan Scheduler::build_prefill_step() {
         }
 
         cp.is_final_chunk = b.is_final;
+        if (b.is_final && (req.sampling.presence_penalty != 0 || req.sampling.frequency_penalty != 0)) {
+            cp.penalty_history = req.generated_tokens;
+        }
         cp.history_prev1 =
             (b.start_pos >= 1u) ? req.prompt_tokens[b.start_pos - 1u] : dims::kEosToken;
         cp.history_prev2 =
@@ -1226,14 +1241,15 @@ StepPlan Scheduler::build_decode_step() {
              (live_req.pos - live_req.last_ckpt_pos) >= interval)) {
             const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
             if (ckpt_slot >= 0) {
-                plan.pre_ops.push_back(StepPlan::CheckpointOp{
-                    StepPlan::CheckpointOp::Save,
-                    live_req.active_slot,
-                    ckpt_slot,
-                    -1,
-                });
-                commit_segment_to_radix(live_req, live_req.pos, ckpt_slot,
-                                        /*attach_dflash_tip=*/false, nullptr);
+                if (commit_segment_to_radix(live_req, live_req.pos, ckpt_slot,
+                                            /*attach_dflash_tip=*/false, nullptr)) {
+                    plan.pre_ops.push_back(StepPlan::CheckpointOp{
+                        StepPlan::CheckpointOp::Save,
+                        live_req.active_slot,
+                        ckpt_slot,
+                        -1,
+                    });
+                }
             }
         }
 
@@ -1508,14 +1524,15 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
                 const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
                 if (ckpt_slot >= 0) {
                     std::int32_t tip_slot = -1;
-                    commit_segment_to_radix(req, req.pos, ckpt_slot, /*attach_dflash_tip=*/true,
-                                            &tip_slot);
-                    gen_end_saves.push_back(StepPlan::CheckpointOp{
-                        StepPlan::CheckpointOp::Save,
-                        req.active_slot,
-                        ckpt_slot,
-                        tip_slot,
-                    });
+                    if (commit_segment_to_radix(req, req.pos, ckpt_slot, /*attach_dflash_tip=*/true,
+                                                &tip_slot)) {
+                        gen_end_saves.push_back(StepPlan::CheckpointOp{
+                            StepPlan::CheckpointOp::Save,
+                            req.active_slot,
+                            ckpt_slot,
+                            tip_slot,
+                        });
+                    }
                 }
             }
             release_running_request(res.request_id, finish_reason);

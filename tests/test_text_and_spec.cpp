@@ -4,12 +4,16 @@
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
 #include "text/frontend.h"
+#include "text/image_processor.h"
+
+#include <cstdlib>
 #include "text/output_session.h"
 
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -45,6 +49,24 @@ void test_reasoning_effort_and_cli() {
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 
+void test_image_input() {
+    // One RGB pixel in binary PPM format.
+    const std::string url = "data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQr/AAA=";
+    std::jthread concurrent_decode([&] {
+        for (int i = 0; i < 8; ++i) require(text::process_image_url(url).num_tokens() > 0, "parallel decode");
+    });
+    const auto image = text::process_image_url(url);
+    require(image.num_tokens() > 0 && !image.patches_bf16.empty(), "valid image produced patches");
+    for (auto invalid : {url + "x", url + "=="}) {
+        try {
+            (void)text::process_image_url(invalid);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        require(false, "invalid image padding accepted");
+    }
+}
+
 void test_speculation_controller() {
     static_assert(engine::SpeculationController::kMaxWidth == 8);
     static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
@@ -58,8 +80,10 @@ void test_speculation_controller() {
 }
 
 void test_qwen4_frontend_if_present() {
-    const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
+    const char* configured = std::getenv("QWENGINE_TEST_TOKENIZER");
+    const std::filesystem::path tok_dir = configured ? configured : "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
+        require(!configured, "requested tokenizer fixture is missing");
         std::cout << "  qwen4 frontend skipped (model dir not present)\n";
         return;
     }
@@ -134,6 +158,7 @@ int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_image_input();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

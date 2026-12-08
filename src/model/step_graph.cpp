@@ -242,7 +242,8 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         const int32_t v_local = dims::kVocab / rt_.tp_size();
         const int32_t v_off   = rt_.tp_rank() * v_local;
         constexpr int32_t kK  = 20;
-        k::head_local_topk(ws.logits, T, v_local, v_off, kK, config_dev_, nullptr, ws.local_topk, s);
+        k::head_local_topk(ws.logits, T, v_local, v_off, kK, config_dev_, nullptr, ws.local_topk, s,
+                           in_dev_->drafts);
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
                                        reinterpret_cast<comm::TopKPair*>(ws.peer_topk), T, kK);

@@ -133,6 +133,18 @@ void BatchStepRunner::reset_slot(int32_t active_slot, const io::NgramHistory& hi
     slot_ple_history_[std::size_t(active_slot)] = history;
 }
 
+int32_t* BatchStepRunner::restore_penalties(int32_t slot, std::span<const int32_t> history,
+                                            cudaStream_t stream) {
+    if (history.empty()) return nullptr;
+    std::vector<int32_t> counts(dims::kVocab);
+    for (auto tok : history) ++counts.at(static_cast<std::size_t>(tok));
+    auto* dest = slot_token_counts_dev_ + std::size_t(slot) * dims::kVocab;
+    CUDA_CHECK(cudaMemcpyAsync(dest, counts.data(), counts.size() * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return dest;
+}
+
 void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_token,
                                           int32_t prompt_len, const k::SamplingConfig& sampling,
                                           cudaStream_t s) {
@@ -245,7 +257,7 @@ void BatchStepRunner::enqueue_batch_step(int32_t B_bucket, int32_t T_bucket, boo
     const int32_t v_off   = rt_.tp_rank() * v_local;
     constexpr int32_t kK  = 20;
     k::head_local_topk_batched(ws.logits, M, v_local, v_off, kK, row_cfgs_dev_, nullptr,
-                               ws.local_topk, s);
+                               ws.local_topk, s, in_dev_->drafts, T_bucket);
     if (rt_.tp_size() > 1) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
@@ -312,6 +324,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
         in_host_->active_slots[b]  = slot;
         in_host_->pos0[b]          = e.position;
+        in_host_->forced_tokens[b] = e.forced_token;
         in_host_->enable_dflash[b] = (any_dflash && e.enable_dflash) ? 1 : 0;
         in_host_->seq_steps[b]     = e.seq_step != 0 ? e.seq_step : rt_.next_seq();
         in_host_->rope_deltas[b]   = e.rope_delta;
@@ -433,7 +446,8 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
         const bool can_verify =
             rt_.has_dflash() && e.enable_dflash && e.spec_width > 1 &&
             slot_draft_count_[std::size_t(slot)] > 0 &&
-            (e.position + e.spec_width <= rt_.options().max_context);
+            (std::int64_t(e.position) + (e.spec_width <= 2 ? 2 : e.spec_width <= 4 ? 4 : 8) <=
+             rt_.options().max_context);
         if (!can_verify) {
             g1.push_back(&e);
             i1.push_back(i);

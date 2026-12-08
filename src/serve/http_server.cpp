@@ -431,6 +431,8 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
     emit_f64("qwengine_kv_cache_memory_gb", "gauge", "KV cache memory footprint in GB.", "",
              kv_cache_memory_gb);
     emit_f64("qwengine_cache_hit_rate", "gauge", "Prefix cache hit rate.", "", cache_hit_rate);
+    emit_u64("qwengine_scheduler_cancellations_total", "counter",
+             "Requests released by scheduler cancellation.", "", s.cancelled_requests);
     emit_u64("qwengine_preemptions_total", "counter", "Total request preemptions.", "",
              s.preemptions_total);
 

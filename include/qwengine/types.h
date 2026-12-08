@@ -565,6 +565,7 @@ struct RuntimeStats {
     double kv_cache_memory_gb          = 0.0;
     double cache_hit_rate              = 0.0;
     std::uint64_t preemptions_total    = 0;
+    std::uint64_t cancelled_requests   = 0;
     std::uint64_t total_prompt_tokens  = 0;
 };
 

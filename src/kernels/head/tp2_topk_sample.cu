@@ -41,7 +41,8 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     std::int32_t K, const SamplingConfig* __restrict__ cfgs,
     const std::uint32_t* __restrict__ token_counts_single,
     const std::uint32_t* const* __restrict__ token_counts_per_row,
-    LocalTopKEntry* __restrict__ out_topk) {
+    LocalTopKEntry* __restrict__ out_topk, const std::int32_t* __restrict__ drafts,
+    std::int32_t verify_width) {
     const int t    = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -64,6 +65,7 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
         }
     }
 
+    const int col = drafts && penalties ? t % verify_width : 0;
     const int cap          = V_local < K ? V_local : K;
     const std::int64_t row = static_cast<std::int64_t>(t) * V_local;
 
@@ -84,6 +86,7 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
                     const std::int32_t c = counts_i32[global_id];
                     cnt = c > 0 ? static_cast<std::uint32_t>(c) : 0u;
                 }
+                for (int j = 0; j < col; ++j) cnt += drafts[t - col + j] == global_id;
                 if (cnt > 0u) x -= pres;
                 if (freq != 0.0f) x -= freq * static_cast<float>(cnt);
             }
@@ -252,11 +255,11 @@ void validate_merge_args(const LocalTopKEntry* local_topk, const LocalTopKEntry*
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const std::int32_t* drafts) {
     validate_topk_args(logits, T, V_local, vocab_offset, K, out_topk, "head_local_topk");
     if (T == 0) return;
     head_local_topk_kernel<false><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
-        logits, V_local, vocab_offset, K, cfg_dev, token_counts, nullptr, out_topk);
+        logits, V_local, vocab_offset, K, cfg_dev, token_counts, nullptr, out_topk, drafts, T);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -264,11 +267,12 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              std::int32_t vocab_offset, std::int32_t K,
                              const SamplingConfig* cfgs_per_row,
                              const std::uint32_t* const* token_counts_per_row,
-                             LocalTopKEntry* out_topk, cudaStream_t stream) {
+                             LocalTopKEntry* out_topk, cudaStream_t stream, const std::int32_t* drafts, std::int32_t verify_width) {
     validate_topk_args(logits, T, V_local, vocab_offset, K, out_topk, "head_local_topk_batched");
+    if (verify_width < 1 || T % verify_width != 0) throw std::invalid_argument("invalid top-k row layout");
     if (T == 0) return;
     head_local_topk_kernel<true><<<static_cast<unsigned>(T), kLocalTopKThreads, 0, stream>>>(
-        logits, V_local, vocab_offset, K, cfgs_per_row, nullptr, token_counts_per_row, out_topk);
+        logits, V_local, vocab_offset, K, cfgs_per_row, nullptr, token_counts_per_row, out_topk, drafts, verify_width);
     CUDA_CHECK(cudaGetLastError());
 }
 

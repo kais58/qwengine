@@ -2,6 +2,21 @@
 
 #include "core/model_dims.h"
 
+#include <cstdlib>
+
+// Limit individual decoder buffers, including compressed-image expansion scratch.
+namespace {
+constexpr std::size_t kMaxDecoderAllocation = 256ULL << 20;
+void* image_malloc(std::size_t bytes) {
+    return bytes <= kMaxDecoderAllocation ? std::malloc(bytes) : nullptr;
+}
+void* image_realloc(void* ptr, std::size_t bytes) {
+    return bytes <= kMaxDecoderAllocation ? std::realloc(ptr, bytes) : nullptr;
+}
+}
+#define STBI_MALLOC(n) image_malloc(n)
+#define STBI_REALLOC(p, n) image_realloc(p, n)
+#define STBI_FREE(p) std::free(p)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #include "stb/stb_image.h"
@@ -13,6 +28,8 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -68,12 +85,17 @@ std::vector<uint8_t> base64_decode(std::string_view input, std::size_t max_bytes
     }();
 
     std::vector<uint8_t> out;
-    out.reserve((input.size() / 4) * 3 + 3);
+    out.reserve(std::min(max_bytes, (input.size() / 4) * 3 + 3));
     uint32_t buf = 0;
     int bits     = 0;
+    int padding  = 0;
     for (unsigned char ch : input) {
         if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-        if (ch == '=') break;
+        if (ch == '=') {
+            if (++padding > 2) throw std::invalid_argument("invalid base64 padding");
+            continue;
+        }
+        if (padding) throw std::invalid_argument("unexpected data after base64 padding");
         const int8_t val = kTable[ch];
         if (val < 0) {
             throw std::invalid_argument("invalid base64 character in image data URI");
@@ -87,6 +109,9 @@ std::vector<uint8_t> base64_decode(std::string_view input, std::size_t max_bytes
             }
             out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFu));
         }
+    }
+    if (bits == 6 || (padding && !((bits == 2 && padding == 1) || (bits == 4 && padding == 2)))) {
+        throw std::invalid_argument("incomplete base64 image data");
     }
     if (out.empty()) {
         throw std::invalid_argument("empty image data URI payload");
@@ -104,6 +129,14 @@ struct DecodedRgb {
     std::vector<uint8_t> rgb;  // [height * width * 3]
 };
 
+void check_source_dimensions(int width, int height) {
+    constexpr std::int64_t max_source_pixels = 64LL << 20;
+    if (width <= 0 || height <= 0 || std::int64_t(width) * height > max_source_pixels ||
+        std::max(width, height) > 200LL * std::min(width, height)) {
+        throw std::invalid_argument("unsupported source image dimensions");
+    }
+}
+
 bool try_decode_webp(const uint8_t* data, std::size_t size, DecodedRgb& out) {
     using WebPDecodeRGBFn = uint8_t* (*)(const uint8_t*, std::size_t, int*, int*);
     using WebPFreeFn      = void (*)(void*);
@@ -115,17 +148,20 @@ bool try_decode_webp(const uint8_t* data, std::size_t size, DecodedRgb& out) {
     if (!lib) return false;
     static auto decode_rgb = reinterpret_cast<WebPDecodeRGBFn>(dlsym(lib, "WebPDecodeRGB"));
     static auto webp_free  = reinterpret_cast<WebPFreeFn>(dlsym(lib, "WebPFree"));
-    if (!decode_rgb || !webp_free) return false;
+    using WebPGetInfoFn = int (*)(const uint8_t*, std::size_t, int*, int*);
+    static auto get_info = reinterpret_cast<WebPGetInfoFn>(dlsym(lib, "WebPGetInfo"));
+    if (!get_info || !decode_rgb || !webp_free) return false;
     int w = 0, h = 0;
-    uint8_t* ptr = decode_rgb(data, size, &w, &h);
+    if (!get_info(data, size, &w, &h)) return false;
+    check_source_dimensions(w, h);
+    std::unique_ptr<uint8_t, WebPFreeFn> pixels(decode_rgb(data, size, &w, &h), webp_free);
+    uint8_t* ptr = pixels.get();
     if (!ptr || w <= 0 || h <= 0) {
-        if (ptr) webp_free(ptr);
         return false;
     }
     out.width  = w;
     out.height = h;
     out.rgb.assign(ptr, ptr + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
-    webp_free(ptr);
     return true;
 }
 
@@ -141,8 +177,13 @@ DecodedRgb decode_image_rgb(const uint8_t* data, std::size_t size) {
         throw std::invalid_argument("WebP image decoding failed (libwebp unavailable or corrupt image)");
     }
     int w = 0, h = 0, comp = 0;
-    unsigned char* pixels =
-        stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, /*desired_channels=*/3);
+    if (size > std::numeric_limits<int>::max() ||
+        !stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp)) {
+        throw std::invalid_argument("invalid image header");
+    }
+    check_source_dimensions(w, h);
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 3), stbi_image_free);
     if (!pixels || w <= 0 || h <= 0) {
         const char* reason = stbi_failure_reason();
         throw std::invalid_argument(std::string("failed to decode image: ") +
@@ -150,8 +191,7 @@ DecodedRgb decode_image_rgb(const uint8_t* data, std::size_t size) {
     }
     out.width  = w;
     out.height = h;
-    out.rgb.assign(pixels, pixels + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
-    stbi_image_free(pixels);
+    out.rgb.assign(pixels.get(), pixels.get() + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
     return out;
 }
 

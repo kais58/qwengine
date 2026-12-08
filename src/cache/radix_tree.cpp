@@ -274,11 +274,6 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
     }
     ++best_ckpt_node->direct_locks;
 
-    // Only leaf checkpoints may hold a warm DFlash2 tip ring (zero cross-session leak).
-    if (dflash_tips_ != nullptr && best_ckpt_node->is_leaf()) {
-        result.tip_dflash_slot = dflash_tips_->lookup(best_ckpt_node->id);
-    }
-
     if (record_metrics) {
         cached_tokens_total_ += result.matched_tokens;
     }

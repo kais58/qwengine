@@ -20,13 +20,11 @@
 
 namespace {
 
-std::atomic<qwengine::serve::HttpServer*> g_server{nullptr};
-volatile std::sig_atomic_t g_stop_requested{0};
+std::atomic<bool> g_stop_requested{false};
+static_assert(decltype(g_stop_requested)::is_always_lock_free);
 
 void handle_signal(int) {
-    g_stop_requested = 1;
-    qwengine::serve::HttpServer* server = g_server.load();
-    if (server != nullptr) { server->stop(); }
+    g_stop_requested.store(true, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -62,7 +60,7 @@ int main(int argc, char** argv) {
                 options.engine.tp_rank, load.model_name, load.load_seconds,
                 double(memory.dense_weight_bytes + memory.expert_weight_bytes) / kGiB,
                 double(memory.state_bytes + memory.workspace_bytes) / kGiB);
-            while (g_stop_requested == 0 && engine.is_available()) {
+            while (!g_stop_requested.load(std::memory_order_relaxed) && engine.is_available()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             logger->info("worker rank {} stopped", options.engine.tp_rank);
@@ -90,13 +88,24 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(Clock::now() - warmup_t0).count());
         server.attach(service);
 
-        g_server.store(&server);
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);
         if (!options.api_key.empty()) logger->info("bearer API key required");
 
+        std::jthread monitor([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                if (g_stop_requested.load(std::memory_order_relaxed) || !service.is_available()) {
+                    server.stop();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
         const bool ok = server.listen();
-        g_server.store(nullptr);
+        if (!service.is_available()) {
+            logger->error("engine stopped while serving");
+            return 1;
+        }
         if (!ok) {
             logger->error("listen failed on {}:{}", options.host, options.port);
             return 1;
@@ -104,11 +113,9 @@ int main(int argc, char** argv) {
         logger->info("server stopped");
         return 0;
     } catch (const qwengine::StartupError& error) {
-        g_server.store(nullptr);
         logger->critical("startup failed: {}", error.what());
         return error.exit_code();
     } catch (const std::exception& exception) {
-        g_server.store(nullptr);
         logger->critical("{}", exception.what());
         return 1;
     }

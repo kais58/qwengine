@@ -76,7 +76,6 @@ struct MatchResult {
     std::uint32_t matched_tokens = 0;
     std::vector<std::int32_t> matched_kv_pages;
     std::int32_t gdn_ckpt_slot = -1;
-    std::int32_t tip_dflash_slot = -1;
     RadixNodeId locked_node_id = kInvalidNodeId;
 };
 

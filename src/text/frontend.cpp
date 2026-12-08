@@ -273,11 +273,18 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 
     // Collect any image URLs in message order and preprocess them on the caller thread.
     std::vector<ProcessedImage> processed_images;
+    std::size_t image_tokens = 0;
+    const ImageProcessOptions image_options;
+    const std::size_t image_budget = static_cast<std::size_t>(image_options.max_pixels) /
+        (image_options.patch_size * image_options.patch_size * image_options.merge_size * image_options.merge_size);
     for (const auto& msg : input.messages) {
         for (const auto& part : msg.parts) {
             if (part.kind == MessagePart::Kind::ImageUrl) {
                 check_preparation_control(control, "image preprocessing");
-                processed_images.push_back(process_image_url(part.image_url));
+                auto image = process_image_url(part.image_url, image_options);
+                image_tokens += static_cast<std::size_t>(image.num_tokens());
+                if (image_tokens > image_budget) throw std::invalid_argument("request exceeds image pixel budget");
+                processed_images.push_back(std::move(image));
             }
         }
     }
@@ -299,6 +306,9 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
         std::size_t total_extra = 0;
         for (const auto& img : processed_images) {
             total_extra += static_cast<std::size_t>(std::max<std::int32_t>(0, img.num_tokens() - 1));
+        }
+        if (raw_ids.size() + total_extra > impl_->max_context) {
+            throw_context_length_exceeded(raw_ids.size() + total_extra, impl_->max_context);
         }
         std::vector<TokenId> expanded;
         expanded.reserve(raw_ids.size() + total_extra);

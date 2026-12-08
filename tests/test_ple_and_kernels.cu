@@ -33,6 +33,32 @@ void require(bool cond, const char* msg) {
     }
 }
 
+void test_verify_penalty_order() {
+    // The repeated draft drops out of the first row's top-20. Its replacement
+    // must enter the verify row from outside that shortlist.
+    constexpr int vocab = 32;
+    constexpr int k = 20;
+    float logits[2 * vocab];
+    for (int i = 0; i < 2 * vocab; ++i) logits[i] = -0.05f * (i % vocab);
+    SamplingConfig configs[2]{};
+    for (auto& cfg : configs) cfg.presence_penalty = 1.5f;
+    const int drafts[2] = {0, 0};
+    LocalTopKEntry entries[2 * k];
+    DeviceBuffer xs(sizeof(logits)), cs(sizeof(configs)), ds(sizeof(drafts)), ys(sizeof(entries));
+    xs.copy_from_host(logits, sizeof(logits));
+    cs.copy_from_host(configs, sizeof(configs));
+    ds.copy_from_host(drafts, sizeof(drafts));
+    head_local_topk_batched(static_cast<float*>(xs.p), 2, vocab, 0, k,
+                            static_cast<SamplingConfig*>(cs.p), nullptr,
+                            static_cast<LocalTopKEntry*>(ys.p), nullptr,
+                            static_cast<int*>(ds.p), 2);
+    ys.copy_to_host(entries, sizeof(entries));
+    for (int i = 0; i < k; ++i) {
+        require(entries[i].token_id == i, "unadjusted anchor row");
+        require(entries[k + i].token_id == i + 1, "full-vocabulary verify penalty");
+    }
+}
+
 void test_ngram_hashing() {
     io::PleParams p{};
     p.multipliers[0] = 1000003LL;
@@ -391,6 +417,7 @@ void test_gr_norm_down_equivalence() {
 int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
+    test_verify_penalty_order();
     test_ple_dequant();
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();

@@ -491,12 +491,11 @@ __device__ __forceinline__ unsigned long long topk_entry_key(kernels::LocalTopKE
 }
 
 // Merges row `row` of local_topk (K entries) and optional peer_topk (K entries) into sorted
-// cand_val[0..n_out), cand_idx[0..n_out) using all 32 warp lanes. Applies round-local draft
-// penalty overlay on top-K candidates when penalties are active and overlay_len > 0.
+// cand_val[0..n_out), cand_idx[0..n_out) using all 32 warp lanes.
 __device__ __forceinline__ int warp_merge_topk_row(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
     const kernels::LocalTopKEntry* __restrict__ peer_topk, std::int64_t row, int K,
-    const kernels::SamplingConfig& cfg, const int32_t* overlay, int overlay_len, int lane,
+    const kernels::SamplingConfig& cfg, int lane,
     float* cand_val, int* cand_idx) {
   const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(K);
   unsigned long long kl = (lane < K) ? topk_entry_key(local_topk[base + lane]) : 0ull;
@@ -505,23 +504,6 @@ __device__ __forceinline__ int warp_merge_topk_row(
     const unsigned long long kp = (lane < K) ? topk_entry_key(peer_topk[base + lane]) : 0ull;
     const unsigned long long kp_sorted = kernels::sampling_warp_sort32_desc(kp, lane);
     merged = kernels::sampling_warp_merge_top20(merged, kp_sorted, lane);
-  }
-  if (overlay_len > 0 && (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f)) {
-    if (lane < K && merged != 0ull) {
-      float v = kernels::sampling_key_float(merged);
-      const int id = kernels::sampling_key_index(merged);
-      int add_cnt = 0;
-      for (int j = 0; j < overlay_len; ++j) {
-        if (overlay[j] == id) ++add_cnt;
-      }
-      if (add_cnt > 0) {
-        const int base_cnt = cfg.token_counts != nullptr ? cfg.token_counts[id] : 0;
-        if (base_cnt == 0 && cfg.presence_penalty != 0.0f) v -= cfg.presence_penalty;
-        if (cfg.frequency_penalty != 0.0f) v -= cfg.frequency_penalty * static_cast<float>(add_cnt);
-        merged = kernels::sampling_sort_key(v, id);
-      }
-    }
-    merged = kernels::sampling_warp_sort32_desc(merged, lane);
   }
   if (lane < K) {
     if (merged != 0ull) {
@@ -598,7 +580,7 @@ __launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
   __syncwarp();
 
   if (T == 1) {
-    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, nullptr, 0, lane, cand_val,
+    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, lane, cand_val,
                                       cand_idx);
     if (lane == 0) {
       int32_t picked = cand_idx[0];
@@ -626,7 +608,7 @@ __launch_bounds__(32) __global__ void tp2_verify_accept_kernel(
   const bool use_dists = (draft_dists != nullptr && in->draft_kind != 0);
 
   for (int32_t col = 0; col < T; ++col) {
-    const int n = warp_merge_topk_row(local_topk, peer_topk, col, K, cfg, in->drafts, col, lane,
+    const int n = warp_merge_topk_row(local_topk, peer_topk, col, K, cfg, lane,
                                       cand_val, cand_idx);
     if (lane == 0) {
       out->target[col] = cand_idx[0];
@@ -806,8 +788,10 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
   int32_t accepted = 0;
   int32_t terminal = 0;
 
-  if (T_per_seq == 1 || extent == 0) {
-    const int n = warp_merge_topk_row(local_topk, peer_topk, row_base, K, cfg, nullptr, 0, lane,
+  if (in->forced_tokens[b] >= 0) {
+    terminal = in->forced_tokens[b];
+  } else if (T_per_seq == 1 || extent == 0) {
+    const int n = warp_merge_topk_row(local_topk, peer_topk, row_base, K, cfg, lane,
                                       cand_val, cand_idx);
     if (lane == 0) {
       if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
@@ -824,8 +808,8 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
     const kernels::DraftDistribution* dd_base =
         use_dists ? (slot_draft_dists + static_cast<std::size_t>(slot) * kStepMaxTokens) : nullptr;
     for (int32_t col = 0; col <= extent; ++col) {
-      const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg, seq_drafts,
-                                        col, lane, cand_val, cand_idx);
+      const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg,
+                                        lane, cand_val, cand_idx);
       if (lane == 0 && !s_stop) {
         if (col < extent) {
           const int32_t d = seq_drafts[col];

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -96,6 +98,13 @@ QWENGINE_COMM_HD bool is_valid_slot(std::uint32_t slot) noexcept {
 
 QWENGINE_COMM_HD std::size_t slot_capacity(std::uint32_t slot) noexcept {
     return slot < kSmallSlots ? kSmallSlotBytes : kLargeSlotBytes;
+}
+
+inline std::size_t collective_bytes(std::size_t count, std::size_t element_size) {
+    if (element_size && count > std::numeric_limits<std::size_t>::max() / element_size) {
+        throw std::length_error("collective payload size overflow");
+    }
+    return count * element_size;
 }
 
 struct DualRailSplit {

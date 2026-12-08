@@ -31,7 +31,7 @@ namespace qwengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 1u;
+constexpr std::uint32_t kHandshakeVersion = 2u;
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
@@ -155,7 +155,30 @@ void set_tcp_nodelay(int fd) {
     }
 }
 
-int open_oob_server(int port) {
+sockaddr_in resolve_master(const std::string& master_addr, int port) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(static_cast<std::uint16_t>(port));
+
+    if (::inet_pton(AF_INET, master_addr.c_str(), &addr.sin_addr) != 1) {
+        addrinfo hints{};
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res     = nullptr;
+        const int gai     = ::getaddrinfo(master_addr.c_str(), nullptr, &hints, &res);
+        if (gai != 0 || res == nullptr) {
+            throw std::runtime_error("OOB getaddrinfo(" + master_addr +
+                                     ") failed: " + gai_strerror(gai));
+        }
+        addr.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
+        ::freeaddrinfo(res);
+    }
+
+    return addr;
+}
+
+int open_oob_server(const std::string& master_addr, int port) {
+    sockaddr_in addr = resolve_master(master_addr, port);
     const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         throw std::runtime_error(std::string("OOB socket() failed: ") + std::strerror(errno));
@@ -172,11 +195,6 @@ int open_oob_server(int port) {
     timeval tv{};
     tv.tv_sec = kOobConnectTimeoutSec;
     (void)::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port        = htons(static_cast<std::uint16_t>(port));
 
     if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         const int err = errno;
@@ -207,23 +225,7 @@ int open_oob_server(int port) {
 }
 
 int open_oob_client(const std::string& master_addr, int port) {
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons(static_cast<std::uint16_t>(port));
-
-    if (::inet_pton(AF_INET, master_addr.c_str(), &addr.sin_addr) != 1) {
-        addrinfo hints{};
-        hints.ai_family   = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res     = nullptr;
-        const int gai     = ::getaddrinfo(master_addr.c_str(), nullptr, &hints, &res);
-        if (gai != 0 || res == nullptr) {
-            throw std::runtime_error("OOB getaddrinfo(" + master_addr +
-                                     ") failed: " + gai_strerror(gai));
-        }
-        addr.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
-        ::freeaddrinfo(res);
-    }
+    sockaddr_in addr = resolve_master(master_addr, port);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(kOobConnectTimeoutSec);
@@ -498,7 +500,7 @@ struct RdmaTransport::Impl {
     bool is_shutdown       = false;
 
     int peer_fd = -1;
-    std::atomic<int> peer_fd_atomic{-1};
+    std::mutex peer_close_mu;
     RailContext rail_a{};
     RailContext rail_b{};
 
@@ -517,6 +519,8 @@ struct RdmaTransport::Impl {
             if (fatal_msg.empty()) { fatal_msg = msg; }
         }
         fatal_error.store(true, std::memory_order_release);
+        // shutdown_all joins the proxy before closing the socket.
+        if (peer_fd >= 0) ::shutdown(peer_fd, SHUT_RDWR);
         std::fprintf(stderr, "[qwengine::comm] FATAL: %s\n", msg.c_str());
     }
 
@@ -714,11 +718,10 @@ struct RdmaTransport::Impl {
 
         // 3. Establish OOB TCP control socket.
         if (config.rank == 0) {
-            peer_fd = open_oob_server(config.master_port);
+            peer_fd = open_oob_server(config.master_addr, config.master_port);
         } else {
             peer_fd = open_oob_client(config.master_addr, config.master_port);
         }
-        peer_fd_atomic.store(peer_fd, std::memory_order_release);
 
         // 4. Exchange RDMA handshake metadata.
         HandshakeMsg local_msg{};
@@ -820,11 +823,13 @@ struct RdmaTransport::Impl {
         stop_flag.store(true, std::memory_order_release);
         if (proxy_thread.joinable()) { proxy_thread.join(); }
 
-        if (peer_fd >= 0) {
-            peer_fd_atomic.store(-1, std::memory_order_release);
-            ::shutdown(peer_fd, SHUT_RDWR);
-            ::close(peer_fd);
-            peer_fd = -1;
+        {
+            std::lock_guard lock(peer_close_mu);
+            if (peer_fd >= 0) {
+                ::shutdown(peer_fd, SHUT_RDWR);
+                ::close(peer_fd);
+                peer_fd = -1;
+            }
         }
 
         destroy_rail(rail_b);
@@ -972,8 +977,8 @@ void RdmaTransport::barrier() { impl_->oob_barrier(); }
 void RdmaTransport::abort_control() noexcept {
     if (!impl_) { return; }
     impl_->stop_flag.store(true, std::memory_order_release);
-    const int fd = impl_->peer_fd_atomic.load(std::memory_order_acquire);
-    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
+    std::lock_guard lock(impl_->peer_close_mu);
+    if (impl_->peer_fd >= 0) { ::shutdown(impl_->peer_fd, SHUT_RDWR); }
 }
 
 void RdmaTransport::shutdown() noexcept {

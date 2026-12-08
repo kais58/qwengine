@@ -61,6 +61,8 @@ struct StepPlan {
         std::uint64_t request_id = 0;
         std::uint32_t start_pos = 0;
         std::vector<TokenId> tokens;
+        // Generated history needed to rebuild penalty counts on resumed final prefill.
+        std::vector<TokenId> penalty_history;
         // Physical KV pages covering [start_pos .. start_pos + tokens.size()).
         std::vector<std::int32_t> kv_pages_for_chunk;
         // Delta (or initial full) update to the request's physical block table starting at
@@ -76,6 +78,7 @@ struct StepPlan {
         std::int32_t rope_delta = 0;
         bool enable_dflash = false;
         ResolvedSamplingParameters sampling;
+        TokenId forced_token = -1;
 
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
     };
@@ -92,6 +95,7 @@ struct StepPlan {
         bool enable_dflash = false;
         std::uint32_t seq_step = 0;
         std::int32_t rope_delta = 0;
+        TokenId forced_token = -1;
 
         [[nodiscard]] bool operator==(const DecodeEntry& other) const noexcept;
     };
@@ -275,7 +279,6 @@ private:
         std::vector<std::int32_t> allocated_pages;
 
         std::int32_t pending_restore_ckpt = -1;
-        std::int32_t pending_restore_dflash_tip = -1;
         bool needs_full_block_table_sync = true;
         bool has_run_any_step = false;
         bool cancelled = false;
@@ -297,7 +300,7 @@ private:
                                      StepPlan* active_decode_plan);
     bool preempt_victim(std::uint64_t protected_request_id, StepPlan* active_decode_plan);
     void preempt_request(std::uint64_t victim_id, StepPlan* active_decode_plan);
-    void commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
+    bool commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                  std::int32_t ckpt_slot, bool attach_dflash_tip,
                                  std::int32_t* out_tip_slot);
     void commit_single_prefill_result(const PrefillChunkResult& result);

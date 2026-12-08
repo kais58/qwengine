@@ -186,8 +186,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
 
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
-    const Clock::time_point deadline =
-        Clock::now() + std::chrono::milliseconds(options_.engine.pending_timeout_ms);
+    const auto lifetime = acquire_request_lifetime(DeadlinePolicy::ClientPendingTimeout);
+    const auto deadline = lifetime->deadline;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     try {
         qwengine::PromptInput input = to_prompt_input(request, semantics);

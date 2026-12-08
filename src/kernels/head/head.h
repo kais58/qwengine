@@ -205,7 +205,7 @@ static_assert(offsetof(LocalTopKEntry, token_id) == 4);
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const std::int32_t* drafts = nullptr);
 
 // Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (if non-null) and
 // `token_counts_per_row[t]` (if non-null, else falls back to `cfgs_per_row[t].token_counts`).
@@ -213,7 +213,8 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              std::int32_t vocab_offset, std::int32_t K,
                              const SamplingConfig* cfgs_per_row,
                              const std::uint32_t* const* token_counts_per_row,
-                             LocalTopKEntry* out_topk, cudaStream_t stream);
+                             LocalTopKEntry* out_topk, cudaStream_t stream,
+                             const std::int32_t* drafts = nullptr, std::int32_t verify_width = 1);
 
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
