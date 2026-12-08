@@ -1,0 +1,142 @@
+{
+  "corpus": {
+    "source_tokens": 1026196,
+    "window_tokens": [
+      59967,
+      61089,
+      62312,
+      64824,
+      64840,
+      64839,
+      64833,
+      64848,
+      64848,
+      64820,
+      64834,
+      64799,
+      64834,
+      64852,
+      64768,
+      64889
+    ],
+    "cold": {
+      "correct_windows": 16,
+      "unexpected_values": [],
+      "reducer_pairs": [
+        [
+          "ALPHA",
+          "vine-moss-189"
+        ],
+        [
+          "BRAVO",
+          "cedar-ash-134"
+        ],
+        [
+          "CHARLIE",
+          "kite-vine-670"
+        ]
+      ],
+      "ordered_exact_reducer": true,
+      "windows_prompt_tokens": 1027557,
+      "windows_cached_tokens": 0,
+      "windows_cache_hit_pct": 0.0,
+      "window_ttfts_above_3s": 16,
+      "median_window_ttft_s": 46.50927250000004,
+      "reducer_s": 0.8634809999999788,
+      "summed_request_s": 741.1788009999999
+    },
+    "repeat": {
+      "correct_windows": 16,
+      "unexpected_values": [],
+      "reducer_pairs": [
+        [
+          "ALPHA",
+          "vine-moss-189"
+        ],
+        [
+          "BRAVO",
+          "cedar-ash-134"
+        ],
+        [
+          "CHARLIE",
+          "kite-vine-670"
+        ]
+      ],
+      "ordered_exact_reducer": true,
+      "windows_prompt_tokens": 1027557,
+      "windows_cached_tokens": 1027541,
+      "windows_cache_hit_pct": 99.99844290876321,
+      "window_ttfts_above_3s": 7,
+      "median_window_ttft_s": 0.19056950000000228,
+      "reducer_s": 0.5155750000000126,
+      "summed_request_s": 31.618845000000107
+    },
+    "combined_elapsed_s": 773.767428
+  },
+  "schema": {
+    "shapes": 26,
+    "shape_failures": {
+      "schema/shape/15": "Additional properties are not allowed ('id' was unexpected)"
+    },
+    "shape_http200": 26,
+    "shape_stopped": 26,
+    "shape_rate_cases": 24,
+    "shape_median_ttft_s": 0.13168749999999996,
+    "shape_decode_tps_min_median_max": [
+      82.67605866693128,
+      91.13549520781345,
+      161.43352974413096
+    ],
+    "invalid_rejected_with_schema_400": 5,
+    "semantic_off": {
+      "total": 13,
+      "failures": {
+        "10": "Wrong value"
+      }
+    },
+    "semantic_high": {
+      "total": 13,
+      "failures": {
+        "10": "Wrong value"
+      }
+    },
+    "controls": {
+      "allOf": true,
+      "conflict": true
+    }
+  },
+  "forced_tools": {
+    "required": {
+      "clients": 6,
+      "correct_calls": 6,
+      "wall_s": 2.3693999999999997
+    },
+    "named": {
+      "clients": 6,
+      "correct_calls": 6,
+      "wall_s": 2.2752510000000004
+    },
+    "contradictory_prompt_obeyed_choice": true,
+    "undeclared_rejected_400": true
+  },
+  "automatic_tools": {
+    "required": {
+      "clients": 6,
+      "correct_calls": 6,
+      "wall_s": 2.192393
+    },
+    "named": {
+      "clients": 6,
+      "correct_calls": 6,
+      "wall_s": 2.187126
+    }
+  },
+  "reworded_plain": {
+    "off": true,
+    "high": false
+  },
+  "reworded_constrained": {
+    "off": true,
+    "high": true
+  }
+}

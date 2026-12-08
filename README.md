@@ -37,7 +37,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17 + 25?"}],"temperature":0,"max_tokens":32}'
 ```
 
-The server listens on loopback and admits one decoding request at a time by default. It provides `/health`, `/v1/models` and streaming chat completions (`"stream":true`). The Mac port targets text inference on one GPU. Vision, DFlash2, recurrent-depth adapters, forced JSON schemas and the DGX metrics interface are outside this backend.
+The server listens on loopback and admits one decoding request at a time by default. It provides `/health`, `/v1/models` and streaming chat completions (`"stream":true`). The Mac port targets text inference on one GPU. Vision, DFlash2, recurrent-depth adapters and the DGX metrics interface are outside this backend. An opt-in benchmark server adds constrained JSON and named or required tool selection. [Mac Studio benchmark results and setup](benchmarks/metal/results/2026-12-08-equivalents/)
 
 For reasoning-enabled chat, the server and CLI give the model up to one quarter of its completion allowance for thinking, capped at 2,048 tokens by default. If the model is still thinking at that point, the decoder emits Qwen’s closing token and continues the same response. Natural early closure leaves more space for the answer. The closing token counts toward the completion limit.
 

@@ -65,3 +65,38 @@ To reproduce the answer-recovery run, start the GPU-resident serial worker and r
 .venv/bin/python benchmarks/metal/suite.py --tokenizer "$CHECKPOINT" \
   --output high.jsonl answer_recovery
 ```
+
+## Missing DGX workloads on the Studio
+
+The [equivalents run](results/2026-12-08-equivalents/) covers a million-token source ledger, constrained JSON generation, and forced tool selection. The ledger runs against the ordinary service. The schema and forced-tool tests use an opt-in benchmark server with an additional HTTP route. It loads the same model once and shares the MLX scheduler with the ordinary route.
+
+With the ordinary serial server running, run the ledger client. Set `CHECKPOINT` to the local tokenizer directory and `BASE` to the server origin, for example `http://127.0.0.1:8080`. The client writes 32 window responses, two reductions and the corpus manifest.
+
+```bash
+.venv/bin/python benchmarks/metal/equivalents.py corpus --url "$BASE/v1" \
+  --tokenizer "$CHECKPOINT" --output corpus.jsonl
+.venv/bin/python benchmarks/metal/equivalents.py newline --url "$BASE/v1" --output newline.jsonl
+```
+
+For the other workloads, stop the ordinary worker before starting the benchmark server on its port. On macOS with the Xcode command line tools, build the upstream C++ tokenizer and matcher against the same Python used by MLX. The two benchmark packages and the compiled module can live outside the runtime environment.
+
+```bash
+BENCH_BUILD="$(mktemp -d)"
+.venv/bin/python -m pip install --target "$BENCH_BUILD" pybind11==3.1.0 jsonschema==4.26.0
+export PYTHONPATH="$BENCH_BUILD"
+PYTHON=.venv/bin/python sh benchmarks/metal/build-matcher.sh "$BENCH_BUILD"
+.venv/bin/python benchmarks/metal/schema_server.py --model-dir "$CHECKPOINT" \
+  --ple gpu --max-running 6 --host 127.0.0.1 --port 8080
+```
+
+From another terminal, run the clients serially with `BASE` set to the benchmark server origin. Use the same `BENCH_BUILD` path for scoring.
+
+```bash
+.venv/bin/python benchmarks/metal/equivalents.py structured --url "$BASE/benchmark/v1" --output structured.jsonl
+.venv/bin/python benchmarks/metal/equivalents.py forced --url "$BASE/benchmark/v1" --output forced.jsonl
+.venv/bin/python benchmarks/metal/equivalents.py tools --url "$BASE/v1" --output tools.jsonl
+.venv/bin/python benchmarks/metal/equivalents.py newline-constrained --url "$BASE/benchmark/v1" --output newline-constrained.jsonl
+PYTHONPATH="$BENCH_BUILD" .venv/bin/python benchmarks/metal/score_equivalents.py . > summary.json
+```
+
+The scorer accepts raw or gzip-compressed JSONL. It checks for missing or duplicate requests, independently validates each completed JSON value against Draft 2020-12, and scores the tool name and arguments in the API response. The named and required tool experiments use reasoning off. The JSON semantic tasks run at both off and high effort. After the benchmark, resume the ordinary server with its usual launch flags.
