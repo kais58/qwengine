@@ -1058,11 +1058,13 @@ void test_real_qwen4_vocab_oracle_and_perf() {
         return;
     } else if (configured != nullptr && configured[0] != '\0') {
         tok_dir = configured;
-    } else if (std::filesystem::exists(
-                   "/srv/models/Qwen4-35B-A3B-NVFP4-7d83fac3/tokenizer-compat/tokenizer.json")) {
-        tok_dir = "/srv/models/Qwen4-35B-A3B-NVFP4-7d83fac3/tokenizer-compat";
+    } else if (const char* model_dir = std::getenv("QWENGINE_MODEL_DIR");
+               model_dir != nullptr && model_dir[0] != '\0' &&
+               std::filesystem::exists(std::filesystem::path(model_dir) / "tokenizer-compat" /
+                                       "tokenizer.json")) {
+        tok_dir = std::filesystem::path(model_dir) / "tokenizer-compat";
     } else {
-        std::cout << "  real 248K Qwen4 vocab oracle skipped (model dir not present)\n";
+        std::cout << "  real 248K Qwen4 vocab oracle skipped (set QWENGINE_TEST_TOKENIZER or QWENGINE_MODEL_DIR)\n";
         return;
     }
 
