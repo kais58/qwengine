@@ -1,0 +1,168 @@
+{
+  "high": {
+    "requests": 10,
+    "errors": {},
+    "budgets": [
+      {
+        "case": "budget/json/384",
+        "finish": "length",
+        "tokens": 384,
+        "reasoning": 96,
+        "answer": 287,
+        "time_to_answer": 2.595138,
+        "wall": 6.418095000000001,
+        "check": {
+          "valid_array_of_80": false,
+          "valid_after_removing_fence": false
+        }
+      },
+      {
+        "case": "budget/code/384",
+        "finish": "length",
+        "tokens": 384,
+        "reasoning": 96,
+        "answer": 287,
+        "time_to_answer": 1.2712959999999995,
+        "wall": 4.720689999999999,
+        "check": {
+          "syntax_ok": false
+        }
+      },
+      {
+        "case": "budget/prose/384",
+        "finish": "length",
+        "tokens": 384,
+        "reasoning": 96,
+        "answer": 287,
+        "time_to_answer": 1.2667599999999997,
+        "wall": 4.709391999999999,
+        "check": {
+          "prose_paragraphs_20plus_words": 2
+        }
+      },
+      {
+        "case": "budget/code/2048",
+        "finish": "length",
+        "tokens": 2048,
+        "reasoning": 512,
+        "answer": 1535,
+        "time_to_answer": 6.203144999999999,
+        "wall": 25.195860999999997,
+        "check": {
+          "syntax_ok": false
+        }
+      },
+      {
+        "case": "budget/prose/2048",
+        "finish": "length",
+        "tokens": 2048,
+        "reasoning": 512,
+        "answer": 1535,
+        "time_to_answer": 6.378301,
+        "wall": 25.572080999999997,
+        "check": {
+          "prose_paragraphs_20plus_words": 7
+        }
+      },
+      {
+        "case": "budget/json/8192",
+        "finish": "stop",
+        "tokens": 3533,
+        "reasoning": 1126,
+        "answer": 2405,
+        "time_to_answer": 13.903841999999997,
+        "wall": 45.018975,
+        "check": {
+          "valid_array_of_80": false,
+          "valid_after_removing_fence": true
+        }
+      },
+      {
+        "case": "budget/code/8192",
+        "finish": "length",
+        "tokens": 8192,
+        "reasoning": 2048,
+        "answer": 6143,
+        "time_to_answer": 25.066406,
+        "wall": 107.455251,
+        "check": {
+          "syntax_ok": true,
+          "test_functions": 35
+        }
+      },
+      {
+        "case": "budget/prose/8192",
+        "finish": "stop",
+        "tokens": 3939,
+        "reasoning": 2045,
+        "answer": 1889,
+        "time_to_answer": 25.161471000000006,
+        "wall": 50.77213499999999,
+        "check": {
+          "prose_paragraphs_20plus_words": 8
+        }
+      },
+      {
+        "case": "budget/code/16384",
+        "finish": "stop",
+        "tokens": 8596,
+        "reasoning": 2048,
+        "answer": 6546,
+        "time_to_answer": 25.16299300000003,
+        "wall": 113.231041,
+        "check": {
+          "syntax_ok": true,
+          "test_functions": 35
+        }
+      },
+      {
+        "case": "budget/prose/16384",
+        "finish": "stop",
+        "tokens": 3939,
+        "reasoning": 2045,
+        "answer": 1889,
+        "time_to_answer": 25.18916999999999,
+        "wall": 50.57928599999997,
+        "check": {
+          "prose_paragraphs_20plus_words": 8
+        }
+      }
+    ]
+  },
+  "mixed": {
+    "requests": 5,
+    "errors": {},
+    "mixed_status": {
+      "long_completed": true,
+      "shorts_completed": 4,
+      "shorts_submitted": 4,
+      "short_output_events": [
+        248,
+        248,
+        248,
+        248
+      ],
+      "already_streaming": 4,
+      "long_wall": 143.925783
+    },
+    "mixed": {
+      "long_prompt": 138945,
+      "long_cached": 0,
+      "long_ttft": 142.933233,
+      "long_hits": 3,
+      "streams": 4,
+      "tokens": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "already_streaming": 4,
+      "gaps_overlapping_long": 986,
+      "overlap_p95": 0.2419709999999995,
+      "overlap_max": 0.48032699999999906,
+      "overlap_over_1s": 0,
+      "all_p95_gap": 0.2419709999999995
+    }
+  }
+}

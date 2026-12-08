@@ -1,0 +1,33 @@
+[
+  {
+    "override": 12,
+    "stream": true,
+    "http": 200,
+    "thinking": 12,
+    "answer": 147
+  },
+  {
+    "override": 36,
+    "stream": false,
+    "http": 200,
+    "thinking": 36,
+    "answer": 123
+  },
+  {
+    "override": 0,
+    "stream": false,
+    "http": 200,
+    "thinking": 0,
+    "answer": 160
+  },
+  {
+    "override": -1,
+    "stream": false,
+    "http": 400
+  },
+  {
+    "override": true,
+    "stream": false,
+    "http": 400
+  }
+]

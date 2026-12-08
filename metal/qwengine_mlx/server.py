@@ -3,11 +3,11 @@ import argparse
 import mlx.core as mx
 import uvicorn
 from mlx_lm.server_v2 import settings
-from mlx_lm.server_v2.api import app, openai
-from mlx_lm.server_v2.engine.core import Engine
+from mlx_lm.server_v2.api import app
 
 from .backend import DEFAULT_CONTEXT, load_engine
-from .cli import positive
+from .chat import GenerationParams, QwenEngine, router
+from .cli import nonnegative, positive
 
 
 def main():
@@ -28,8 +28,8 @@ def main():
     p.add_argument(
         "--prefill-step-size",
         type=positive,
-        default=1024,
-        help="maximum prompt tokens processed per scheduler step",
+        default=None,
+        help="prefill tokens per step (default: 1024 serial, 256 with batching)",
     )
     p.add_argument(
         "--prompt-cache-entries",
@@ -43,6 +43,11 @@ def main():
         default=4096,
         help="memory budget for reusable prompt states in MiB",
     )
+    p.add_argument(
+        "--thinking-budget",
+        type=nonnegative,
+        help="default maximum thinking tokens per reply",
+    )
     args = p.parse_args()
     if min(args.prompt_cache_entries, args.prompt_cache_mib) < 0:
         p.error("prompt cache limits must be nonnegative")
@@ -54,16 +59,18 @@ def main():
         context_length=min(args.ctx, ctx),
         max_tokens=512,
         decode_concurrency=args.max_running,
-        prefill_step_size=args.prefill_step_size,
+        prefill_step_size=args.prefill_step_size
+        or (256 if args.max_running > 1 else 1024),
         prompt_cache_size=args.prompt_cache_entries,
         prompt_cache_bytes=args.prompt_cache_mib * 1024**2,
     )
     state = app.ServerState(
-        engine=Engine(model, tokenizer, config=config),
+        engine=QwenEngine(model, tokenizer, config=config),
         tokenizer=tokenizer,
         config=settings.ServerConfig(
             model_id="qwen4",
+            default_params=GenerationParams(thinking_budget=args.thinking_budget),
             template_kwargs={"enable_thinking": None, "reasoning_effort": "off"},
         ),
     )
-    uvicorn.run(app.make_app(state, openai.router), host=args.host, port=args.port)
+    uvicorn.run(app.make_app(state, router), host=args.host, port=args.port)

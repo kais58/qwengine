@@ -7,12 +7,20 @@ from mlx_lm import stream_generate
 from mlx_lm.sample_utils import make_sampler
 
 from .backend import DEFAULT_CONTEXT, load_engine
+from .reasoning import thinking_limit, thinking_processor
 
 
 def positive(value):
     n = int(value)
     if n < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def nonnegative(value):
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
     return n
 
 
@@ -40,6 +48,9 @@ def main():
     )
     p.add_argument(
         "--no-thinking", dest="reasoning_effort", action="store_const", const="off"
+    )
+    p.add_argument(
+        "--thinking-budget", type=nonnegative, help="maximum thinking tokens per reply"
     )
     p.add_argument("--greedy", action="store_true")
     p.add_argument("--stats", action="store_true")
@@ -71,16 +82,21 @@ def main():
             if not prompt.strip():
                 continue
             messages.append({"role": "user", "content": prompt})
+        budget = thinking_limit(args.max_new, args.thinking_budget)
+        effort = args.reasoning_effort if budget else "off"
         tokens = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=True,
             enable_thinking=None,
-            reasoning_effort=args.reasoning_effort,
+            reasoning_effort=effort,
             tools=tools,
         )
         if len(tokens) + args.max_new > min(args.ctx, ctx):
             p.error("prompt plus --max-new exceeds the context limit")
-        thinking = args.reasoning_effort != "off"
+        thinking = effort != "off"
+        processors = (
+            [thinking_processor(tokenizer, len(tokens), budget)] if thinking else []
+        )
         content, reasoning = [], []
         for part in stream_generate(
             model,
@@ -88,6 +104,7 @@ def main():
             tokens,
             max_tokens=args.max_new,
             sampler=sampler,
+            logits_processors=processors,
             prefill_step_size=256,
         ):
             if part.token == tokenizer.think_end_id:

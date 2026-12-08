@@ -39,11 +39,15 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 The server listens on loopback and admits one decoding request at a time by default. It provides `/health`, `/v1/models` and streaming chat completions (`"stream":true`). The Mac port targets text inference on one GPU. Vision, DFlash2, recurrent-depth adapters, forced JSON schemas and the DGX metrics interface are outside this backend.
 
-The server processes up to 1,024 prompt tokens at a time. It can keep up to eight prompt checkpoints under a shared 4 GiB budget, so interleaved chats can reuse their prefixes. The budget applies to retained checkpoints. Active requests and model weights use additional memory. Set `--prefill-step-size`, `--prompt-cache-entries` and `--prompt-cache-mib` to tune these limits. The CLI keeps chat history but renders and processes it again each turn.
+For reasoning-enabled chat, the server and CLI give the model up to one quarter of its completion allowance for thinking, capped at 2,048 tokens by default. If the model is still thinking at that point, the decoder emits Qwen’s closing token and continues the same response. Natural early closure leaves more space for the answer. The closing token counts toward the completion limit.
+
+For example, send `"reasoning_effort":"high","max_tokens":8192,"thinking_budget":512` to allow up to 512 thinking tokens on that request. Set `thinking_budget` to zero for a direct answer. The CLI and server accept `--thinking-budget N` to override the automatic budget. A positive override leaves at least one token after the closing delimiter. Very small total limits can still truncate the answer.
+
+The server processes up to 1,024 prompt tokens per step with one active decoder. Configuring `--max-running` above one selects 256-token prefill steps by default. The `--prefill-step-size` option overrides either setting. It can keep up to eight prompt checkpoints under a shared 4 GiB budget, so interleaved chats can reuse their prefixes. The budget applies to retained checkpoints. Active requests and model weights use additional memory. Set `--prefill-step-size`, `--prompt-cache-entries` and `--prompt-cache-mib` to tune these limits. The CLI keeps chat history but renders and processes it again each turn.
 
 ## Mac Studio measurements
 
-The [M4 Max HTTP benchmark report](benchmarks/metal/results/2026-12-08-m4-max/README.md) covers single-stream throughput, reasoning budgets, concurrent requests, long-context retrieval, prefix retention, tool calls and structured output. The [benchmark client and run instructions](benchmarks/metal/) reproduce these workloads.
+The [answer-recovery measurements](benchmarks/metal/results/2026-12-08-answer-recovery/) compare the original empty answers with the budgeted decoder on the same Studio. The [M4 Max HTTP benchmark report](benchmarks/metal/results/2026-12-08-m4-max/README.md) covers single-stream throughput, reasoning budgets, concurrent requests, long-context retrieval, prefix retention, tool calls and structured output. The [benchmark client and run instructions](benchmarks/metal/) reproduce these workloads.
 
 On a 64 GB M4 Max with MLX 0.32.5, a 38-token prompt about CPU caches produced the same 128 greedy output tokens in both modes. These are single-request CLI measurements. Peak memory is the MLX allocator's peak and excludes the operating system's file cache.
 

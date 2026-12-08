@@ -171,6 +171,19 @@ class Run:
                 if row.get("finish") == "stop" or "error" in row:
                     break
 
+    def answer_recovery(self):
+        from mlx_lm.utils import load_tokenizer
+
+        self.tokenizer = load_tokenizer(Path(self.args.tokenizer))
+        for limit in (384, 2048, 8192, 16384):
+            for kind, prompt in PROMPTS.items():
+                if kind == "json" and limit not in (384, 8192):
+                    continue
+                row = self.chat(
+                    f"budget/{kind}/{limit}", msg(prompt), limit, effort="high"
+                )
+                print(row["case"], row.get("finish"), len(row["text"]), flush=True)
+
     def sweep(self):
         for count in (1, 2, 4, 8, 16, 24):
             self.wave(
@@ -519,6 +532,7 @@ def main():
         nargs="+",
         choices=(
             "basics",
+            "answer_recovery",
             "reasoning",
             "code_effort",
             "sweep",
