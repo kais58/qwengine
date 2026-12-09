@@ -6,11 +6,13 @@ import os
 import fastapi
 import mlx.core as mx
 import pydantic
+from mlx_lm.models.cache import ArraysCache
 from mlx_lm.server_v2 import settings
 from mlx_lm.server_v2.api import app
 from mlx_lm.server_v2.api.openai import route, schema
 from mlx_lm.server_v2.engine.core import Engine
 
+from .prefix_cache import RecurrentPromptTrie
 from .reasoning import thinking_limit, thinking_processor
 
 
@@ -61,6 +63,10 @@ router.routes.extend(
 class QwenEngine(Engine):
     def __init__(self, model, tokenizer, *, config, gpu_ple=False):
         super().__init__(model, tokenizer, config=config)
+        # ArraysCache can never trim, even before a rotating KV cache fills.
+        self._recurrent_cache = hasattr(model, "make_cache") and any(
+            type(layer) is ArraysCache for layer in model.make_cache()
+        )
         self._budget_tokenizer = tokenizer
         self._decode_buffers = {}
         if (
@@ -81,6 +87,13 @@ class QwenEngine(Engine):
     async def start(self):
         await super().start()
         # MLX-LM constructs the decode queue on its worker during warm-up.
+        if self._recurrent_cache:
+            store = self._worker._cache_store
+            if not isinstance(store._trie, RecurrentPromptTrie):
+                # The store keeps its checkpoints and eviction order on a repeated start.
+                index = RecurrentPromptTrie()
+                index._trie = store._trie._trie
+                store._trie = index
         decoding = self._worker._decoding
         if self._decode_buffers:
             decode = decoding.decode
